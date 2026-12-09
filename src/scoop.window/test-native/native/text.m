@@ -1,4 +1,4 @@
-#import "../../native/darwin/window.h"
+#import "darwin/window.h"
 
 static void command_keys(SWView *view) {
   for (NSNumber *code in @[ @123, @8 ]) {

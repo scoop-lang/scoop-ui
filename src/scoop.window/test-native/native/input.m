@@ -1,4 +1,4 @@
-#import "../../native/darwin/window.h"
+#import "darwin/window.h"
 #import <CoreGraphics/CoreGraphics.h>
 
 static NSEvent *key_event(SWView *view, NSEventType type, unsigned short code,

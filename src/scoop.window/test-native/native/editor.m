@@ -1,4 +1,4 @@
-#import "../../native/darwin/window.h"
+#import "darwin/window.h"
 #import <objc/runtime.h>
 
 static NSString *string(const uint8_t *bytes, int64_t length) {

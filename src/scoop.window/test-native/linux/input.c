@@ -4,8 +4,8 @@
 #pragma clang diagnostic ignored "-Wunused-value"
 #include <gtk/gtk.h>
 #pragma clang diagnostic pop
-#include "../../native/linux/input/position.h"
-#include "../../native/linux/window.h"
+#include "linux/input/position.h"
+#include "linux/window.h"
 #include <X11/extensions/XTest.h>
 #include <gdk/x11/gdkx.h>
 #include <stdbool.h>

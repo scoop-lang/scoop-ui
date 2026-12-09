@@ -1,4 +1,4 @@
-#import "../../native/darwin/window.h"
+#import "darwin/window.h"
 
 // AppKit exposes no direct screen contacts. Feed controlled payloads through
 // the production queue and decoder without presenting them as device events.

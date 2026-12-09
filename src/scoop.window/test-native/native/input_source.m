@@ -1,4 +1,4 @@
-#import "../../native/darwin/window.h"
+#import "darwin/window.h"
 #import <Carbon/Carbon.h>
 
 void *scoop_window_test_save_input_source(void) {
