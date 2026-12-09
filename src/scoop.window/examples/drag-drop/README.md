@@ -3,7 +3,7 @@
 这是 macOS 的低层 Window 示例，两个普通窗口各自提供完整接收和拖出入口，不依赖 UI 场景。复用已准备的开发 sysroot，在仓库根运行：
 
 ```sh
-scoop run sysroot/src/scoop.window --example drag-drop --release
+scoop run src/scoop.window --example drag-drop --release
 ```
 
 将两个窗口移到同时可见的位置。在内容区按住左键即可从该窗口拖出当前数据；初始分别是 Unicode 文本和 URL。窗口标题说明当前内容和结果，目标窗口接受文本、URL 或完整文件列表后替换自身内容，之后也可将该内容拖出。示例只允许 Copy，不删除源文本或文件。

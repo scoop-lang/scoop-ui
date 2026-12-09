@@ -3,9 +3,9 @@
 使用匹配工具链与开发 Cone 产物，在可呈现 macOS 桌面运行：
 
 ```sh
-scoop test sysroot/src/scoop.ui.component --test-cone scroll-accessibility --filter ScrollAccessibilityTest --release
-scoop test sysroot/src/scoop.ui.component --test-cone scroll-accessibility --filter VirtualCollectionTest --release
-scoop test sysroot/src/scoop.ui.component --test-cone scroll-accessibility --filter VirtualCollectionActionsTest --release
+scoop test src/scoop.ui.component --test-cone scroll-accessibility --filter ScrollAccessibilityTest --release
+scoop test src/scoop.ui.component --test-cone scroll-accessibility --filter VirtualCollectionTest --release
+scoop test src/scoop.ui.component --test-cone scroll-accessibility --filter VirtualCollectionActionsTest --release
 ```
 
 挂载真实 ScrollArea 与只读 Textarea，由公开 NSAccessibility 方法读取横／纵轴、写入位置并执行 Increment。等待真实 Accepted 帧后核对 ScrollState 和原生比例，覆盖视觉 Hidden 时保留能力且无条几何、恢复实际条、禁用、替换 ScrollState 后保留节点但更新目标、只读文本仍能滚动及关闭后的旧对象。
@@ -21,5 +21,5 @@ VirtualCollectionActionsTest 使用真实按钮行及 Unicode 文本 key，直�
 在有桌面会话的 macOS 上，用具有辅助功能权限的终端运行以下命令。客户端直接通过 AXUIElement 整读三个行数组，检查一亿行列表的页长、行身份、首尾行号以及模型访问次数，并验证真实滚动、末尾不足整页和 4096 行的切换边界。
 
 ```sh
-SCOOP_SYSROOT="$PWD/sysroot" sysroot/src/scoop.ui.component/tests-cones/scroll-accessibility/external/run.sh
+SCOOP_SYSROOT="$PWD/sysroot" src/scoop.ui.component/tests-cones/scroll-accessibility/external/run.sh
 ```

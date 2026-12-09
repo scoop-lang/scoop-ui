@@ -3,9 +3,9 @@
 macOS 的 release Cone 测试使用真实 UI 根、InputArea、Press、DragSource、Accepted 场景和 AppKit 输入事件方法。在仓库根执行：
 
 ```sh
-scoop test sysroot/src/scoop.ui --test-cone drag-source --filter UiDragSourceSessionTest --release
-scoop test sysroot/src/scoop.ui --test-cone drag-source --filter UiContactDragSourceTest --release
-scoop test sysroot/src/scoop.ui --test-cone drag-source --filter UiDragSelectionPreviewTest --release
+scoop test src/scoop.ui --test-cone drag-source --filter UiDragSourceSessionTest --release
+scoop test src/scoop.ui --test-cone drag-source --filter UiContactDragSourceTest --release
+scoop test src/scoop.ui --test-cone drag-source --filter UiDragSelectionPreviewTest --release
 ```
 
 每个类在独立进程运行，窗口只提交场景，不请求前台激活。使用最近 Accepted 的平移／缩放几何核对来源局部位置和窗口阈值。鼠标类验证未达阈值保留点击、没有数据只准备一次、更新处理器保留本次完成回调、启动前取消一次完成、prepare 内取消、禁用与关闭 UI 根撤销回调，以及借用视图恢复。接触类通过明确标注的受控 payload 检查 Touch／Pen 身份、事件时间、逻辑阈值、拒绝数据保留点击、第二触点、阻止开始／移动、关闭输入开关和卸载；不把注入当作实际触屏或原生接触拖放。

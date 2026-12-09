@@ -8,4 +8,4 @@
 
 `--filter 'swipes combine'` 单独运行 36 步 swipe 场景，覆盖直接接触／笔尖、可选鼠标、原生离散来源、短按保留、距离／时长／主轴约束、来源与配置更新、回调替换、被阻止的移动／结束、第二触点、双指变换接管后不补 swipe、Accepted 镜像方向、准入重入更新、原生接替直接候选及回调内关闭。纯值规则由 scoop.ui 的 `--filter 'swipe '` 两项测试验证，包括配置非法值和边界时长。
 
-公共合同见 [LongPress](../../../../../docs/specs/SCOOP-UI-SPEC.md#7101-公共-longpress) 和 [SwipeGesture](../../../../../docs/specs/SCOOP-UI-SPEC.md#7111-公共-swipegesture)。受控队列验证输入路由与实际窗口行为；真实触屏／笔和其他平台另按设备矩阵验收。
+公共合同见 [LongPress](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-SPEC.md#7101-公共-longpress) 和 [SwipeGesture](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-SPEC.md#7111-公共-swipegesture)。受控队列验证输入路由与实际窗口行为；真实触屏／笔和其他平台另按设备矩阵验收。

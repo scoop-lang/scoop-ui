@@ -4,10 +4,10 @@
 
 ## 构建与运行
 
-先按[仓库脚本说明](../../../../../scripts/README.md)准备当前目标的系统库，再构建：
+先按[仓库脚本说明](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/scripts/README.md)准备当前目标的系统库，再构建：
 
 ```sh
-scoop build sysroot/src/scoop.ui.component --example native-desktop --release --sysroot sysroot -o /tmp/scoop-native-desktop
+scoop build src/scoop.ui.component --example native-desktop --release --sysroot sysroot -o /tmp/scoop-native-desktop
 /tmp/scoop-native-desktop
 ```
 
@@ -20,7 +20,7 @@ Windows 安装包的主驱动为 `sco.exe`，使用对应 `--target` 及 `.exe` 
 附带的 Bundle.toml 使用稳定标识 `dev.scoop.examples.native-desktop`、显示名称 “Scoop Native Desktop” 和由同一 Lucide folder SVG 经 Skia 栅格化的图标，包含 Lucide 许可。以 Apple Silicon 的现有可执行文件为例：
 
 ```sh
-scoop bundle --executable /tmp/scoop-native-desktop --target aarch64-apple-darwin --config sysroot/src/scoop.ui.component/examples/native-desktop/Bundle.toml
+scoop bundle --executable /tmp/scoop-native-desktop --target aarch64-apple-darwin --config src/scoop.ui.component/examples/native-desktop/Bundle.toml
 ```
 
 其他平台选实际完整 target。macOS 从生成的 `.app` 启动，Windows 安装 NSIS／MSI 后启动，Linux 安装 deb 并在桌面会话运行。Windows 的通知快捷方式与 COM 注册由安装器处理，示例不修改系统注册；MSVC 版本使用系统 VC runtime。裸可执行文件仍可展示普通 UI，未注册的通知入口报告 NotConfigured。

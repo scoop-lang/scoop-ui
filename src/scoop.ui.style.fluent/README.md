@@ -50,5 +50,5 @@ fun main() {
 ## 示例与参考
 
 - [公共主题层](../scoop.ui.style/README.md)
-- [主题规范](../../../docs/specs/SCOOP-UI-THEME-SPEC.md)
+- [主题规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-THEME-SPEC.md)
 - [可运行 Gallery](../scoop.ui.component/examples/shadcn/README.md)

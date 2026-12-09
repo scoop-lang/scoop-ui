@@ -4,7 +4,7 @@
 
 `WindowsAccessibilityProviderTest` 通过实际 UIA COM 接口检查标题级别、Invoke、禁用与关闭、Scroll 的百分比及未提供的轴，以及 UTF-16 文本读取、UTF-8 选区回调、保留范围在编辑／reset／保护／关闭后的行为。它使用进程内生产 provider，不请求窗口激活；三个 Windows 目标分别验证 ABI，独立外部客户端和 Narrator 验收另行记录。
 
-本轮先完成整个领域的实现，再统一编译与运行相关测试；实际结果记录在 [实施记录](../../../../../docs/ui/interaction-polish/PROGRESS.md)。下面的进程内 AppKit 方法、外部客户端和读屏器覆盖分别记录。
+本轮先完成整个领域的实现，再统一编译与运行相关测试；实际结果记录在 [实施记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/interaction-polish/PROGRESS.md)。下面的进程内 AppKit 方法、外部客户端和读屏器覆盖分别记录。
 
 本 Cone 在 macOS 使用真实 AppKit 语义对象，验证低层 provider 的属性发布、状态与角色、UTF-8 值写入、实际回调结果、Context、重入、节点／provider／窗口退休和异常。它不绘制 UI 控件，不作为 VoiceOver、Accepted 场景或完整 UI 接入通过的证据。
 

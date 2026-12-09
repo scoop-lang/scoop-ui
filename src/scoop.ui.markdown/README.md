@@ -2,7 +2,7 @@
 
 Scoop 内置 Markdown UI 库，提供源码编辑、只读预览、所见即所得和双栏编辑，以及可独立组合的查找、导航、大纲、折叠与格式工具。文档、解析和结构编辑由 `scoop.markdown` 提供；UI 层负责原生输入、虚拟视口、布局、交互与异步结果发布。
 
-编辑器随 macOS、GNU/Linux 和 Windows 的 GUI 组件发布。iOS 和 HarmonyOS 应用可使用 [scoop.markdown 文档库](../scoop.markdown/README.md)解析和编辑 Markdown。
+编辑器随 macOS、GNU/Linux 和 Windows 的 GUI 组件发布。iOS 和 HarmonyOS 应用可使用 [scoop.markdown 文档库](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/src/scoop.markdown/README.md)解析和编辑 Markdown。
 
 ## 开始使用
 
@@ -130,6 +130,6 @@ markdownSourceEditor(editor) {
 
 换宽最多保留两个实际宽度的行布局。可见范围以外的布局按 overscan 退休，仍被测量或 Accepted 帧持有的资源独立有效。回调换绑和纯视口装饰只更新场景；正文、原位投影、字体 revision、方向及排版配置变化仍请求布局。调用方提供的 FontCollection 保持借用，字体变化通过普通通知使布局更新。
 
-本地性能验证覆盖首个可编辑视口、真实原生输入到 Accepted 帧、解析收敛、滚动、换宽和 120 次静态重绘。nursery 字节按实际帧计，不包含直接旧代或原生图形内存，GC 暂停单独记录。具体结果与长段限制见[性能记录](../../../docs/ui/markdown/PERFORMANCE.md)，不将观测值设为任意 API 限额。
+本地性能验证覆盖首个可编辑视口、真实原生输入到 Accepted 帧、解析收敛、滚动、换宽和 120 次静态重绘。nursery 字节按实际帧计，不包含直接旧代或原生图形内存，GC 暂停单独记录。具体结果与长段限制见[性能记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/markdown/PERFORMANCE.md)，不将观测值设为任意 API 限额。
 
-接口合同见[UI 规范](../../../docs/specs/SCOOP-UI-MARKDOWN-SPEC.md)，实际交互步骤见[验证说明](../../../docs/ui/markdown/INTERACTIONS.md)。API 注释随 `scoop doc` 和 `scoop api` 提供；库内普通测试使用 Cone 测试，真实窗口测试见 `tests-cones/`。
+接口合同见[UI 规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-MARKDOWN-SPEC.md)，实际交互步骤见[验证说明](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/markdown/INTERACTIONS.md)。API 注释随 `scoop doc` 和 `scoop api` 提供；库内普通测试使用 Cone 测试，真实窗口测试见 `tests-cones/`。

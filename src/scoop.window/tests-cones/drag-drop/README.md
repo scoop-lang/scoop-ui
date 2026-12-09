@@ -9,10 +9,10 @@ Windows 定向回归使用不激活的屏幕外 Window，原生辅助登记生�
 Windows 用例还向系统 Shell 提供 150% 缩放的 RGBA 预览，读取 Shell 附加的图像数据，并核对目标在 Drop 时收到原始文本。请从交互桌面运行。Windows OLE 在进程映像的完整路径达到 260 个字符时可能拒绝登记接收目标，可用较短的 `--target-dir` 运行。
 
 ```sh
-scoop check sysroot/src/scoop.window --test-cone drag-drop --tests --release
-scoop test sysroot/src/scoop.window --test-cone drag-drop --release
+scoop check src/scoop.window --test-cone drag-drop --tests --release
+scoop test src/scoop.window --test-cone drag-drop --release
 ```
 
-开发时另传配套的 `--sysroot` 和 `--cone-path`。进程内协议方法测试不等于真实 dragging session；source、同窗／跨窗路由、跨程序双向拖放、文本事务、窗口 DPI、触摸来源与其他平台仍按[统一计划 S6](../../../../../docs/ui/interaction-polish/PLAN.md#s6-三个范围的数据拖放与文本拖放)验收。
+开发时另传配套的 `--sysroot` 和 `--cone-path`。进程内协议方法测试不等于真实 dragging session；source、同窗／跨窗路由、跨程序双向拖放、文本事务、窗口 DPI、触摸来源与其他平台仍按[统一计划 S6](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/interaction-polish/PLAN.md#s6-三个范围的数据拖放与文本拖放)验收。
 
-Linux 的 `LinuxDragInputTest` 使用独立 X11 显示器送入真实协议按压、移动与释放。它先取消待启动请求，再读取活动 GTK 拖放图标的像素、逻辑尺寸及指针相对位置。可用 `xvfb-run -a env GDK_BACKEND=x11 scoop test sysroot/src/scoop.window --release --filter LinuxDragInputTest --ignored` 运行；设置 `GDK_SCALE=2` 可验证双倍缩放。
+Linux 的 `LinuxDragInputTest` 使用独立 X11 显示器送入真实协议按压、移动与释放。它先取消待启动请求，再读取活动 GTK 拖放图标的像素、逻辑尺寸及指针相对位置。可用 `xvfb-run -a env GDK_BACKEND=x11 scoop test src/scoop.window --release --filter LinuxDragInputTest --ignored` 运行；设置 `GDK_SCALE=2` 可验证双倍缩放。

@@ -9,12 +9,12 @@ outlineTreeKeepsExpansionAndTracksOnlyCurrentHeadings 验证实际窗口中的�
 从 Scoop 仓库根执行：
 
 ```sh
-scoop check sysroot/src/scoop.ui.markdown/examples/editor/tests-cones/window --tests --release
-scoop test sysroot/src/scoop.ui.markdown/examples/editor/tests-cones/window --release --no-run --target-dir /tmp/scoop-markdown-tests
+scoop check src/scoop.ui.markdown/examples/editor/tests-cones/window --tests --release
+scoop test src/scoop.ui.markdown/examples/editor/tests-cones/window --release --no-run --target-dir /tmp/scoop-markdown-tests
 scoop bundle \
   --executable /tmp/scoop-markdown-tests/aarch64-apple-darwin/release/scoop.examples/markdown-application-window/tests/markdown-application-window \
   --target aarch64-apple-darwin \
-  --config sysroot/src/scoop.ui.markdown/examples/editor/tests-cones/window/Bundle.toml \
+  --config src/scoop.ui.markdown/examples/editor/tests-cones/window/Bundle.toml \
   --output-dir /tmp/scoop-markdown-application-app --format app
 mkdir /tmp/scoop-markdown-application-events
 open -n -W --env SCOOP_TEST_RUN_DIR=/tmp/scoop-markdown-application-events \

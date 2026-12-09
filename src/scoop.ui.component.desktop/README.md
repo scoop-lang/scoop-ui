@@ -43,5 +43,5 @@ fun installDesktop(scope: ApplicationScope) {
 ## 示例与参考
 
 - [原生桌面综合示例](../scoop.ui.component/examples/native-desktop/README.md)
-- [桌面适配规范](../../../docs/specs/SCOOP-UI-DESKTOP-INTEGRATION-SPEC.md)
+- [桌面适配规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-DESKTOP-INTEGRATION-SPEC.md)
 - [原生桌面库](../scoop.desktop/README.md)

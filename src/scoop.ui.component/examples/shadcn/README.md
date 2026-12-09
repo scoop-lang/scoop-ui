@@ -8,7 +8,7 @@
 
 CommandBar 的普通命令、切换命令及 More 入口共享主题中性悬停层，并提供更深的按压反馈；Fluent Light 使用黑 18／255，避免接近画布的 muted 底色掩盖悬停。窄宽和隐藏标签使用相同外观，高对比度保留配对文字与填充。
 
-WinUI 扩充页面包括 NumberBox、TimePicker、ColorPicker、CommandBar、DocumentTabs、ListView 和 GridView。CommandBar 展示按宽度和优先级的溢出、独立过滤输入、同一绑定的切换命令、禁用及关闭否决。DocumentTabs 展示文档关闭、添加、拖放重排、编辑正文保留／释放、dirty 否决与绑定拒绝。ListView／GridView 分别提供 5000 项的列表和卡片集合，支持四种选择模式、拒绝绑定、重排、窄宽与离屏聚焦；网格展示实际列数及卡片数。页面见 [command_bar.scoop](src/command_bar.scoop)、[document_tabs.scoop](src/document_tabs.scoop) 和 [collections.scoop](src/collections.scoop)，边界及验证见 [WinUI 实施记录](../../../../../docs/ui/winui/PROGRESS.md)。
+WinUI 扩充页面包括 NumberBox、TimePicker、ColorPicker、CommandBar、DocumentTabs、ListView 和 GridView。CommandBar 展示按宽度和优先级的溢出、独立过滤输入、同一绑定的切换命令、禁用及关闭否决。DocumentTabs 展示文档关闭、添加、拖放重排、编辑正文保留／释放、dirty 否决与绑定拒绝。ListView／GridView 分别提供 5000 项的列表和卡片集合，支持四种选择模式、拒绝绑定、重排、窄宽与离屏聚焦；网格展示实际列数及卡片数。页面见 [command_bar.scoop](src/command_bar.scoop)、[document_tabs.scoop](src/document_tabs.scoop) 和 [collections.scoop](src/collections.scoop)，边界及验证见 [WinUI 实施记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/winui/PROGRESS.md)。
 
 集合项的键盘焦点框完整位于项边界内。GridView 的标题与说明是纯展示文字，点击文字或留白都能选择卡片，鼠标选中后可接着使用方向键；Local clicks 按钮只改变自己的局部计数。
 
@@ -35,12 +35,12 @@ Tree 页面使用含 180 个组件文件的目录数据，展示同一模型的�
 
 Tooltip 页展示原按钮动作、延迟、禁用按钮提示、四向箭头、长文换行及可拒绝的受控绑定；Hover Card 页展示可选文字、关注操作和嵌套 Popover。Popover 页可切换箭头，三页沿 Gallery 的 Style、明暗、RTL 与 Reduced Motion 配置。
 
-组件页面包括普通、invalid、disabled、真实焦点状态和各公开变体。组件及组合应用的实际验证范围见 [实施记录](../../../../../docs/ui/shadcn/PROGRESS.md)，Tree 的定向验证与系统拖放限制见 [Tree 实施记录](../../../../../docs/ui/tree/PROGRESS.md)。
+组件页面包括普通、invalid、disabled、真实焦点状态和各公开变体。组件及组合应用的实际验证范围见 [实施记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/shadcn/PROGRESS.md)，Tree 的定向验证与系统拖放限制见 [Tree 实施记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/tree/PROGRESS.md)。
 
 在准备好开发 sysroot 后运行：
 
 ```sh
-SCOOP_SYSROOT="$PWD/sysroot" target/release/scoop run sysroot/src/scoop.ui.component --example shadcn --release
+SCOOP_SYSROOT="$PWD/sysroot" target/release/scoop run src/scoop.ui.component --example shadcn --release
 ```
 
 ### 在 HarmonyOS 上运行
@@ -48,10 +48,10 @@ SCOOP_SYSROOT="$PWD/sysroot" target/release/scoop run sysroot/src/scoop.ui.compo
 [HMOS 宿主](hmos/README.md)消费同一份公共 Gallery Cone，包含 XComponent、UIAbility 生命周期与实际配置 / 输入转发。安装 ARM64 OHOS 的 base、GUI 和 native 组件，并设置 `SCOOP_HMOS_HOME` 后运行：
 
 ```sh
-scoop hmos run sysroot/src/scoop.ui.component/examples/shadcn/hmos --profile release --no-sign --device 127.0.0.1:5555
+scoop hmos run src/scoop.ui.component/examples/shadcn/hmos --profile release --no-sign --device 127.0.0.1:5555
 ```
 
-Windows 主命令使用 `sco hmos`；真机按 DevEco 正常开发签名配置构建，省略 `--no-sign`。本轮 UI 设备结果来自 macOS ARM64 和 API 26 模拟器，完整交付与其他设备边界见[实施记录](../../../../../docs/harmonyos/UI-IMPLEMENTATION.md)。
+Windows 主命令使用 `sco hmos`；真机按 DevEco 正常开发签名配置构建，省略 `--no-sign`。本轮 UI 设备结果来自 macOS ARM64 和 API 26 模拟器，完整交付与其他设备边界见[实施记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/harmonyos/UI-IMPLEMENTATION.md)。
 
 ### 在 iPhone 和 iPad 上运行
 
@@ -60,14 +60,14 @@ iOS 使用同一份页面、模型和五套主题。可用宽度小于 720 点�
 在 Mac 上打开 [App.xcodeproj](ios/App.xcodeproj)，选择共享 scheme `App` 和一个 arm64 模拟器，按 ⌘R。Xcode 会为当前目标编译 Gallery 及其共享页面，并嵌入 `ScoopApp.framework`。使用终端时，在仓库根目录执行以下命令，将 `SIMULATOR_UDID` 设为列表中的设备标识。
 
 ```sh
-demo=sysroot/src/scoop.ui.component/examples/shadcn/ios
+demo=src/scoop.ui.component/examples/shadcn/ios
 xcrun simctl list devices available
 scoop ios run "$demo" --project-dir . --release --simulator "$SIMULATOR_UDID"
 ```
 
 这里的 `--project-dir .` 表示宿主和 `Cone.toml` 同在 `ios/`。Gallery 的 [Swift 场景代理](ios/Host/SceneDelegate.swift) 使用生成的 UIKit 回调和自己的 Scoop 函数表，默认只接收连接和断开事件。在 Xcode 中构建前若修改了 `[tool.ios]`，运行 `scoop ios generate "$demo" --project-dir .`。编辑页面或资源后直接再次构建即可。Window 场景连接时创建主题、根模型和字体，断开时释放它们并取消子任务。按 Home 返回后保留当前页面、草稿和阅读位置。[UIKit 场景入口](ios/src/app.scoop) · [共用页面](src/gallery.scoop)
 
-**从开发仓库准备依赖。** 在有完整 Xcode、GN 和配套 LLVM 的 Mac 上，先按开发说明安装 `scoop-ios`。GUI 库缺失或其源码更新时，在仓库根目录运行以下命令，复用已有的原生构建目录。开发驱动运行上方命令时可用 `"$SCOOP_EXECUTABLE"` 代替 `scoop`。[开发工具链准备](../../../../../scripts/README.md)
+**从开发仓库准备依赖。** 在有完整 Xcode、GN 和配套 LLVM 的 Mac 上，先按开发说明安装 `scoop-ios`。GUI 库缺失或其源码更新时，在仓库根目录运行以下命令，复用已有的原生构建目录。开发驱动运行上方命令时可用 `"$SCOOP_EXECUTABLE"` 代替 `scoop`。[开发工具链准备](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/scripts/README.md)
 
 ```sh
 export SCOOP_EXECUTABLE="$PWD/target/release/scoop" SCOOP_SYSROOT="$PWD/sysroot"
@@ -78,7 +78,7 @@ for part in vendor-base base vendor-gui gui; do
 done
 ```
 
-使用仓库工具链时，在 `ios/Local.xcconfig` 填入以下设置，并把最后一行换成本机的 LLVM 安装目录。已安装整套工具和 GUI 库时，可将 `SCOOP_TOOLCHAIN_ROOT` 指向安装根，沿用共享配置中驱动和目标库的默认路径。[工具安装与配置](../../../../../docs/scoop-ios/DESIGN.md#4-安装与已有应用接入)
+使用仓库工具链时，在 `ios/Local.xcconfig` 填入以下设置，并把最后一行换成本机的 LLVM 安装目录。已安装整套工具和 GUI 库时，可将 `SCOOP_TOOLCHAIN_ROOT` 指向安装根，沿用共享配置中驱动和目标库的默认路径。[工具安装与配置](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/scoop-ios/DESIGN.md#4-安装与已有应用接入)
 
 ```xcconfig
 SCOOP_TOOLCHAIN_ROOT = $(SRCROOT)/../../../../..
@@ -90,7 +90,7 @@ LLVM_SYS_221_PREFIX = /absolute/path/to/llvm
 
 使用发行工具链时，在 Apple Silicon Mac 上执行 `scoop-install component add ios` 即可安装两套预编译库，包括原生后端、运行时与全部五套样式。
 
-此前的 iOS 移植验收在 iPhone 模拟器逐页打开并返回了当时全部 69 页，用系统拼音填写并保存了 Settings，也用 VoiceOver 朗读目录并双击进入页面。iPad 模拟器验证了 Workspace 草稿、付款删除和撤销、Conversation 流式回复和离页取消，以及与「照片」并排时的窄窗导航。iPhone 13 Pro Max 验证了触摸导航、后台恢复、系统拼音保存，以及旁白的朗读顺序、双击、三指滚动和编辑。[移植验收记录](../../../../../docs/ui/IOS-PORT.md#本期交付记录)
+此前的 iOS 移植验收在 iPhone 模拟器逐页打开并返回了当时全部 69 页，用系统拼音填写并保存了 Settings，也用 VoiceOver 朗读目录并双击进入页面。iPad 模拟器验证了 Workspace 草稿、付款删除和撤销、Conversation 流式回复和离页取消，以及与「照片」并排时的窄窗导航。iPhone 13 Pro Max 验证了触摸导航、后台恢复、系统拼音保存，以及旁白的朗读顺序、双击、三指滚动和编辑。[移植验收记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/IOS-PORT.md#本期交付记录)
 
 Gallery 的 macOS 入口在附着窗口前调用 `configureFpsReportingFromEnvironment()`。在同一命令前加 `SCOOP_SURFACE_FPS=1` 即可查看实际呈现帧率。Button 页可供静止对照，Spinner 或 Skeleton 页可测连续动画。输出字段见 [Surface README](../../../scoop.surface/README.md)。
 
@@ -98,9 +98,9 @@ Gallery 的 macOS 入口在附着窗口前调用 `configureFpsReportingFromEnvir
 
 Style 始终提供 `shadcn`、`macOS`、`Material`、`Fluent` 和 `Liquid Glass`。其左侧的 `Colors: Preset／System` 独立选择配色来源：Preset 使用当前风格的预设配色，System 把系统强调色、背景、文字及分隔线应用于任意风格，同时保留该风格的字体、尺寸、轮廓及动效。切换 Style 保留配色来源，切换 Colors 保留 Style。macOS 默认 shadcn + System；只有启用 System 时，切换明暗或重新聚焦窗口才读取系统颜色。其他平台固定 Preset，系统取色适配只在 macOS 提供。
 
-窗口测试遵守每进程一个 Application 的合同，须串行、按单个用例启动；`--list` 可列出名称，再以 `scoop test sysroot/src/scoop.ui.component --example shadcn --release --filter 'real gallery retains'` 等命令分别运行。普通模型测试可按容器筛选，例如 `--filter GalleryStyleTest` 验证样式切换和状态保持。
+窗口测试遵守每进程一个 Application 的合同，须串行、按单个用例启动；`--list` 可列出名称，再以 `scoop test src/scoop.ui.component --example shadcn --release --filter 'real gallery retains'` 等命令分别运行。普通模型测试可按容器筛选，例如 `--filter GalleryStyleTest` 验证样式切换和状态保持。
 
-Liquid Glass 的定向验证可分别筛选 `GalleryGlassModelTest`、`GlassGalleryWindowTest`、`LiquidGlassPagesTest` 和 `ApplicationWindowTest`，覆盖继承／覆盖模型、35 阶段材质与交互会话、全部 70 页的明亮宽窗／暗色窄窗 RTL，以及四个应用的实际编辑和弹层操作。原生会话还验证偏好、隐藏、卸载与静止停帧。结果和平台限制见[独立主题验收记录](../../../../../docs/ui/liquid-glass/STYLE.md)。
+Liquid Glass 的定向验证可分别筛选 `GalleryGlassModelTest`、`GlassGalleryWindowTest`、`LiquidGlassPagesTest` 和 `ApplicationWindowTest`，覆盖继承／覆盖模型、35 阶段材质与交互会话、全部 70 页的明亮宽窗／暗色窄窗 RTL，以及四个应用的实际编辑和弹层操作。原生会话还验证偏好、隐藏、卸载与静止停帧。结果和平台限制见[独立主题验收记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/liquid-glass/STYLE.md)。
 
 性能复验使用 `--filter GlassGalleryPerformanceTest`。同一 release 原生窗口按顺序运行实体回退滚动、玻璃滚动、融合形变、多用途玻璃、全局 Liquid Glass 和反复打开的玻璃弹层；每项预热 24 帧后采集 120 帧，报告场景绘制 CPU 时间、实际提交间隔、首帧与超过 33.3 ms 的帧数，最后断言动画停止后不再请求帧。`scene_ms` 不包含 GPU 完成时间；首帧单独保留，不混入稳定段均值。做版本对照时保持窗口、显示器、负载和 release 编译选项相同，串行交替运行两个版本，避免同时编译或运行其他绘图测试；测试不把本机的绝对耗时设为跨机器的通过门槛。加 `SCOOP_SURFACE_FPS=1` 可同时记录呈现帧率。
 

@@ -4,7 +4,7 @@
 
 - macOS 检查实际 NSWindow／NSView、真实 Surface CAMetalLayer 的运行中 opaque 同步，并把真实 NSEvent 对象经过原生队列和异步业务派发后用于准备系统拖动。取消回调中退出，验证尚未运行的拖动使用能安全退休；这不替代在前台桌面实际拖动／缩放的交互验收。
 - X11 测试需要 libXext、libXtst 开发资源，通过 X Shape 读取真实服务器输入区域，包含 GtkNative surface 与内容坐标的偏移；通过 XTest 向服务器注入实际指针事件，检查输入使用期和退出取消。Wayland 检查 GTK 实际模式、内容几何、区域设置与失效；实际 seat serial 的拖动交互须在带输入设备的 compositor 中验收。
-- Windows 完整原生用例标记 Ignore，在 SSH 中编译，交互桌面使用 `scoop test sysroot/src/scoop.window --test-cone frame --release --ignored --nocapture` 单独运行。它检查 HWND 的实际客户区、GetWindowRgn、WM_NCHITTEST、DWM 颜色／圆角的能力与设置值、空集恢复与系统操作退休；无桌面时的普通值测试通过不代表这些 GUI 用例通过。
+- Windows 完整原生用例标记 Ignore，在 SSH 中编译，交互桌面使用 `scoop test src/scoop.window --test-cone frame --release --ignored --nocapture` 单独运行。它检查 HWND 的实际客户区、GetWindowRgn、WM_NCHITTEST、DWM 颜色／圆角的能力与设置值、空集恢复与系统操作退休；无桌面时的普通值测试通过不代表这些 GUI 用例通过。
 
   Win32 另验证非空菜单栏与 Extended 的两个请求方向均返回 Unsupported；撤去菜单后 Extended 的安全内容区域清除实际系统按钮。空栏可以附着，添加首个条目仍须报告组合不支持，恢复 Client 后可重新附着原菜单。
 

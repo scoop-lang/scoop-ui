@@ -3,14 +3,14 @@
 这是使用正式控件库的普通 executable Cone，显式依赖 macOS、Material、Fluent、Shadcn 四套主题。运行前按仓库的 sysroot 准备流程构建这些库。
 
 ```sh
-scoop run sysroot/src/scoop.ui.component --example themes --release --target aarch64-apple-darwin --sysroot /path/to/sysroot
+scoop run src/scoop.ui.component --example themes --release --target aarch64-apple-darwin --sysroot /path/to/sysroot
 ```
 
 Linux GNU 使用同一个示例和 Skia GLES/EGL 呈现。准备包含 Skia、window、surface、UI 和四套主题的 sysroot 后，可分别选择桌面后端：
 
 ```sh
-SCOOP_WINDOW_BACKEND=wayland scoop run sysroot/src/scoop.ui.component --example themes --release --sysroot ~/.scoop
-SCOOP_WINDOW_BACKEND=x11 scoop run sysroot/src/scoop.ui.component --example themes --release --sysroot ~/.scoop
+SCOOP_WINDOW_BACKEND=wayland scoop run src/scoop.ui.component --example themes --release --sysroot ~/.scoop
+SCOOP_WINDOW_BACKEND=x11 scoop run src/scoop.ui.component --example themes --release --sysroot ~/.scoop
 ```
 
 Wayland 使用 `WAYLAND_DISPLAY`，X11 使用 `DISPLAY`；不设置 `SCOOP_WINDOW_BACKEND` 时优先选择当前 Wayland 会话，否则使用 X11。

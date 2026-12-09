@@ -5,7 +5,7 @@
 运行：
 
 ```sh
-scoop run --release sysroot/src/scoop.ui --example gestures
+scoop run --release src/scoop.ui --example gestures
 ```
 
 将指针放在卡片区域，用触控板捏合／旋转；系统交付 swipe 时，向左下一张、向右上一张。在能交付原始接触的设备上，单指在 500 ms 内水平移动至少 48 个逻辑单位并释放，也切换一次。SwipeGestureOptions 可配置轴、启用、native／contacts／mouse 来源、distance 和 maxDuration；示例采用默认配置，鼠标不会触发 swipe。系统保留的全局手势不由示例接管。每个操作都有普通按钮，可用 Tab 导航、Enter／Space 激活，也通过相同业务命令提供 accessibility Invoke。按钮具有名称、焦点绑定和实际 Accepted 几何；卡片与文字有普通语义节点，没有额外的手势语义树或实时播报。

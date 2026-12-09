@@ -7,13 +7,13 @@
 准备当前 sysroot 后，从仓库根目录执行：
 
 ```sh
-scoop test sysroot/src/scoop.window --test-cone modal --release --sysroot sysroot
+scoop test src/scoop.window --test-cone modal --release --sysroot sysroot
 ```
 
 Windows SSH 会话默认只执行纯值用例，完整 GUI 用例一并编译。用户在已登录的交互桌面以 --ignored 单独执行 GUI 用例；分别指定实际的 --target，LLVM-MinGW 还需要 --native-sysroot 指向对应工具链。不能把默认测试通过记录为 Windows GUI 验收通过。
 
 ```powershell
-scoop test sysroot/src/scoop.window --test-cone modal --release --sysroot sysroot --ignored
+scoop test src/scoop.window --test-cone modal --release --sysroot sysroot --ignored
 ```
 
 原生属性与软件显示会话验证不能代替具体桌面的视觉、交互焦点和窗口管理器叠放验收。AppKit 的隐藏 child 会暂时脱离 NSWindow.parentWindow，测试仅在实际显示／sheet 状态检查原生关系，逻辑 ownerWindow 始终保持。

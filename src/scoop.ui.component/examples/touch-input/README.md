@@ -1,6 +1,6 @@
 # 双窗口交互展示
 
-在已准备当前库的开发 sysroot 上执行 `scoop run sysroot/src/scoop.ui.component --example touch-input --release`。示例打开两个窗口，按普通系统策略获得用户输入，不循环请求前台激活。
+在已准备当前库的开发 sysroot 上执行 `scoop run src/scoop.ui.component --example touch-input --release`。示例打开两个窗口，按普通系统策略获得用户输入，不循环请求前台激活。
 
 同一场景包含：
 
@@ -12,4 +12,4 @@
 
 PRIMARY 只在 GTK 的实际原生选区协议存在时可用；macOS／Windows 不回退到普通剪贴板。自动替换默认关闭，系统 Services／词典按实际平台和已安装提供者提供；受保护／遮蔽正文不导出。键盘用途不替代字符验证，软件键盘显示／遮挡和触觉请求都不被当作设备实际响应的证明。
 
-源码消费者的构建和纯业务测试不替代真实触屏／笔、跨程序文件传输、系统服务或读屏器验收。三平台范围统一见[交互计划](../../../../../docs/ui/interaction-polish/PLAN.md)和[实施记录](../../../../../docs/ui/interaction-polish/PROGRESS.md)。
+源码消费者的构建和纯业务测试不替代真实触屏／笔、跨程序文件传输、系统服务或读屏器验收。三平台范围统一见[交互计划](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/interaction-polish/PLAN.md)和[实施记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/interaction-polish/PROGRESS.md)。

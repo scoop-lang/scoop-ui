@@ -3,9 +3,9 @@
 使用当前 macOS 工具链和开发 Cone 产物运行：
 
 ```sh
-scoop test sysroot/src/scoop.ui.component --test-cone accessibility --release --filter .ComponentSemanticsTest
-scoop test sysroot/src/scoop.ui.component --test-cone accessibility --release --filter .AdvancedComponentSemanticsTest
-scoop test sysroot/src/scoop.ui.component --test-cone accessibility --release --filter .ModalSemanticBoundaryTest
+scoop test src/scoop.ui.component --test-cone accessibility --release --filter .ComponentSemanticsTest
+scoop test src/scoop.ui.component --test-cone accessibility --release --filter .AdvancedComponentSemanticsTest
+scoop test src/scoop.ui.component --test-cone accessibility --release --filter .ModalSemanticBoundaryTest
 ```
 
 测试挂载真实 Label、Button、Checkbox、Input／Textarea、SelectableStyledText 与 Typography，以公开 NSAccessibility 方法查询和执行动作；ButtonGroup、InputGroup 参与实际组合。覆盖静态标签合并、独立交互后代、名称与关系覆盖、只换回调、纯文字比较后的名称更新、关系目标退休后的继续更新、三态与拒绝 Binding、行内 alternateText、Unicode 选区、文本写入及 undo、只读与保护用途、隐藏及关闭后旧引用。只读选择还覆盖替代文字映射、最新业务回调仅调用一次、禁用选择、拒绝写入，以及 Typography 两分支的覆盖值与旧对象退休。隐藏窗口期间先验证逻辑更新不依赖测量或绘图。
@@ -28,4 +28,4 @@ Select 的 8 个值检查阶段覆盖独立的显式名称、Field 标签与无�
 
 该 Select 回归及相邻 `select` Cone 的 41 阶段真实交互在本机 macOS aarch64 的 release 配置下通过。两套测试消费当前工具链中已准备的组件产物；交互回归覆盖键盘、定位、滚动、拒绝更新、关闭和生命周期。
 
-`ModalSemanticBoundaryTest` 检查 Dialog 打开后背景旧引用不可操作、拒绝关闭时仍保持打开、默认 “Close” 按钮可按语义名称找到并实际关闭，以及关闭后原背景身份恢复。两个新场景都使用 `requestActivation = false`，不设置或重试系统前台焦点。GUI 测试类各自在独立进程中执行；构建和运行结果记录在 [实施记录](../../../../../docs/ui/interaction-polish/PROGRESS.md)。
+`ModalSemanticBoundaryTest` 检查 Dialog 打开后背景旧引用不可操作、拒绝关闭时仍保持打开、默认 “Close” 按钮可按语义名称找到并实际关闭，以及关闭后原背景身份恢复。两个新场景都使用 `requestActivation = false`，不设置或重试系统前台焦点。GUI 测试类各自在独立进程中执行；构建和运行结果记录在 [实施记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/interaction-polish/PROGRESS.md)。

@@ -3,9 +3,9 @@
 使用配套工具链和当前 Window／Surface／UI 开发产物运行：
 
 ```sh
-scoop test sysroot/src/scoop.ui --test-cone accessibility-text --release --filter .AccessibleEditorWithoutSceneTest
-scoop test sysroot/src/scoop.ui --test-cone accessibility-text --release --filter .AccessibleEditorTest
-scoop test sysroot/src/scoop.ui --test-cone accessibility-text --release --filter .AccessibleTextGeometryTest
+scoop test src/scoop.ui --test-cone accessibility-text --release --filter .AccessibleEditorWithoutSceneTest
+scoop test src/scoop.ui --test-cone accessibility-text --release --filter .AccessibleEditorTest
+scoop test src/scoop.ui --test-cone accessibility-text --release --filter .AccessibleTextGeometryTest
 ```
 
 macOS 用例将同一挂载的 TextField 语义与 TextEditHost 通过 updateTextEditor 接入。正文、几何查询与动作调用公开 NSAccessibility 协议；保留范围辅助持有生产代码的原生文档端点，用于核对编辑事务的实际偏移映射。通过实际模型、策略计数、undo 和发布结果验证动作，不把无返回值 setter 的调用当作写入成功。
@@ -22,11 +22,11 @@ macOS 用例将同一挂载的 TextField 语义与 TextEditHost 通过 updateTex
 
 ```sh
 clang -std=c11 -Wall -Wextra -Werror \
-  sysroot/src/scoop.ui/tests-cones/accessibility-text/native/client.c \
+  src/scoop.ui/tests-cones/accessibility-text/native/client.c \
   -framework ApplicationServices -o /absolute/work/ax-text-client
 SCOOP_ACCESSIBILITY_TEXT_CLIENT=/absolute/work/ax-text-client \
   /absolute/work/ui-accessibility-text.app/Contents/MacOS/ui-accessibility-text \
   --scoop-test-cases 1
 ```
 
-客户端检查现有 Accessibility 权限，不弹出授权提示或修改系统设置。未设置该变量时保留进程内协议验证；两种模式分别记录，均不代替 VoiceOver 或其他平台验证。完整范围和实际结果见[统一计划](../../../../../docs/ui/interaction-polish/PLAN.md)及[实施记录](../../../../../docs/ui/interaction-polish/PROGRESS.md)。
+客户端检查现有 Accessibility 权限，不弹出授权提示或修改系统设置。未设置该变量时保留进程内协议验证；两种模式分别记录，均不代替 VoiceOver 或其他平台验证。完整范围和实际结果见[统一计划](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/interaction-polish/PLAN.md)及[实施记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/interaction-polish/PROGRESS.md)。

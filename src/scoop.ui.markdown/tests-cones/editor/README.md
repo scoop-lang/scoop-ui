@@ -7,11 +7,11 @@
 从 Scoop 仓库根运行：
 
 ```sh
-scoop check sysroot/src/scoop.ui.markdown/tests-cones/editor --tests --release
-scoop test sysroot/src/scoop.ui.markdown/tests-cones/editor --release --no-run --target-dir /tmp/scoop-markdown-tests
+scoop check src/scoop.ui.markdown/tests-cones/editor --tests --release
+scoop test src/scoop.ui.markdown/tests-cones/editor --release --no-run --target-dir /tmp/scoop-markdown-tests
 scoop bundle \
   --executable /tmp/scoop-markdown-tests/aarch64-apple-darwin/release/scoop.tests/markdown-editor-window/tests/markdown-editor-window \
-  --target aarch64-apple-darwin --config sysroot/src/scoop.ui.markdown/tests-cones/editor/Bundle.toml \
+  --target aarch64-apple-darwin --config src/scoop.ui.markdown/tests-cones/editor/Bundle.toml \
   --output-dir /tmp/scoop-markdown-editor-app --format app
 mkdir /tmp/scoop-markdown-editor-events
 open -n -W --env SCOOP_TEST_RUN_DIR=/tmp/scoop-markdown-editor-events \
@@ -22,4 +22,4 @@ cat /tmp/scoop-markdown-editor-events/events.jsonl
 
 其他 filter 使用新的空事件目录，单独启动进程。必须核对 begin、空 failures 的 end 和 complete；open 的退出状态不能代替测试协议。原始日志与临时 app 保存在仓库外。普通验证使用 release，本轮只验证本机 macOS arm64。
 
-性能程序默认嵌入 data 中两份原始规范语料。显式设置 SCOOP_MARKDOWN_PERF_CORPUS 可从目录读取同名文件，SCOOP_MARKDOWN_PERF_CASE 选择单场景。完整指标与结果见 [性能记录](../../../../../docs/ui/markdown/PERFORMANCE.md)。
+性能程序默认嵌入 data 中两份原始规范语料。显式设置 SCOOP_MARKDOWN_PERF_CORPUS 可从目录读取同名文件，SCOOP_MARKDOWN_PERF_CASE 选择单场景。完整指标与结果见 [性能记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/markdown/PERFORMANCE.md)。

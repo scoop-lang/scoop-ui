@@ -7,11 +7,11 @@
 从 Scoop 仓库根运行：
 
 ```sh
-scoop check sysroot/src/scoop.ui.markdown/tests-cones/rich --tests --release
-scoop test sysroot/src/scoop.ui.markdown/tests-cones/rich --release --no-run --target-dir /tmp/scoop-markdown-tests
+scoop check src/scoop.ui.markdown/tests-cones/rich --tests --release
+scoop test src/scoop.ui.markdown/tests-cones/rich --release --no-run --target-dir /tmp/scoop-markdown-tests
 scoop bundle \
   --executable /tmp/scoop-markdown-tests/aarch64-apple-darwin/release/scoop.tests/markdown-rich-window/tests/markdown-rich-window \
-  --target aarch64-apple-darwin --config sysroot/src/scoop.ui.markdown/tests-cones/rich/Bundle.toml \
+  --target aarch64-apple-darwin --config src/scoop.ui.markdown/tests-cones/rich/Bundle.toml \
   --output-dir /tmp/scoop-markdown-rich-app --format app
 mkdir /tmp/scoop-markdown-rich-events
 open -n -W --env SCOOP_TEST_RUN_DIR=/tmp/scoop-markdown-rich-events \

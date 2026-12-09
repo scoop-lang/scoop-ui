@@ -5,8 +5,8 @@
 准备 Darwin sysroot 后可运行：
 
 ```sh
-scoop run sysroot/src/scoop.window --example metal --release
-scoop test sysroot/src/scoop.window --example metal --release
+scoop run src/scoop.window --example metal --release
+scoop test src/scoop.window --example metal --release
 ```
 
 应用显示蓝色窗口，普通文字与输入法组合／提交通过同一批次应用到 TextInputState，并在标题栏显示结果。候选窗锚点固定在内容区 `(12, 34)`；这是窗口／文本输入接入示例，编辑器导航、删除和排版由上层实现。关闭窗口、按未被输入法消耗的 Escape 或请求应用退出即可结束。

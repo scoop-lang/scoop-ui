@@ -5,8 +5,8 @@
 先准备当前目标的预编译库，再构建：
 
 ```sh
-scoop build sysroot/src/scoop.desktop --example notifications --release --sysroot sysroot -o /tmp/notification-demo
-scoop bundle --executable /tmp/notification-demo --target aarch64-apple-darwin --config sysroot/src/scoop.desktop/examples/notifications/Bundle.toml
+scoop build src/scoop.desktop --example notifications --release --sysroot sysroot -o /tmp/notification-demo
+scoop bundle --executable /tmp/notification-demo --target aarch64-apple-darwin --config src/scoop.desktop/examples/notifications/Bundle.toml
 ```
 
 上例选择 macOS Apple Silicon；其他平台应将 `--target` 改为实际完整目标。Windows 使用 `sco` 和对应 `.exe` 路径；MSVC 版本在示例配置中选择系统 VC runtime，因此运行机器需要已安装对应运行库。打包工具、GUI 链接依赖及打包格式按当前平台配置。macOS 应运行生成的 `.app`，Windows 应先安装生成的 NSIS／MSI，Linux 需要会话通知服务。

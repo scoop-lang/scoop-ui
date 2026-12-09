@@ -7,7 +7,7 @@ AppKit 原生 helper 检查 NSVisualEffectView 的材质、窗后合成、相对
 准备好开发 sysroot 后运行：
 
 ```sh
-scoop test sysroot/src/scoop.window --test-cone backdrop --release --nocapture
+scoop test src/scoop.window --test-cone backdrop --release --nocapture
 ```
 
 Linux 使用 `SCOOP_WINDOW_BACKEND=wayland` 或 `SCOOP_WINDOW_BACKEND=x11` 选择实际后端。测试请求前台呈现；锁屏或合成器暂停被遮挡窗口时仍可能停止真实帧，需要保持测试会话可呈现，或使用有输出的 Weston／Xvfb 测试显示服务。

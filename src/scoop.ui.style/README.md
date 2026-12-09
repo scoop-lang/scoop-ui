@@ -48,8 +48,8 @@ styled 保留内容实例，装饰不隐式改变约束、尺寸或输入区域�
 
 ## 示例与参考
 
-- [主题规范](../../../docs/specs/SCOOP-UI-THEME-SPEC.md)
-- [样式规范](../../../docs/specs/SCOOP-UI-STYLE-SPEC.md)
+- [主题规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-THEME-SPEC.md)
+- [样式规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-STYLE-SPEC.md)
 - [组件与主题 Gallery](../scoop.ui.component/examples/shadcn/README.md)
 - [shadcn 风格](../scoop.ui.style.shadcn/README.md)
 - [macOS 风格](../scoop.ui.style.macos/README.md)

@@ -50,8 +50,8 @@ macOS／iOS 使用 Metal，Windows 使用 D3D12，Linux GNU／HMOS 使用 EGL／
 
 ## 示例与参考
 
-- [绘图与几何合同](../../../docs/specs/SCOOP-SURFACE-SPEC.md)
-- [GPU 规范](../../../docs/specs/SCOOP-GRAPHICS-GPU-SPEC.md)
-- [图形效果规范](../../../docs/specs/SCOOP-GRAPHICS-EFFECTS-SPEC.md)
+- [绘图与几何合同](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-SURFACE-SPEC.md)
+- [GPU 规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-GRAPHICS-GPU-SPEC.md)
+- [图形效果规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-GRAPHICS-EFFECTS-SPEC.md)
 - [字体与段落](../scoop.graphics.text/README.md)
 - [SVG](../scoop.graphics.svg/README.md)

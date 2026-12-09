@@ -3,14 +3,14 @@
 这是组合 `scoop.ui.component`、`scoop.window.asyncio`、HTTP client 和真实后台线程的可执行示例。先按仓库流程准备目标平台的开发 sysroot，再运行：
 
 ```sh
-scoop run sysroot/src/scoop.ui.component --example download --release --target aarch64-apple-darwin --sysroot /path/to/sysroot -- https://example.com/file.zip /tmp/file.zip
+scoop run src/scoop.ui.component --example download --release --target aarch64-apple-darwin --sysroot /path/to/sysroot -- https://example.com/file.zip /tmp/file.zip
 ```
 
 Linux GNU 使用同一示例、io_uring 和 Skia GLES/EGL，支持两种窗口后端：
 
 ```sh
-SCOOP_WINDOW_BACKEND=wayland scoop run sysroot/src/scoop.ui.component --example download --release --sysroot ~/.scoop -- http://127.0.0.1:8000/file.zip /tmp/file.zip
-SCOOP_WINDOW_BACKEND=x11 scoop run sysroot/src/scoop.ui.component --example download --release --sysroot ~/.scoop -- http://127.0.0.1:8000/file.zip /tmp/file.zip
+SCOOP_WINDOW_BACKEND=wayland scoop run src/scoop.ui.component --example download --release --sysroot ~/.scoop -- http://127.0.0.1:8000/file.zip /tmp/file.zip
+SCOOP_WINDOW_BACKEND=x11 scoop run src/scoop.ui.component --example download --release --sysroot ~/.scoop -- http://127.0.0.1:8000/file.zip /tmp/file.zip
 ```
 
 上例的 URL 需要由本地 HTTP 服务提供；也可以替换为实际下载地址。

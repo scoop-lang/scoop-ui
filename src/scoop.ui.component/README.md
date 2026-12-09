@@ -595,7 +595,7 @@ reversed 改变数值增大的方向，多个 thumb 与范围规则保持一致�
 在配套工具链中，从仓库根目录启动全部组件 Gallery：
 
 ```sh
-scoop run sysroot/src/scoop.ui.component --example shadcn --release
+scoop run src/scoop.ui.component --example shadcn --release
 ```
 
 Gallery 可切换 Style、Light／Dark、RTL 和动态偏好。每页包含真实编辑、选择、动作与相应选项；组合应用展示多个组件如何共享业务状态。桌面、iOS 和 HMOS 的完整运行方式见示例说明。
@@ -613,8 +613,8 @@ Gallery 可切换 Style、Light／Dark、RTL 和动态偏好。每页包含真�
 
 ## 规范与相关 Cone
 
-- [组件规范](../../../docs/specs/SCOOP-UI-COMPONENT-SPEC.md)
-- [主题规范](../../../docs/specs/SCOOP-UI-THEME-SPEC.md)
+- [组件规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-COMPONENT-SPEC.md)
+- [主题规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-THEME-SPEC.md)
 - [UI 基础层](../scoop.ui/README.md)
 - [公共主题与样式](../scoop.ui.style/README.md)
 - [原生桌面适配](../scoop.ui.component.desktop/README.md)

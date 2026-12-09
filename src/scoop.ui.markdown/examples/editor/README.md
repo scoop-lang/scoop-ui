@@ -7,11 +7,11 @@
 安装包含 GUI 与 Markdown 内置库的工具链后，从 Scoop 仓库根目录运行：
 
 ```sh
-scoop run sysroot/src/scoop.ui.markdown/examples/editor --release
-scoop run sysroot/src/scoop.ui.markdown/examples/editor --release -- /absolute/path/document.md
+scoop run src/scoop.ui.markdown/examples/editor --release
+scoop run src/scoop.ui.markdown/examples/editor --release -- /absolute/path/document.md
 ```
 
-维护者更新内置库后，按 [sysroot 准备说明](../../../../../scripts/README.md)显式准备当前开发 sysroot，并让 `SCOOP_SYSROOT` 指向该目录。普通应用消费已经准备的库，不在启动时重建系统库。
+维护者更新内置库后，按 [sysroot 准备说明](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/scripts/README.md)显式准备当前开发 sysroot，并让 `SCOOP_SYSROOT` 指向该目录。普通应用消费已经准备的库，不在启动时重建系统库。
 
 文件对话框和菜单遵循系统窗口行为。应用跟随窗口报告的明暗外观，并通过普通 ThemeSource 与 UI 偏好更新样式；改变主题或宽度保持编辑器、选区、滚动与历史。标题栏、状态栏和大纲分别观察自身状态，光标移动和后台标题更新不重建整个页面描述。
 
@@ -47,9 +47,9 @@ macOS 常用快捷键为 Cmd-N／O／S／Shift-S／W／Q；Cmd-F 查找，Cmd-Al
 可选图像工具由调用方配置：
 
 ```sh
-scoop run sysroot/src/scoop.ui.markdown/examples/editor --release -- \
+scoop run src/scoop.ui.markdown/examples/editor --release -- \
   /absolute/path/document.md --mermaid /path/to/mmdc
-scoop run sysroot/src/scoop.ui.markdown/examples/editor --release -- \
+scoop run src/scoop.ui.markdown/examples/editor --release -- \
   /absolute/path/document.md --mathjax /path/to/node /path/to/@mathjax/src /path/to/rsvg-convert
 ```
 
@@ -57,8 +57,8 @@ scoop run sysroot/src/scoop.ui.markdown/examples/editor --release -- \
 
 ## 打包和验证
 
-应用的包标识、图标与许可由 `Bundle.toml` 管理。可以先 release 构建，再对得到的可执行文件运行 `scoop bundle`；macOS 本地示例使用 `--format app`。完整包命令见[Bundle 工具](../../../../../tooling/scoop-bundle/README.md)。
+应用的包标识、图标与许可由 `Bundle.toml` 管理。可以先 release 构建，再对得到的可执行文件运行 `scoop bundle`；macOS 本地示例使用 `--format app`。完整包命令见[Bundle 工具](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/tooling/scoop-bundle/README.md)。
 
 同 Cone 测试验证参数、文稿、最近文件和保存事务；`tests-cones/window` 使用公开组件和实际 macOS 窗口验证写作、模式切换、稳定挂载、文件链接、附件、格式和异常退出。原生像素检查需要维护 sysroot 中配套的 Skia 开发头。验证过程保留真实输入和工具，使用 release；本轮只要求本机验证。
 
-Markdown 组件的公共配置与生命周期见[库文档](../../README.md)，接口合同与性能结果见[UI 规范](../../../../../docs/specs/SCOOP-UI-MARKDOWN-SPEC.md)和[性能记录](../../../../../docs/ui/markdown/PERFORMANCE.md)。
+Markdown 组件的公共配置与生命周期见[库文档](../../README.md)，接口合同与性能结果见[UI 规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-MARKDOWN-SPEC.md)和[性能记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/markdown/PERFORMANCE.md)。

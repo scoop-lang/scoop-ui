@@ -2,7 +2,7 @@
 #define SCOOP_WINDOW_HMOS_INTERNAL_H
 #include "../events.h"
 #include "../preferences.h"
-#include "scoop_window_hmos.h"
+#include "include/scoop_window_hmos.h"
 #include <ace/xcomponent/native_interface_xcomponent.h>
 #include <arkui/native_type.h>
 #include <memory>

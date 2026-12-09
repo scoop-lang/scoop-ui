@@ -3,7 +3,7 @@
 本 Cone 验证真实原生菜单、跨 Cone 借用、tracking 中的更新、窗口关闭与 popup 完成；图像数据检查不需要桌面会话。使用已准备好的目标 sysroot，以 release 运行：
 
 ```sh
-scoop test sysroot/src/scoop.window --test-cone menus --release --sysroot sysroot --nocapture
+scoop test src/scoop.window --test-cone menus --release --sysroot sysroot --nocapture
 ```
 
 macOS 默认用例包括 NSMenu、快捷键、失效动作、关闭期间的标准角色和三个 popup session。编辑焦点用例需要解锁的前台桌面，单独使用 `--ignored` 运行；不要与另一个创建 Application 的用例合并在同一进程。真实 popup tracking 期间的 I/O 推进另由 `scoop.window.asyncio` 的 Cone 测试覆盖。
