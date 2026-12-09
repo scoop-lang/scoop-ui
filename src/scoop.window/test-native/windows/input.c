@@ -1,4 +1,4 @@
-#include "../../native/windows/window.h"
+#include "windows/window.h"
 
 static bool polling_timer_fired;
 

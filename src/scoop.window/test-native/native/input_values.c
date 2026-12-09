@@ -1,4 +1,4 @@
-#include "../../native/input.h"
+#include "input.h"
 
 SWContactData scoop_window_test_contact_data(int32_t kind, int32_t phase,
                                              int32_t available) {

@@ -1,4 +1,4 @@
-#include "../../native/linux/window.h"
+#include "linux/window.h"
 #include <X11/extensions/XTest.h>
 #include <gdk/x11/gdkx.h>
 #include <string.h>

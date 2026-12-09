@@ -1,4 +1,4 @@
-#import "../../native/darwin/window.h"
+#import "darwin/window.h"
 
 static BOOL unavailable(SWView *view) {
   NSRange actual = NSMakeRange(0, 1);

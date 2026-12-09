@@ -1,5 +1,5 @@
-#import "../../native/darwin/menu.h"
-#include "../../native/text_services.h"
+#import "darwin/menu.h"
+#include "text_services.h"
 
 extern int64_t scoop_window_menu_bind(void *, int32_t, int64_t, void *);
 extern int64_t scoop_window_menu_unbind(void *);

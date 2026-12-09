@@ -1,4 +1,4 @@
-#import "../../native/darwin/window.h"
+#import "darwin/window.h"
 
 // AppKit has no public factory for gesture NSEvents. Controlled properties
 // exercise the production responder and queue without claiming device input.

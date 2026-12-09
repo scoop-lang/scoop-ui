@@ -1,4 +1,4 @@
-#include "../../native/windows/text_internal.h"
+#include "windows/text_internal.h"
 
 #include <algorithm>
 #include <cmath>
