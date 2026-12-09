@@ -1,0 +1,400 @@
+package scoop.tests.ui.winui
+
+import scoop.datetime.LocalTime
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.FrameSubmission
+import scoop.test.*
+import scoop.tests.surface.*
+import scoop.tests.textfonts.testSansBytes
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.component.column as controlsColumn
+import scoop.ui.style.*
+import scoop.ui.style.fluent.fluentTheme
+import scoop.window.*
+
+@Test
+private class CollectionWindowTest {
+    @Test(useProcess = true)
+    fun `card text and child actions preserve selection and keyboard focus inside viewports and time wheels`() {
+        val probe = CollectionWindowProbe()
+        val host = UiHost { owner, active, event -> probe.event(owner, active, event) }
+        try {
+            context(probe.theme) {
+                host.use { owner -> Application().run(owner) }
+            }
+            assertTrue(probe.finished)
+            assertEquals(1, probe.buttonClicks.value)
+            assertEquals(LocalTime(11, 7, 11), probe.time.value)
+            assertEquals(2, probe.timeChanges)
+        } catch (error: Throwable) {
+            println(f"collection window phase=${probe.phase}, stage=${probe.stage.value}")
+            reportCollectionFailure(error)
+            throw error
+        } finally {
+            host.close()
+            probe.view?.close()
+            probe.fonts.close()
+        }
+    }
+}
+
+private fun reportCollectionFailure(error: Throwable) {
+    if (error is ResourceUseException) {
+        reportCollectionFailure(error.primaryFailure)
+        reportCollectionFailure(error.cleanupFailure)
+    } else if (error is AssertionFailure) {
+        println(f"${error.kind} at ${error.location.file}:${error.location.line}")
+        when (error.expected) {
+            case Text(val value) -> println(f"expected: ${value}")
+            else -> {}
+        }
+        when (error.actual) {
+            case Text(val value) -> println(f"actual: ${value}")
+            else -> {}
+        }
+    } else {
+        if (error is Exception) println(error.message ?: "collection window failure")
+        if (error is WindowException)
+            println(f"window operation=${error.operation}, native code=${error.nativeCode ?: -1L}")
+        error.printStackTrace()
+    }
+}
+
+private class CollectionWindowProbe {
+    val theme = ThemeSource(fluentTheme())
+    val fonts = FontCollection(false)
+    val generation = state(0)
+    val stage = state(0)
+    val buttonClicks = state(0)
+    val selection = CollectionState(
+        CollectionValue(
+            CollectionData(
+                Array<CollectionItem<Long>>(64L) { index ->
+                    CollectionItem(ViewKey.Number(index), f"Item ${index + 1L}", index)
+                }
+            ), mode = CollectionSelectionMode.Extended
+        )
+    )
+    val listScroll = ScrollState()
+    val listHandle = VirtualListHandle()
+    val gridHandle = GridViewHandle()
+    val time = state(LocalTime(9, 7, 11))
+    val picker = TimePickerState(
+        binding<LocalTime?>(
+            { Some(time.value) },
+            { next ->
+                when (next) {
+                    case Some(val value) -> time.value = value
+                    case None -> {}
+                }
+            }
+        ),
+        TimePickerOptions(showSeconds = true)
+    )
+    val open = state(false)
+    val pickerFocus = FocusHandle()
+    var phase = 0
+    var painted = -1
+    var finished = false
+    var timeChanges = 0
+    var window: Window? = None
+    var ui: UiWindow? = None
+    var view: ViewProbe? = None
+    private var created = false
+    private val timeout = MonotonicTimeSource.now() + Duration.seconds(25L)
+    init {
+        for (family in theme.current.value.tokens.typography.body.families)
+            fonts.register(testSansBytes, family)
+    }
+    fun event(host: UiHost, active: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed ->
+                if (!created) {
+                    val native = active
+                        .createWindow(
+                            windowAttributes {
+                                title = "Scoop collection interaction regression"
+                                size = LogicalSize(480.0, 700.0)
+                                level = WindowLevel.AlwaysOnTop
+                            }
+                        )
+                    window = Some(native)
+                    created = true
+                    native.requestFocus()
+                    view = Some(observeWindow(native))
+                    ui = host
+                        .attach(native, { mount -> CollectionWindowRoot(this, mount) }, Some(fonts))
+                }
+
+            case AboutToWait -> {
+                if (MonotonicTimeSource.now() >= timeout)
+                    throw IllegalStateException(
+                        Some(f"collection window timed out in phase ${phase}")
+                    )
+                if (created && painted == generation.value && phase >= 0) advance(host, active)
+                active.setControlFlow(ControlFlow.WaitUntil(timeout))
+            }
+
+            case Window(_, WindowEvent.Destroyed) -> {
+                finished = phase == 30
+                active.requestExit()
+            }
+
+            else -> {}
+        }
+    }
+    private fun next(active: ActiveApplication, phase: Int) {
+        this.phase = -1
+        assertTrue(
+            active
+                .proxy()
+                .post { _ ->
+                    this.phase = phase
+                    generation.value += 1
+                }
+        )
+    }
+    private fun click(x: Double, y: Double) {
+        assertTrue(view!!.button(x, y, true))
+        assertTrue(view!!.button(x, y, false))
+    }
+    private fun key(host: UiHost, active: ActiveApplication, code: KeyCode, name: NamedKey) {
+        val sides = ModifierSides(None, None)
+        val modifiers = Modifiers(
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            sides,
+            sides,
+            sides,
+            sides
+        )
+        for (state in [ElementState.Pressed, ElementState.Released])
+            host
+                .onEvent(
+                    active,
+                    ApplicationEvent
+                        .Window(
+                            window!!.id,
+                            WindowEvent
+                                .Keyboard(
+                                    KeyEvent(
+                                        PhysicalKey.Code(code), LogicalKey.Named(name), KeyLocation
+                                            .Standard,
+                                        state, false, modifiers, false, InputTime
+                                            .Observed(MonotonicTimeSource.now())
+                                    )
+                                )
+                        )
+                )
+    }
+    private fun chosen(key: Long) {
+        assertEquals(1L, selection.value.value.selected.size)
+        assertTrue(selection.value.value.isSelected(ViewKey.Number(key)))
+    }
+    private fun advance(host: UiHost, active: ActiveApplication) {
+        when (phase) {
+            case 0 -> {
+                click(210.0, 36.0)
+                next(active, 1)
+            }
+
+            case 1 -> {
+                chosen(1L)
+                key(host, active, KeyCode.ArrowRight, NamedKey.ArrowRight)
+                next(active, 2)
+            }
+
+            case 2 -> {
+                chosen(2L)
+                click(80.0, 76.0)
+                next(active, 3)
+            }
+
+            case 3 -> {
+                chosen(2L)
+                assertEquals(1, buttonClicks.value)
+                stage.value = 1
+                next(active, 4)
+            }
+
+            case 4 -> {
+                assertTrue(listHandle.focusItem(ViewKey.Number(20L)))
+                next(active, 5)
+            }
+
+            case 5 -> {
+                if (!listHandle.isPending) next(active, 15)
+            }
+
+            case 15 -> {
+                val y = 20.0 + 20.0 * 40.0 - listScroll.offset.y + 20.0
+                val left = sampleWindowPixel(window!!, 21.0, y)
+                val right = sampleWindowPixel(window!!, 371.0, y)
+                println(
+                    f"list focus edge pixels=${left}/${right}, offset=${listScroll.offset.y}, y=${
+                        y
+                    }"
+                )
+                assertTrue(left >= 0L && left < 0x404040L)
+                assertEquals(left, right)
+                key(host, active, KeyCode.ArrowDown, NamedKey.ArrowDown)
+                next(active, 6)
+            }
+
+            case 6 -> {
+                chosen(21L)
+                stage.value = 2
+                next(active, 7)
+            }
+
+            case 7 -> {
+                click(60.0, 296.0)
+                next(active, 8)
+            }
+
+            case 8 -> {
+                assertTrue(open.value)
+                if (!pickerFocus.hasFocus) {
+                    key(host, active, KeyCode.ArrowDown, NamedKey.ArrowDown)
+                    next(active, 9)
+                }
+            }
+
+            case 9 -> {
+                assertEquals(LocalTime(9, 7, 11), time.value)
+                key(host, active, KeyCode.Enter, NamedKey.Enter)
+                next(active, 10)
+            }
+
+            case 10 -> {
+                assertEquals(LocalTime(10, 7, 11), time.value)
+                assertFalse(open.value)
+                click(60.0, 296.0)
+                next(active, 20)
+            }
+
+            case 20 -> {
+                assertTrue(open.value)
+                if (!pickerFocus.hasFocus) {
+                    key(host, active, KeyCode.ArrowDown, NamedKey.ArrowDown)
+                    next(active, 21)
+                }
+            }
+
+            case 21 -> {
+                assertEquals(LocalTime(10, 7, 11), time.value)
+                key(host, active, KeyCode.Enter, NamedKey.Enter)
+                next(active, 22)
+            }
+
+            case 22 -> {
+                assertEquals(LocalTime(11, 7, 11), time.value)
+                assertFalse(open.value)
+                click(60.0, 296.0)
+                next(active, 23)
+            }
+
+            case 23 -> {
+                assertTrue(open.value)
+                if (!pickerFocus.hasFocus) {
+                    key(host, active, KeyCode.ArrowDown, NamedKey.ArrowDown)
+                    next(active, 24)
+                }
+            }
+
+            case 24 -> {
+                assertEquals(LocalTime(11, 7, 11), time.value)
+                key(host, active, KeyCode.Escape, NamedKey.Escape)
+                next(active, 25)
+            }
+
+            case 25 -> {
+                assertEquals(LocalTime(11, 7, 11), time.value)
+                assertFalse(open.value)
+                phase = 30
+                ui!!.close()
+                window!!.requestDestroy()
+            }
+
+            else -> {}
+        }
+    }
+}
+
+private class CollectionWindowRoot(
+    private val probe: CollectionWindowProbe,
+    scope: ComponentScope
+) :
+    Component(scope) {
+    public override fun render(): View {
+        val probe = this.probe
+        val body = when (probe.stage.value) {
+            case 0 ->
+                gridView(probe.selection) {
+                    width = Some(352.0)
+                    height = Some(270.0)
+                    handle = Some(probe.gridHandle)
+                    itemContent = Some { item, _ ->
+                        controlsColumn {
+                            spacing = 8.0
+                            typography(item.label, TypographyRole.Large) { selectable = false }
+                            button("Local action", { probe.buttonClicks.value += 1 })
+                        }
+                    }
+                }
+            case 1 ->
+                listView(probe.selection) {
+                    width = Some(352.0)
+                    height = Some(120.0)
+                    handle = Some(probe.listHandle)
+                    scroll = Some(probe.listScroll)
+                    scrollbars = ScrollbarVisibility.Hidden
+                }
+            else ->
+                timePicker(probe.picker) {
+                    open = Some(probe.open.binding())
+                    focus = FocusOptions(Some(probe.pickerFocus))
+                    onValueChange = { _ -> probe.timeChanges += 1 }
+                }
+        }
+        return element(
+            CollectionPanelProps(probe.generation.value, probe.stage.value),
+            { current, mount -> CollectionWindowPanel(current, probe, mount) }, [body]
+        )
+    }
+}
+
+private class CollectionPanelProps(val generation: Int, val stage: Int)
+
+private class CollectionWindowPanel(
+    private val props: Props<CollectionPanelProps>,
+    private val probe: CollectionWindowProbe,
+    scope: ComponentScope
+) : Element<Unit>(scope) {
+    public override fun update(): UiInvalidation = UiInvalidation.Layout
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        context.measureChild(0L, Constraints(maxWidth = Some(352.0), maxHeight = Some(500.0)))
+        context.placeChild(0L, Point(20.0, if (props.value.stage == 2) 280.0 else 20.0))
+        return LayoutResult(LayoutMetrics(constraints.constrain(Size(480.0, 700.0))), Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        val generation = props.value.generation
+        context.draw { drawing -> drawing.canvas.clear(Color.White) }
+        context.children()
+        context
+            .onFrameComplete { result ->
+                if (result.submission == FrameSubmission.Accepted && scope.isMounted)
+                    probe.painted = generation
+            }
+    }
+}

@@ -1,0 +1,348 @@
+package scoop.graphics.text
+
+import scoop.graphics.*
+import scoop.graphics.native.withSkiaCanvas
+
+/** Half-open UTF-8 byte range, checked against the text by layout queries. */
+@CLayout
+public struct TextRange(
+    /** Inclusive UTF-8 byte offset of the range. */
+    val start: Long,
+    /** Exclusive UTF-8 byte offset of the range. */
+    val end: Long
+)
+
+/** UTF-8 byte offset and caret affinity at a text boundary. */
+public struct TextPosition(
+    /** UTF-8 byte position in the original text. */
+    val byteOffset: Long,
+    /** Whether caret placement follows the preceding or following text at this boundary. */
+    val affinity: TextAffinity = TextAffinity.Downstream
+)
+
+/** Selection rectangle and direction of the text inside it. */
+public struct TextBox(
+    /** Bounds in local logical coordinates. */
+    val rect: Rect,
+    /** Direction of layout, movement, or scrolling. */
+    val direction: TextDirection
+)
+
+/** UTF-8 ranges and logical geometry of one laid-out text line. */
+public struct TextLine(
+    /** Half-open UTF-8 byte range occupied by this text or inline object. */
+    val range: TextRange,
+    /** UTF-8 byte range excluding the line's terminating hard break. */
+    val contentRange: TextRange,
+    /** UTF-8 byte range still visible after line clipping or ellipsis. */
+    val visibleRange: TextRange,
+    /** Bounds in local logical coordinates. */
+    val rect: Rect,
+    /** Alphabetic baseline relative to the layout origin, in logical units. */
+    val baseline: Double,
+    /** Distance from the baseline to the line's top, in logical units. */
+    val ascent: Double,
+    /** Distance from the baseline to the line's bottom, in logical units. */
+    val descent: Double,
+    /** Whether this line ends with an explicit line break in the source text. */
+    val hardBreak: Boolean
+)
+
+/** One immutable layout snapshot; all geometry is local logical coordinates. */
+public class TextLayout internal constructor(
+    internal val resource: TextResource,
+    /** Content displayed inside this element. */
+    public val content: StyledText
+) : Closeable {
+    /** Text displayed by this element. */
+    public val text: String get() = content.text
+    private val info = readLayoutInfo(resource.get())
+    /** Size preset used to lay out this component. */
+    public val size: Size = Size(info.width, info.height)
+    /** Smallest intrinsic width reported by shaping, in logical units. */
+    public val minIntrinsicWidth: Double = info.minimum
+    /** Unwrapped intrinsic width reported by shaping, in logical units. */
+    public val maxIntrinsicWidth: Double = info.maximum
+    /** Alphabetic baseline relative to the layout origin, in logical units. */
+    public val alphabeticBaseline: Double = info.alphabetic
+    /** Ideographic baseline relative to the layout origin, in logical units. */
+    public val ideographicBaseline: Double = info.ideographic
+    /** Whether source content exceeded the configured maximum line count. */
+    public val didExceedMaxLines: Boolean = info.exceeded != 0
+    /** Number of glyphs that could not be resolved from the configured fonts. */
+    public val unresolvedGlyphCount: Int = info.unresolved
+    /**
+     * Laid-out lines in their source order.
+     *
+     * @throws IllegalStateException If the resource is closed or the caller is not its creating
+     *   thread.
+     */
+    public val lines: Array<TextLine> = readLines(resource.get(), info.lines)
+    /**
+     * UTF-8 byte offsets at which the caret may move between graphemes.
+     *
+     * @throws IllegalStateException If the resource is closed or the caller is not its creating
+     *   thread.
+     */
+    public val graphemeBoundaries: Array<Long> = readGraphemes(resource.get(), info.graphemes)
+    /**
+     * Inline object descriptors or their positions in the current layout.
+     *
+     * @throws IllegalStateException If the resource is closed or the caller is not its creating
+     *   thread.
+     */
+    public val inlineObjects: Array<InlinePlacement> = readInlinePlacements(resource.get(), content)
+    /** Whether this resource has been closed. */
+    public val isClosed: Boolean get() = resource.isClosed
+    private var cachedPaintBounds: Rect? = None
+    /**
+     * Conservative bounds of the actual text ink, excluding externally drawn inline objects.
+     *
+     * @throws IllegalStateException If the resource is closed or the caller is not its creating
+     *   thread.
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If the text backend returns invalid or nonfinite layout
+     *   geometry.
+     */
+    public val paintBounds: Rect
+        get() {
+            val pointer = resource.get()
+            when (cachedPaintBounds) {
+                case Some(val bounds) -> return bounds
+                case None -> {}
+            }
+            @Unsafe
+            {
+                val value = textPaintBounds(pointer)
+                textResult(value.status, "query text paint bounds")
+                cachedPaintBounds = Some(value.rect)
+                return value.rect
+            }
+        }
+
+    /**
+     * Finds the text or item position at the supplied logical point.
+     *
+     * @throws IllegalStateException If the resource is closed or the caller is not its creating
+     *   thread.
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If a point coordinate is not finite.
+     */
+    public fun hitTest(point: Point): TextPosition {
+        checkTextPoint(point)
+        @Unsafe
+        {
+            val value = textHit(resource.get(), point)
+            textResult(value.status, "text position hit test")
+            return TextPosition(
+                value.byteOffset,
+                if (value.affinity == 0) TextAffinity.Upstream else TextAffinity.Downstream
+            )
+        }
+    }
+    /**
+     * Requires a grapheme boundary; elided text has no caret geometry.
+     *
+     * @throws IllegalStateException If the resource is closed or the caller is not its creating
+     *   thread.
+     * @throws IllegalArgumentException If caret is not a grapheme boundary.
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     */
+    public fun caret(position: TextPosition, thickness: Double = 1.0): Rect? {
+        checkTextScalar(thickness)
+        requireText(thickness >= 0.0, "negative caret thickness")
+        @Unsafe
+        {
+            val value = textCaret(
+                resource.get(),
+                position.byteOffset,
+                if (position.affinity == TextAffinity.Upstream) 0 else 1,
+                thickness
+            )
+            if (value.status == -1)
+                throw IllegalArgumentException(Some("caret must be a grapheme boundary"))
+            if (value.status == -2) throw GraphicsException("query caret geometry")
+            return if (value.status == 0) None else Some(value.rect)
+        }
+    }
+    /**
+     * A logical selection can have several visual rectangles in bidirectional text.
+     *
+     * @throws IllegalStateException If the resource is closed or the caller is not its creating
+     *   thread.
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If a byte position or range is outside the text, splits a UTF-8
+     *   scalar.
+     */
+    public fun selection(range: TextRange): Array<TextBox> {
+        val pointer = resource.get()
+        @Unsafe
+        {
+            val selected = textSelection(pointer, range.start, range.end)
+            textResult(selected.status, "selection range must use UTF-8 scalar boundaries")
+            return ownedText(selected.pointer, "query text selection")
+                .use { boxes ->
+                    @Unsafe
+                    {
+                        return@use readBoxes(boxes.get(), textBoxesCount(boxes.get()))
+                    }
+                }
+        }
+    }
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the resource's creating thread.
+     */
+    public override fun close() {
+        resource.close()
+    }
+}
+
+/**
+ * Paints the same shaped runs used by hit testing and caret queries.
+ *
+ * @throws IllegalStateException If the resource is closed or the caller is not its creating thread.
+ * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+ * @throws IllegalArgumentException If a point coordinate is not finite.
+ */
+public fun Canvas.drawText(layout: TextLayout, origin: Point = Point(0.0, 0.0)) {
+    checkTextPoint(origin)
+    @Unsafe
+    {
+        val pointer = layout.resource.get()
+        withSkiaCanvas(independentTiles = true) { canvas ->
+            @Unsafe
+            {
+                textResult(textPaint(pointer, canvas, origin), "paint text layout")
+            }
+        }
+    }
+}
+
+private fun readLayoutInfo(pointer: Ptr<Unit>): NativeLayoutInfo {
+    @Unsafe
+    {
+        return textInfo(pointer)
+    }
+}
+
+@Extern(name = "scoop_graphics_text_paint_bounds")
+private fun textPaintBounds(layout: Ptr<Unit>): NativeCaret
+
+private fun readLines(pointer: Ptr<Unit>, count: Long): Array<TextLine> = Array<TextLine>(count) {
+    index
+    ->
+    @Unsafe
+    {
+        val value = textLine(pointer, index)
+        return@Array TextLine(
+            value.range,
+            value.content,
+            value.visible,
+            value.rect,
+            value.baseline,
+            value.ascent,
+            value.descent,
+            value.hardBreak != 0
+        )
+    }
+}
+
+private fun readGraphemes(pointer: Ptr<Unit>, count: Long): Array<Long> {
+    val result = MutableArray<Long>(count) { _ -> 0L }
+    @Unsafe
+    {
+        result
+            .withDataPointer { data, _ ->
+                @Unsafe
+                {
+                    textGraphemes(pointer, data)
+                }
+            }
+    }
+    return result.toArray()
+}
+
+private fun readBoxes(pointer: Ptr<Unit>, count: Long): Array<TextBox> = Array<TextBox>(count) {
+    index
+    ->
+    @Unsafe
+    {
+        val value = textBox(pointer, index)
+        return@Array TextBox(
+            value.rect,
+            if (value.direction == 1) TextDirection.Ltr else TextDirection.Rtl
+        )
+    }
+}
+
+@CLayout
+private struct NativeLayoutInfo(
+    val width: Double,
+    val height: Double,
+    val minimum: Double,
+    val maximum: Double,
+    val alphabetic: Double,
+    val ideographic: Double,
+    val lines: Long,
+    val graphemes: Long,
+    val exceeded: Int,
+    val unresolved: Int
+)
+
+@CLayout
+private struct NativeTextLine(
+    val range: TextRange,
+    val content: TextRange,
+    val visible: TextRange,
+    val rect: Rect,
+    val baseline: Double,
+    val ascent: Double,
+    val descent: Double,
+    val hardBreak: Int
+)
+
+@CLayout
+private struct NativeTextHit(val byteOffset: Long, val affinity: Int, val status: Int)
+
+@CLayout
+private struct NativeCaret(val rect: Rect, val status: Int)
+
+@CLayout
+private struct NativeTextBox(val rect: Rect, val direction: Int)
+
+@CLayout
+private struct NativeSelection(val pointer: Ptr<Unit>?, val status: Int)
+
+@Extern(name = "scoop_graphics_text_info")
+private fun textInfo(layout: Ptr<Unit>): NativeLayoutInfo
+
+@Extern(name = "scoop_graphics_text_line")
+private fun textLine(layout: Ptr<Unit>, index: Long): NativeTextLine
+
+@Extern(name = "scoop_graphics_text_graphemes")
+private fun textGraphemes(layout: Ptr<Unit>, output: Ptr<Long>)
+
+@Extern(name = "scoop_graphics_text_hit")
+private fun textHit(layout: Ptr<Unit>, point: Point): NativeTextHit
+
+@Extern(name = "scoop_graphics_text_caret")
+private fun textCaret(
+    layout: Ptr<Unit>,
+    byteOffset: Long,
+    affinity: Int,
+    thickness: Double
+): NativeCaret
+
+@Extern(name = "scoop_graphics_text_selection")
+private fun textSelection(layout: Ptr<Unit>, start: Long, end: Long): NativeSelection
+
+@Extern(name = "scoop_graphics_text_boxes_count")
+private fun textBoxesCount(boxes: Ptr<Unit>): Long
+
+@Extern(name = "scoop_graphics_text_box")
+private fun textBox(boxes: Ptr<Unit>, index: Long): NativeTextBox
+
+@Extern(name = "scoop_graphics_text_paint")
+private fun textPaint(layout: Ptr<Unit>, canvas: Ptr<Unit>, origin: Point): Int

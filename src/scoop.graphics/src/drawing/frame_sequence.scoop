@@ -1,0 +1,221 @@
+package scoop.graphics
+
+import scoop.collections.HashMap
+import scoop.platform.concurrent.currentThreadId
+import scoop.time.Duration
+
+/** One complete display image and its positive duration. */
+public struct ImageFrame(
+    /** Image pixels referenced by this sprite or frame. */
+    val region: ImageRegion,
+    /** Duration for which this frame remains visible. */
+    val duration: Duration
+)
+
+/** Remaining time is relative to the sampling instant, including a finite end boundary. */
+public struct FrameSample(
+    /** Zero-based index of the selected frame. */
+    val index: Long,
+    /** Time until the next frame boundary, or None when no further boundary is scheduled. */
+    val nextBoundaryIn: Duration?,
+    /** Whether playback has reached its final frame. */
+    val finished: Boolean
+)
+
+/** Immutable durations and independently retained image pages shared between players. */
+public class FrameSequence private constructor(
+    private val frames: Array<ImageFrame>,
+    private val ends: Array<Duration>,
+    private val pages: HashMap<UInt, Image>,
+    /** Number of complete playback cycles, or None for repeating playback. */
+    public val playCount: Long?,
+    internal val totalDuration: Duration?
+) : Closeable {
+    private val thread = currentThreadId()
+    private var closed = false
+    /** Whether this graphics resource has been released. */
+    public val isClosed: Boolean get() = closed
+    /**
+     * Number of frames available for playback or decoding.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val frameCount: Long
+        get() {
+            checkOpen();
+            return frames.size
+        }
+    /**
+     * Sum of the frame durations in one complete playback cycle.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val cycleDuration: Duration
+        get() {
+            checkOpen();
+            return ends[ends.size - 1L]
+        }
+    /**
+     * Returns the image region or frame at the specified zero-based index.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public operator fun get(index: Long): ImageFrame {
+        checkOpen();
+        return frames[index]
+    }
+
+    /**
+     * Direct time sampling, with half-open frame intervals and a held last frame.
+     *
+     * @throws IllegalArgumentException If elapsed is negative.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun sample(elapsed: Duration): FrameSample {
+        checkOpen()
+        requireGraphics(elapsed >= Duration.ZERO, "negative frame sequence time")
+        val total = totalDuration
+        if (total != None && elapsed >= total!!) return FrameSample(frames.size - 1L, None, true)
+        if (frames.size == 1L)
+            return FrameSample(
+                0L,
+                when (total) {
+                    case Some(val t) -> Some(t - elapsed);
+                    case None -> None
+                },
+                false
+            )
+        val phase = cycleRemainder(elapsed, ends[ends.size - 1L])
+        var low = 0L
+        var high = ends.size
+        while (low < high) {
+            val mid = low + (high - low) / 2L
+            if (phase < ends[mid]) high = mid else low = mid + 1L
+        }
+        return FrameSample(low, Some(ends[low] - phase), false)
+    }
+
+    private fun checkOpen() {
+        if (closed || thread != currentThreadId())
+            throw IllegalStateException(Some("frame sequence is not available"))
+    }
+    /**
+     * Releases this graphics resource; existing independent owners keep their own resources.
+     *
+     * @throws IllegalStateException If the caller is not the frame sequence's creating thread.
+     */
+    public override fun close() {
+        if (thread != currentThreadId())
+            throw IllegalStateException(Some("frame sequence requires its owner thread"))
+        if (!closed) {
+            closed = true
+            for (page in pages.values)
+                page.close()
+            pages.clear()
+        }
+    }
+    /** Factories for creating frame sequence values. */
+    public companion object {
+        /**
+         * Creates a frame sequence from the ordered frames and requested playback count.
+         *
+         * @throws IllegalArgumentException If frames is empty, a frame duration is not positive, frame
+         *   resources are incompatible, or a supplied playCount is not positive.
+         */
+        public fun of(frames: Array<ImageFrame>, playCount: Long? = Some(1L)): FrameSequence {
+            requireGraphics(
+                frames.size > 0L && (playCount == None || playCount!! > 0L),
+                "invalid frame sequence"
+            )
+            val pages = HashMap<UInt, Image>()
+            val owned = ArrayList<ImageFrame>(frames.size)
+            val ends = ArrayList<Duration>(frames.size)
+            var sum = Duration.ZERO
+            try {
+                for (frame in frames) {
+                    requireGraphics(
+                        frame.duration > Duration.ZERO,
+                        "frame duration must be positive"
+                    )
+                    sum += frame.duration
+                    ends.add(sum)
+                    val original = frame.region.page
+                    val key = pageId(original)
+                    val page = when (pages[key]) {
+                        case Some(val existing) -> existing
+
+                        case None -> {
+                            val copy = original.retained()
+                            pages.put(key, copy)
+                            copy
+                        }
+                    }
+                    owned.add(ImageFrame(frame.region.onPage(page), frame.duration))
+                }
+                val total = when (playCount) {
+                    case Some(val n) -> Some(sum * n);
+                    case None -> None
+                }
+                return FrameSequence(owned.toArray(), ends.toArray(), pages, playCount, total)
+            } catch (error: Throwable) {
+                for (page in pages.values)
+                    page.close()
+                throw error
+            }
+        }
+
+        /** Eagerly decodes and packs complete display frames on CPU pages. */
+        public fun decodeGif(encoded: Array<Byte>): FrameSequence = GifDecoder
+            .open(encoded)
+            .use { gif ->
+                RasterSurface(1, 1)
+                    .use { target ->
+                        target
+                            .draw { canvas ->
+                                canvas
+                                    .buildImageAtlas {
+                                        for (i in 0L..<gif.frameCount)
+                                            gif.decodeFrame(i).use { image -> add(image.region()) }
+                                    }
+                            }
+                            .use { atlas ->
+                                of(
+                                    Array<ImageFrame>(gif.frameCount) { i ->
+                                        ImageFrame(atlas[i], gif.frameDuration(i))
+                                    },
+                                    gif.playCount
+                                )
+                            }
+                    }
+            }
+    }
+}
+
+private fun pageId(image: Image): UInt {
+    @Unsafe {
+        return imageId(image.resource.get())
+    }
+}
+
+@Extern(name = "scoop_graphics_image_id")
+private fun imageId(image: Ptr<Unit>): UInt
+
+// Normal playback fits in nanoseconds. Binary long division handles the full Duration range.
+private fun cycleRemainder(elapsed: Duration, cycle: Duration): Duration {
+    if (elapsed < cycle) return elapsed
+    if (elapsed.floorSeconds < Long.MAX_VALUE / 1000000000L)
+        return Duration.nanoseconds(elapsed.inWholeNanoseconds % cycle.inWholeNanoseconds)
+    var shift = cycle
+    while (shift <= elapsed - shift)
+        shift += shift
+    var rest = elapsed
+    while (true) {
+        if (rest >= shift) rest -= shift
+        if (shift == cycle) return rest
+        shift = shift / 2L
+    }
+}

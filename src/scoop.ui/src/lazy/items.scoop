@@ -1,0 +1,292 @@
+package scoop.ui
+
+import scoop.collections.HashMap
+import scoop.collections.HashSet
+import scoop.collections.contains
+import scoop.collections.sortedBy
+import scoop.platform.time.MonotonicInstant
+import scoop.surface.FrameSubmission
+
+private class LazyItemInput(val source: ItemSource, val index: Long)
+
+/** Reuses ordinary render dependencies and keyed child reconciliation. */
+private class LazyItem(private val props: Props<LazyItemInput>, scope: ComponentScope): Component(
+    scope
+) {
+    public override fun render(): View = props.value.source.build(props.value.index)
+}
+
+internal class LazyItemEntry(
+    val key: ViewKey,
+    var index: Long,
+    val node: MountedNode,
+    var lastUsed: MonotonicInstant
+) {
+    var selected = true
+    var semanticPins = 0
+    val pinned: Boolean get() =
+        node.active &&
+            (semanticPins > 0 || node.scope.hasInputActivity || node.root.focus.hasPendingIn(node))
+}
+
+internal class LazyChildren(initial: ItemSource, private var capacity: Long) {
+    private var source = initial
+    private var total = itemCount(initial)
+    private var entries: Array<LazyItemEntry> = []
+    private val keyed = HashMap<ViewKey, LazyItemEntry>()
+    val count: Long get() = total
+
+    fun uses(value: ItemSource): Boolean = source === value
+    fun bindSemantics(parent: SemanticsHandle) {
+        for (entry in entries)
+            bindLazyItemSemantics(entry, parent)
+    }
+    fun unbindSemantics() {
+        for (entry in entries)
+            entry.node.semanticItem?.close()
+    }
+
+    fun keyAt(index: Long): ViewKey = checkedItemKey(source, total, index)
+    fun focusedEntry(): LazyItemEntry? {
+        for (entry in entries)
+            if (entry.node.active && entry.node.scope.input.activity.hasFocus)
+                return Some(entry)
+        return None
+    }
+    fun entryContaining(node: MountedNode): LazyItemEntry? {
+        for (entry in entries)
+            if (withinFocusScope(node, entry.node))
+                return Some(entry)
+        return None
+    }
+    fun entry(key: ViewKey): LazyItemEntry? = keyed[key]
+    fun indexOf(key: ViewKey): Long? {
+        when (keyed[key]) {
+            case Some(val entry) -> return Some(entry.index)
+            case None -> {}
+        }
+        return evaluateUi<Long?>(None) {
+            val index = source.indexOfKey(key) ?: return@evaluateUi None
+            requireUi(index >= 0L && index < total, "item reverse index is out of range")
+            requireUi(source.keyAt(index) == key, "item key mapping is inconsistent")
+            Some(index)
+        }
+    }
+
+    fun mount(node: MountedNode) {
+        node.scope.resource {
+            node.scope.input.observeActivity {
+                if (node.scope.isMounted)
+                    node.scope.requestLayout()
+            }
+        }
+    }
+    fun replace(node: MountedNode, next: ItemSource, nextCapacity: Long, turn: UpdateTurn) {
+        if (capacity != nextCapacity || source !== next)
+            node.request(UiInvalidation.Layout)
+        capacity = nextCapacity
+        if (source === next) {
+            trim(node)
+            return
+        }
+        val nextCount = itemCount(next)
+        val positions = HashSet<Long>()
+        val keep = ArrayList<LazyItemEntry>()
+        evaluateUi<Unit>(None) {
+            for (entry in entries) {
+                when (next.indexOfKey(entry.key)) {
+                    case Some(val index) -> {
+                        requireUi(
+                            index >= 0L && index < nextCount,
+                            "item reverse index is out of range"
+                        )
+                        requireUi(
+                            next.keyAt(index) == entry.key,
+                            "item key mapping is inconsistent"
+                        )
+                        requireUi(positions.add(index), "item keys share a source index")
+                        entry.index = index
+                        keep.add(entry)
+                    }
+                    case None -> {}
+                }
+            }
+        }
+        retain(node, keep.toArray())
+        source = next
+        total = nextCount
+        node.lazyFocus?.sourceChanged()
+        trim(node)
+        if (!node.root.isOpen)
+            return
+        for (entry in entries) {
+            entry.node.replace(description(entry.index, entry.key))
+            entry.node.rebuild(turn)
+        }
+    }
+    fun prepare(node: MountedNode, index: Long, time: MonotonicInstant): LazyItemEntry {
+        val key = checkedItemKey(source, total, index)
+        when (keyed[key]) {
+            case Some(val entry) -> {
+                requireUi(entry.index == index, "duplicate item ViewKey")
+                entry.lastUsed = time
+                return entry
+            }
+            case None -> {}
+        }
+        val child = createNode(node.root, Some(node), description(index, key))
+        val entry = LazyItemEntry(key, index, child, time)
+        val previous = entries
+        entries =
+            Array<LazyItemEntry>(previous.size + 1L) {
+                position -> if (position < previous.size)
+                    previous[position]
+                else
+                    entry
+            }
+        keyed.put(key, entry)
+        // Keep the new mount reachable before any user render or lifecycle callback.
+        publishOrder(node)
+        when (node.lazySemantics) {
+            case Some(val parent) -> bindLazyItemSemantics(entry, parent)
+            case None -> {}
+        }
+        child.rebuild(UpdateTurn())
+        child.mountPending()
+        if (!node.root.isOpen)
+            throw UiLayoutEnded()
+        return entry
+    }
+    fun pinnedItems(node: MountedNode): Array<Long> {
+        val result = ArrayList<Long>()
+        for (entry in entries)
+            if (entry.pinned)
+                result.add(entry.index)
+        when (node.lazyFocus) {
+            case Some(val focus) -> when (focus.pendingIndex()) {
+                case Some(val index) -> if (!result.contains(index))
+                    result.add(index)
+                case None -> {}
+            }
+            case None -> {}
+        }
+        return result.toArray()
+    }
+    fun finish(node: MountedNode, selection: Array<LazyLayoutItem>) {
+        // Both arrays are in source order; no per-frame hash index is needed.
+        when (node.lazyFocus?.pendingIndex() ?: None) {
+            case Some(val pending) -> {
+                var found = false
+                for (item in selection)
+                    if (item.entry.index == pending) {
+                        found = true;
+                        break
+                    }
+                if (!found)
+                    throw IllegalStateException(
+                        Some("a pending focus item must be measured and placed")
+                    )
+            }
+
+            case None -> {}
+        }
+        var cursor = 0L
+        for (entry in entries) {
+            val result = if (cursor < selection.size && selection[cursor].entry === entry) {
+                val item = selection[cursor]
+                cursor += 1L
+                Some(item)
+            } else
+                None
+            val placed = result?.placed ?: false
+            if (entry.pinned && !placed)
+                throw IllegalStateException(Some("an interaction item must be measured and placed"))
+            entry.selected =
+                when (result) {
+                    case Some(_) -> true;
+                    case None -> false
+                }
+            if (entry.node.participatesInFrame != placed)
+                node.root.addCompletion(entry.node) {
+                    completion -> if (completion.submission == FrameSubmission.Accepted)
+                        entry.node.setFrameParticipation(placed)
+                }
+            if (!placed)
+                entry.node.clearPaintSubtree()
+        }
+        prepareUi<Unit> { trim(node) }
+        if (!node.root.isOpen)
+            throw UiLayoutEnded()
+    }
+    private fun trim(node: MountedNode) {
+        if (entries.size <= capacity) return
+        var unused = 0L
+        for (entry in entries)
+            if (!entry.selected && !entry.pinned) unused += 1L
+        if (unused <= capacity) return
+        val keep = ArrayList<LazyItemEntry>()
+        val idle = ArrayList<LazyItemEntry>()
+        for (entry in entries) {
+            if (entry.selected || entry.pinned)
+                keep.add(entry)
+            else
+                idle.add(entry)
+        }
+        if (capacity > 0L) {
+            val ordered = idle.sortedBy<LazyItemEntry, MonotonicInstant> { entry -> entry.lastUsed }
+            for (index in ordered.size - capacity..<ordered.size)
+                keep.add(ordered[index])
+        }
+        retain(node, keep.toArray())
+    }
+    private fun description(index: Long, key: ViewKey): View =
+        component(
+            LazyItemInput(source, index),
+            { props, mount -> LazyItem(props, scope = mount) },
+            key
+        )
+    private fun publishOrder(node: MountedNode) {
+        entries = entries.sortedBy<LazyItemEntry, Long> { entry -> entry.index }.toArray()
+        var changed = node.children.size != entries.size
+        if (!changed)
+            for (index in 0L ..< entries.size)
+                if (node.children[index] !== entries[index].node)
+                    changed = true
+        node.children = Array(entries.size) { index -> entries[index].node }
+        if (changed)
+            node.root.semantics?.structureChanged()
+    }
+    private fun retain(node: MountedNode, keep: Array<LazyItemEntry>) {
+        val previous = entries
+        entries = keep
+        keyed.clear()
+        for (entry in entries)
+            keyed.put(entry.key, entry)
+        publishOrder(node)
+        var failure: Throwable? = None
+        // Retire every removed route before invoking any unmount callback.
+        for (entry in previous)
+            if (!keyed.containsKey(entry.key))
+                failure = cleanupUi(failure) { entry.node.deactivate() }
+        for (entry in previous)
+            if (!keyed.containsKey(entry.key))
+                failure = cleanupUi(failure) { entry.node.unmount() }
+        throwUi(failure)
+    }
+}
+
+private fun itemCount(source: ItemSource): Long =
+    evaluateUi<Long>(None) {
+        val count = source.count
+        requireUi(count >= 0L, "negative item count")
+        count
+    }
+
+internal fun checkedItemKey(source: ItemSource, count: Long, index: Long): ViewKey =
+    evaluateUi<ViewKey>(None) {
+        requireUi(index >= 0L && index < count, "item index is out of range")
+        val key = source.keyAt(index)
+        requireUi(key != ViewKey.Position, "lazy items require explicit ViewKeys")
+        requireUi(source.indexOfKey(key) == Some(index), "item key mapping is inconsistent")
+        key
+    }

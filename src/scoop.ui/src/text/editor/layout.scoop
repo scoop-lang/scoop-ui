@@ -1,0 +1,382 @@
+package scoop.ui.text
+
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.math.max
+import scoop.surface.*
+import scoop.ui.*
+
+internal class EditorInputLayout(
+    val layout: TextEditLayout,
+    val display: TextDisplay,
+    val caretStyle: EditorCaretStyle
+)
+
+internal class EditorFrame(
+    private val retained: RetainedEditorLayout,
+    val snapshot: ScrollSnapshot,
+    val presentationOffset: Point,
+    val editor: TextEditorState,
+    val projection: TextProjection,
+    val revision: Long,
+    val display: TextDisplay,
+    val cells: TextEditCells?,
+    val caretStyle: EditorCaretStyle,
+    val caretPadding: Double
+): Closeable {
+    val layout: TextEditLayout get() = retained.layout
+    public override fun close() {
+        retained.close()
+    }
+}
+
+private fun editorLayout(
+    host: TextEditHost,
+    width: Double?,
+    cells: TextEditCells?,
+    caretStyle: EditorCaretStyle
+): EditorInputLayout {
+    host.checkDocument(host.current.committedText)
+    val input = editorSnapshot(host.current.storage.value)
+    val cached = host.currentDisplay
+    val display =
+        when (cached) {
+            case Some(val previous) -> if (
+                previous.source == input && host.currentProjection === host.options.projection
+            )
+                previous
+            else
+                projectEditorText(input, host.options.projection)
+            case None -> projectEditorText(input, host.options.projection)
+        }
+    val text = display.text
+    val style = host.appearance.textStyle
+    val content =
+        when (host.content) {
+            case Some(val previous) -> if (previous.text == text && previous.style === style)
+                previous
+            else
+                styledText {
+                    this.text(text)
+                    this.style = style
+                }
+            case None -> styledText {
+                this.text(text)
+                this.style = style
+            }
+        }
+    host.content = Some(content)
+    val paragraph =
+        host.body.update(
+            host.appearance.fonts,
+            content,
+            paragraphStyle {
+                this.alignment = host.options.alignment
+                this.direction =
+                    host.options.direction ?: host.scope.layoutDirection.textDirection()
+            },
+            width,
+            []
+        )
+    val layout = editorGeometry(host, paragraph, cells)
+    host.currentProjection = host.options.projection
+    host.currentDisplay = Some(display)
+    return EditorInputLayout(layout, display, caretStyle)
+}
+
+private fun editorHint(host: TextEditHost, width: Double?): TextLayout? {
+    if (host.current.text.byteLength != 0L || host.placeholder.byteLength == 0L)
+        return None
+    val text =
+        if (host.options.multiline)
+            host.placeholder
+        else
+            mapEditorText(host.placeholder, editorNewlineEdits(host.placeholder)).text
+    val style = host.appearance.placeholderStyle
+    val content =
+        when (host.hintContent) {
+            case Some(val previous) -> if (previous.text == text && previous.style === style)
+                previous
+            else
+                styledText {
+                    this.text(text)
+                    this.style = style
+                }
+            case None -> styledText {
+                this.text(text)
+                this.style = style
+            }
+        }
+    host.hintContent = Some(content)
+    return Some(
+        host.hint.update(
+            host.appearance.fonts,
+            content,
+            paragraphStyle {
+                this.alignment = host.options.alignment
+                this.direction =
+                    host.options.direction ?: host.scope.layoutDirection.textDirection()
+            },
+            width,
+            []
+        )
+    )
+}
+
+private fun editorWidth(host: TextEditHost, viewport: Double?, padding: Double): Double? {
+    if (!host.options.multiline || !host.options.wrap)
+        return None
+    return when (viewport) {
+        case Some(val width) -> Some(max(0.0, width - padding))
+        case None -> None
+    }
+}
+
+internal fun editorMeasure(
+    host: TextEditHost,
+    constraints: Constraints,
+    cells: TextEditCells?,
+    scrollPadding: (Size, Size) -> ScrollPadding
+): TextEditMeasurement {
+    constraints.check()
+    val caretStyle = editorCaretStyle(host)
+    // An unwrapped line bounds the caret height of its wrapped fragments, including fallback fonts.
+    val padding =
+        if (caretStyle.aspectRatio > 0.0)
+            caretStyle.padding(editorLayout(host, None, cells, caretStyle).layout)
+        else
+            caretStyle.width
+    val width = editorWidth(host, constraints.maxWidth, padding)
+    val text = editorLayout(host, width, cells, caretStyle)
+    val layout = text.layout
+    val paragraphMode =
+        when (cells) {
+            case None -> true;
+            case Some(_) -> false
+        }
+    val hint =
+        if (paragraphMode)
+            editorHint(host, width)
+        else
+            None
+    val caretPadding =
+        if (paragraphMode)
+            padding
+        else
+            0.0
+    val naturalWidth = max(layout.size.width, hint?.size?.width ?: 0.0) + caretPadding
+    val size = constraints.constrain(Size(naturalWidth, layout.size.height))
+    var contentWidth = layout.size.width
+    for (line in layout.lines)
+        contentWidth = max(contentWidth, line.rect.x + line.rect.width)
+    val content =
+        Size(max(size.width, contentWidth + caretPadding), max(size.height, layout.size.height))
+    val scroll = host.viewport.layout(size, content, padding = scrollPadding(size, content))
+    return TextEditMeasurement(
+        LayoutMetrics(size, Some(layout.alphabeticBaseline), Some(layout.ideographicBaseline)),
+        layout.retain(),
+        scroll,
+        host.current,
+        host.options.projection,
+        host.current.revision,
+        text.display,
+        cells,
+        caretStyle,
+        caretPadding,
+        when (hint) {
+            case Some(_) -> Some(host.hint.retainLayout());
+            case None -> None
+        },
+        host.hint.generation
+    )
+}
+
+/** Pointer geometry stays paired with the last successful frame, even after a failed resize. */
+internal fun editorInputText(host: TextEditHost): EditorInputLayout {
+    when (host.accepted) {
+        case Some(val frame) -> {
+            if (frame.display.source.text == host.current.text)
+                return EditorInputLayout(frame.layout, frame.display, frame.caretStyle)
+            return editorLayout(
+                host,
+                editorWidth(host, Some(frame.snapshot.viewport.width), frame.caretPadding),
+                frame.cells,
+                frame.caretStyle
+            )
+        }
+        case None -> return editorLayout(host, None, None, editorCaretStyle(host))
+    }
+}
+
+internal fun editorCaret(host: TextEditHost, text: EditorInputLayout): Rect? =
+    text.caretStyle.caret(
+        text.layout,
+        editorVisualPosition(text.layout, text.display.mapping.forward(host.current.cursor))
+    )
+
+internal fun editorScene(host: TextEditHost, context: SceneContext, measure: TextEditMeasurement) {
+    val frame =
+        EditorFrame(
+            measure.retained.layout.retain(),
+            measure.scrollSnapshot,
+            measure.scroll.presentationOffset,
+            measure.editor,
+            measure.projection,
+            measure.revision,
+            measure.display,
+            measure.cells,
+            measure.caretStyle,
+            measure.caretPadding
+        )
+    host.staged?.close()
+    host.staged = Some(frame)
+    val layout = frame.layout
+    val appearance = host.appearance
+    val input = host.current.inputState
+    val caret = editorCaret(host, EditorInputLayout(layout, frame.display, frame.caretStyle))
+    val dropCaret =
+        when (host.dropTarget) {
+            case Some(val target) -> target.caret(frame)
+            case None -> None
+        }
+    val selectedRange = frame.display.displayRange(input.selection.range)
+    val selection = layout.selection(selectedRange)
+    val marked =
+        when (input.markedRange) {
+            case Some(val range) -> layout.selection(frame.display.displayRange(range))
+            case None -> []
+        }
+    val active = host.area.isFocusActive
+    val color =
+        if (active)
+            appearance.selectionColor
+        else
+            appearance.inactiveSelectionColor
+    val textColor =
+        if (active)
+            appearance.selectionTextColor
+        else
+            appearance.inactiveSelectionTextColor
+    val ink =
+        when (textColor) {
+            case Some(val value) -> if (selection.size > 0L)
+                Some(TextSelectionInk(selectedRange, value))
+            else
+                None
+            case None -> None
+        }
+    val bodyRevision = host.bodyInk.update(layout.generation, ink)
+    host.viewport.present(
+        context,
+        measure.scroll,
+        Some {
+            content ->
+            val snapshot = frame.snapshot
+            host.area.setCaret(caret, Some(input.revision))
+            val viewport =
+                Rect(
+                    frame.presentationOffset.x - snapshot.padding.left,
+                    frame.presentationOffset.y - snapshot.padding.top,
+                    snapshot.viewport.width,
+                    snapshot.viewport.height
+                )
+            content.place(host.area, viewport)
+            editorSemantics(host, content, frame, viewport)
+            content.draw {
+                paint -> for (box in selection)
+                    paint.canvas.drawRect(box.rect, Paint(color))
+            }
+            val bounds = layout.paintBounds
+            content.drawTextLayer(host.bodyKey, editorInkBounds(bounds), bodyRevision) {
+                paint -> drawSelectionText(paint.canvas, editorInkBounds(bounds), selection, ink) {
+                    canvas -> canvas.drawText(layout)
+                }
+            }
+            if (
+                frame.layout.cellRects.size ==
+                    0L &&
+                    input.surroundingText.byteLength ==
+                    0L &&
+                    host.placeholder.byteLength >
+                    0L
+            ) {
+                val hint = measure.hint!!.layout
+                content.drawTextLayer(
+                    host.hintKey,
+                    editorInkBounds(hint.paintBounds),
+                    measure.hintGeneration
+                ) { paint -> paint.canvas.drawText(hint) }
+            }
+            content.draw {
+                paint ->
+                for (box in marked)
+                    paint.canvas.drawRect(
+                        Rect(box.rect.x, box.rect.y + box.rect.height - 1.0, box.rect.width, 1.0),
+                        Paint(appearance.markedColor)
+                    )
+                if (
+                    active &&
+                        host.caretVisible &&
+                        dropCaret ==
+                        None &&
+                        input.selection.anchor ==
+                        input.selection.cursor
+                ) {
+                    when (caret) {
+                        case Some(val rect) -> paint.canvas.drawRect(
+                            rect,
+                            Paint(appearance.caretColor)
+                        )
+                        case None -> {}
+                    }
+                }
+                when (dropCaret) {
+                    case Some(val rect) -> paint.canvas.drawRect(rect, Paint(appearance.caretColor))
+                    case None -> {}
+                }
+            }
+            editorSelectionHandles(host, content, frame, viewport)
+        }
+    )
+    context.onFrameComplete {
+        completion ->
+        when (host.staged) {
+            case Some(val staged) -> if (staged === frame)
+                host.staged = None
+            case None -> {}
+        }
+        if (host.closed || completion.submission == FrameSubmission.Discarded) {
+            frame.close()
+            return@onFrameComplete
+        }
+        val previous = host.accepted
+        host.accepted = Some(frame)
+        previous?.close()
+        host.dropTarget?.accepted()
+        host.dataSource?.update()
+        host.touchHandles.accepted()
+        if (host.closed)
+            return@onFrameComplete
+        if (host.current.revision == frame.revision) {
+            if (
+                host.revealNeeded &&
+                    !editorDragging(host) &&
+                    !(host.dropTarget?.isHovering ?: false) &&
+                    host.area.isFocusActive &&
+                    host.revealRevision ==
+                    host.focus.node.root.surface.focusRevision
+            ) {
+                host.revealNeeded = false
+                when (caret) {
+                    case Some(val rect) -> host.keyboard.reveal(rect)
+                    case None -> {}
+                }
+            }
+            editorDragAccepted(host)
+            editorScheduleBlink(host)
+        }
+    }
+}
+
+private fun editorInkBounds(bounds: Rect): Rect =
+    Rect(bounds.x - 1.0, bounds.y - 1.0, bounds.width + 2.0, bounds.height + 2.0)

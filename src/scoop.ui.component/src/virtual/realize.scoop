@@ -1,0 +1,295 @@
+package scoop.ui.component
+
+import scoop.collections.HashSet
+import scoop.graphics.*
+import scoop.ui.*
+import scoop.ui.style.Orientation
+
+/** One synchronous measure pass. No context or mutable geometry escapes into a frame callback. */
+internal class VirtualListLayout(
+    private val context: LazyMeasureContext,
+    constraints: Constraints,
+    private val props: VirtualListInkProps,
+    private val control: ScrollControl,
+    private val measurements: VirtualMeasurements,
+    previous: VirtualReadingPosition?,
+    private val request: ItemScrollRequest?
+) {
+    private val input = props.input
+    private val state = props.controls.state
+    private val revision = state.requestRevision
+    private val outer = virtualViewport(constraints, input.width, input.height)
+    private val body = control.contentViewport(outer, context.layoutDirection)
+    private val size = Size(body.width, body.height)
+    private val vertical = input.orientation == Orientation.Vertical
+    private val hasViewport = size.width > 0.0 && size.height > 0.0
+    private val index =
+        measurements.prepare(
+            input.source,
+            context.itemCount,
+            input.itemExtent,
+            input.orientation,
+            if (vertical)
+                size.width
+            else
+                size.height,
+            context.layoutDirection
+        )
+    private val geometry =
+        ListGeometry(
+            index,
+            input.orientation,
+            input.overscan,
+            size,
+            context.layoutDirection,
+            when (input.endPadding) {
+                case Fixed(val length) -> length
+                case FillViewport -> 0.0
+            }
+        )
+    private val measured = HashSet<Long>()
+    private val requestActive = request?.revision == Some(revision)
+    private val destination: Long? =
+        if (requestActive)
+            virtualIndex(input.source, index.count, request!!.key)
+        else
+            None
+    private val mayAnchor =
+        input.anchor !=
+            VirtualListAnchor.None &&
+            when (previous) {
+                case Some(val value) -> value.state ===
+                    state &&
+                    value.orientation ==
+                    input.orientation &&
+                    value.revision ==
+                    revision &&
+                    !state.hasPositionAnimation
+                case None -> false
+            }
+    private val followEnd =
+        mayAnchor && input.anchor == VirtualListAnchor.FollowEnd && previous!!.snapshot.atEnd
+    private val initialStart =
+        geometry.reversed &&
+            !state.hasPositionRequest &&
+            when (previous) {
+                case None -> !state.hasSnapshot || state.viewport.width == 0.0
+                case Some(_) -> false
+            }
+    private val anchor: VirtualItemAnchor? =
+        if (mayAnchor && !followEnd)
+            previous!!.anchor
+        else
+            None
+    private val anchorIndex: Long? =
+        when (anchor) {
+            case Some(val value) -> if (index.count > 0L)
+                Some(
+                    virtualIndex(input.source, index.count, value.key) ?:
+                        if (value.index < index.count)
+                            value.index
+                        else
+                            index.count - 1L
+                )
+            else
+                None
+            case None -> None
+        }
+
+    fun measure(): VirtualListFrame {
+        if (hasViewport) {
+            when (destination) {
+                case Some(val at) -> {
+                    ensure(at)
+                    when (request!!.position) {
+                        case Item(val alignment, _, val peek) -> {
+                            if (alignment == ScrollAlignment.Start && peek > 0.0 && at > 0L)
+                                ensure(at - 1L)
+                        }
+                        case Reading(_) -> {}
+                    }
+                }
+                case None -> when (anchorIndex) {
+                    case Some(val at) -> ensure(at)
+                    case None -> {}
+                }
+            }
+        }
+        var changed = true
+        while (changed) {
+            changed = false
+            for (at in context.pinnedItems)
+                if (ensure(at))
+                    changed = true
+            var cursor = currentRange().start
+            while (cursor < index.count) {
+                val range = currentRange()
+                if (cursor < range.start)
+                    cursor = range.start
+                if (cursor >= range.end)
+                    break
+                if (ensure(cursor))
+                    changed = true
+                cursor += 1L
+            }
+        }
+        val layout = snapshot()
+        val final = layout.snapshot
+        val range = geometry.range(geometry.logicalOffset(final.offset))
+        val pinned = HashSet<Long>()
+        for (at in context.pinnedItems)
+            pinned.add(at)
+        var recheck = false
+        for (at in measured) {
+            val origin = geometry.origin(at)
+            context.placeItem(at, Point(origin.x - final.offset.x, origin.y - final.offset.y))
+            if ((at < range.start || at >= range.end) && !pinned.contains(at))
+                recheck = true
+        }
+        val offset = geometry.logicalOffset(final.offset)
+        val first = index.indexAt(offset)
+        val nextAnchor =
+            if (hasViewport && first < index.count)
+                Some(
+                    VirtualItemAnchor(
+                        input.source.keyAt(first),
+                        first,
+                        lowerBound(offset - index.prefix(first), 0.0)
+                    )
+                )
+            else
+                None
+        val reading =
+            VirtualReadingPosition(
+                state,
+                input.orientation,
+                revision,
+                nextAnchor,
+                VirtualReadingSnapshot(
+                    geometry.visibleRange(offset),
+                    when (nextAnchor) {
+                        case Some(val value) -> Some(VirtualReadingAnchor(value.key, value.inside))
+                        case None -> None
+                    },
+                    offset == geometry.maximum,
+                    geometry.padding
+                )
+            )
+        val requestDone = requestActive && (destination == None || hasViewport)
+        return VirtualListFrame(
+            props,
+            outer,
+            layout,
+            revision,
+            hasViewport,
+            reading,
+            request,
+            requestDone,
+            recheck
+        )
+    }
+    private fun ensure(at: Long): Boolean {
+        if (measured.contains(at))
+            return false
+        val metrics = context.measureItem(at, geometry.itemConstraints)
+        measured.add(at)
+        measurements.record(
+            at,
+            if (vertical)
+                metrics.size.height
+            else
+                metrics.size.width
+        )
+        return true
+    }
+    private fun currentRange(): VirtualRange =
+        geometry.range(geometry.logicalOffset(snapshot().snapshot.offset))
+    private fun snapshot(): ScrollLayout {
+        if (input.endPadding == VirtualListEndPadding.FillViewport)
+            geometry.fillViewportFrom(fillOffset())
+        val base = control.layout(size, geometry.content)
+        var adjustment: ScrollAdjustment? = None
+        when (destination) {
+            case Some(val at) -> adjustment =
+                Some(
+                    ScrollAdjustment(
+                        revision,
+                        when (request!!.position) {
+                            case Item(
+                                val alignment,
+                                val margin,
+                                val peek
+                            ) -> geometry.alignedOffset(base.snapshot, at, alignment, margin, peek)
+                            case Reading(val inside) -> geometry.scrollOffset(
+                                index.prefix(at) + upperBound(inside, index.extent(at))
+                            )
+                        }
+                    )
+                )
+            case None -> {
+                if (followEnd)
+                    adjustment =
+                        Some(ScrollAdjustment(revision, geometry.scrollOffset(geometry.maximum)))
+                else
+                    when (anchorIndex) {
+                        case Some(val at) -> adjustment =
+                            Some(
+                                ScrollAdjustment(
+                                    revision,
+                                    geometry.scrollOffset(
+                                        index.prefix(at) +
+                                            upperBound(anchor!!.inside, index.extent(at))
+                                    )
+                                )
+                            )
+                        case None -> if (initialStart || (mayAnchor && index.count == 0L))
+                            adjustment =
+                                Some(ScrollAdjustment(revision, geometry.scrollOffset(0.0)))
+                    }
+            }
+        }
+        val corrected =
+            when (adjustment) {
+                case Some(val value) -> Some(
+                    ScrollAdjustment(
+                        value.requestRevision,
+                        if (vertical)
+                            Point(base.snapshot.offset.x, value.offset.y)
+                        else
+                            Point(value.offset.x, base.snapshot.offset.y)
+                    )
+                )
+                case None -> None
+            }
+        return control.layout(size, geometry.content, corrected)
+    }
+
+    private fun fillOffset(): Double {
+        if (followEnd)
+            return 0.0
+        when (destination) {
+            case Some(val at) -> return when (request!!.position) {
+                case Item(ScrollAlignment.Start, val margin, val peek) -> geometry.startOffset(
+                    at,
+                    margin,
+                    peek
+                )
+                case Item(_, _, _) -> 0.0
+                case Reading(val inside) -> index.prefix(at) + upperBound(inside, index.extent(at))
+            }
+            case None -> {}
+        }
+        when (anchorIndex) {
+            case Some(val at) -> return index.prefix(at) +
+                upperBound(anchor!!.inside, index.extent(at))
+            case None -> {}
+        }
+        return if (vertical)
+            state.offset.y
+        else
+            if (geometry.reversed)
+                state.maximum.x - state.offset.x
+            else
+                state.offset.x
+    }
+}

@@ -1,0 +1,112 @@
+package scoop.examples.markdown.editor
+
+import scoop.json.*
+import scoop.platform.fs.*
+import scoop.platform.system.*
+
+/** An open lock keeps drafts belonging to another editor process out of recovery. */
+internal class EditorDraftFolder private constructor(val directory: Path, private val lock: File) :
+    Closeable {
+    private val record = directory.resolve(Path.fromString("draft.json"))
+
+    fun write(name: String, file: Path?, baseline: String?, text: String) {
+        val data = jsonObject {
+            add("name", JsonValue.fromString(name))
+            add("text", JsonValue.fromString(text))
+            when (file) {
+                case Some(val path) -> add("path", JsonValue.fromString(path.decodeUtf8()))
+                case None -> Unit
+            }
+            when (baseline) {
+                case Some(val original) -> add("baseline", JsonValue.fromString(original))
+                case None -> Unit
+            }
+        }
+        editorWriteFile(record, Json.stringify(data))
+    }
+
+    fun read(): EditorRecoveredDraft {
+        val data = Json.parse(record.readText())
+        val file = when (data["path"]) {
+            case Some(val value) -> Some(Path.fromString(value.asString()))
+            case None -> None
+        }
+        return EditorRecoveredDraft(
+            this, data["name"]!!.asString(), file,
+            data["baseline"]?.asString(), data["text"]!!.asString()
+        )
+    }
+
+    fun discard() {
+        if (record.exists()) record.delete()
+        close()
+        directory.deleteRecursively()
+    }
+
+    public override fun close() {
+        lock.close()
+    }
+
+    companion object {
+        fun create(root: Path): EditorDraftFolder {
+            root.createDirectories()
+            val directory = createTempDirectory(Some(root), "document-")
+            try {
+                return acquire(directory)!!
+            } catch (error: Throwable) {
+                directory.deleteRecursively()
+                throw error
+            }
+        }
+
+        private fun acquire(directory: Path): EditorDraftFolder? {
+            val handle = File
+                .open(
+                    directory.resolve(Path.fromString("session.lock")),
+                    OpenOptions(read = true, write = true, create = true)
+                )
+            try {
+                if (handle.tryLock()) return Some(EditorDraftFolder(directory, handle))
+            } catch (error: Throwable) {
+                handle.close()
+                throw error
+            }
+            handle.close()
+            return None
+        }
+
+        fun pending(root: Path?, report: (String) -> Unit): Array<EditorRecoveredDraft> {
+            val found = ArrayList<EditorRecoveredDraft>()
+            val parent = root ?: return found.toArray()
+            if (!parent.exists()) return found.toArray()
+            parent
+                .entries()
+                .use { entries ->
+                    for (entry in entries) {
+                        try {
+                            if (!entry.path.resolve(Path.fromString("draft.json")).exists())
+                                continue
+                            val folder = acquire(entry.path) ?: continue
+                            try {
+                                found.add(folder.read())
+                            } catch (error: Throwable) {
+                                folder.close()
+                                throw error
+                            }
+                        } catch (error: Exception) {
+                            report(error.message ?: entry.path.display())
+                        }
+                    }
+                }
+            return found.toArray()
+        }
+    }
+}
+
+internal class EditorRecoveredDraft(
+    val folder: EditorDraftFolder,
+    val name: String,
+    val file: Path?,
+    val baseline: String?,
+    val text: String
+)

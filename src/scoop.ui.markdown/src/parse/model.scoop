@@ -1,0 +1,238 @@
+package scoop.ui.markdown
+
+import scoop.markdown.*
+
+/** Resource access and processing are performed serially on the borrowed background executor. */
+public class MarkdownExpansionOptions public constructor(
+    /** Nonempty URI of the original document, used to resolve processing resources. */
+    public val baseUri: String,
+    /** Borrowed resource resolver called serially on background work. */
+    public val resolver: MarkdownResourceResolver,
+    processors: List<MarkdownProcessor>
+) {
+    /** Owned copy of processors applied to recognized directives. */
+    public val processors: Array<MarkdownProcessor> = processors.toArray()
+    init {
+        if (baseUri == "")
+            throw IllegalArgumentException(Some("Markdown expansion requires a base URI"))
+    }
+}
+
+/** Immutable configuration for parsing, optional resource expansion and pure display projection. */
+public class MarkdownParseOptions public constructor(
+    /** Syntax profile shared by complete parsing and local semantic editing. */
+    public val profile: MarkdownProfile = MarkdownProfile.Editor,
+    /** Optional resource processing; None preserves source syntax as the preview. */
+    public val expansion: MarkdownExpansionOptions? = None,
+    presenters: List<MarkdownExtensionPresenter> = [],
+    /** Optional serialized background code highlighter; None disables code decorations. */
+    public val codeHighlighter: MarkdownCodeHighlighter? = Some(MarkdownDefaultCodeHighlighter())
+) {
+    /** Owned presenter registrations used for inline and block projection. */
+    public val presenters: Array<MarkdownExtensionPresenter> = presenters.toArray()
+    internal val extensionPresenters = MdExtensionPresenters(this.presenters)
+}
+
+/** Original syntax is used for edits; preview syntax may additionally contain generated content. */
+public class MarkdownParsedDocument internal constructor(
+    /** Complete original-source syntax used by edits, navigation and folding. */
+    public val source: ParsedMarkdown,
+    /** Optional expanded document and source map, retained independently of the original syntax. */
+    public val processed: ProcessedMarkdown?,
+    /** Configuration used to produce this immutable parse result. */
+    public val options: MarkdownParseOptions,
+    previous: MarkdownParsedDocument? = None
+) {
+    /** Indexed extension occurrences in the original source snapshot. */
+    public val sourceExtensions: MarkdownExtensionIndex = mdExtensionIndexFor(
+        source,
+        previous,
+        false
+    )
+    /** Indexed extension occurrences in the displayed, possibly expanded syntax. */
+    public val previewExtensions: MarkdownExtensionIndex = if (preview === source)
+        sourceExtensions
+    else
+        mdExtensionIndexFor(preview, previous, true)
+    /** Original-source heading and anchor index. */
+    public val sourceNavigation: MarkdownNavigation = mdNavigationIndex(
+        source,
+        previous?.sourceNavigation
+    )
+    /** Original-source foldable heading, code and front-matter intervals. */
+    public val sourceFolds: MarkdownFoldIndex = mdFoldIndex(
+        source,
+        sourceNavigation,
+        previous?.sourceFolds
+    )
+    /** Heading and anchor index for the displayed syntax. */
+    public val previewNavigation: MarkdownNavigation = if (preview === source)
+        sourceNavigation
+    else
+        mdNavigationIndex(preview, previous?.previewNavigation)
+    /** Recognized code decorations in original-source coordinates. */
+    public val sourceHighlights: MarkdownCodeHighlights = mdHighlightCode(
+        source,
+        options.codeHighlighter,
+        previous?.sourceHighlights
+    )
+    /** Markdown syntax and code decorations for the source viewport. */
+    public val sourceSyntax: MarkdownSourceHighlights = mdSourceSyntax(
+        source,
+        sourceHighlights,
+        previous?.sourceSyntax
+    )
+    /** Code decorations for the displayed syntax. */
+    public val previewHighlights: MarkdownCodeHighlights = if (preview === source)
+        sourceHighlights
+    else
+        mdHighlightCode(preview, options.codeHighlighter, previous?.previewHighlights)
+    internal val display: MdDisplayDocument = mdProjectMarkdown(
+        preview,
+        previous?.display,
+        options.extensionPresenters,
+        Some(previewHighlights),
+        Some(previewNavigation),
+        previewExtensions
+    )
+    /** Expanded complete syntax when processing is enabled, otherwise the original syntax. */
+    public val preview: ParsedMarkdown
+        get() = when (processed) {
+            case Some(val result) -> result.expanded
+            case None -> source
+        }
+    /** Original immutable source snapshot represented by this result. */
+    public val snapshot: MarkdownSnapshot get() = source.snapshot
+    /** Diagnostics for displayed parsing or resource processing, with their documented source ranges. */
+    public val diagnostics: Array<MarkdownDiagnostic>
+        get() = when (processed) {
+            case Some(val result) -> result.diagnostics
+            case None -> source.diagnostics
+        }
+}
+
+private fun mdExtensionIndexFor(
+    parsed: ParsedMarkdown,
+    previous: MarkdownParsedDocument?,
+    preview: Boolean
+): MarkdownExtensionIndex {
+    when (previous) {
+        case Some(val value) -> {
+            val old = if (preview) value.preview else value.source
+            if (old === parsed)
+                return if (preview) value.previewExtensions else value.sourceExtensions
+        }
+
+        case None -> Unit
+    }
+    return parsed.extensionIndex()
+}
+
+private fun mdNavigationIndex(
+    parsed: ParsedMarkdown,
+    previous: MarkdownNavigation?
+): MarkdownNavigation {
+    when (previous) {
+        case Some(val value) -> if (value.parsed === parsed) return value
+        case None -> Unit
+    }
+    return parsed.navigation()
+}
+
+/** Observable idle, pending, current ready or failed parsing state. */
+public enum MarkdownParseState {
+    Idle(MarkdownSnapshot),
+    Pending(MarkdownSnapshot, MarkdownParsedDocument?),
+    Ready(MarkdownParsedDocument),
+    Failed(MarkdownSnapshot, Throwable, MarkdownParsedDocument?),
+    Closed
+}
+
+internal class MdParseRequest(val snapshot: MarkdownSnapshot, val options: MarkdownParseOptions)
+
+internal enum MdParseOutcome {
+    Success(MarkdownParsedDocument),
+    Failure(Throwable)
+}
+
+internal class MdParseCompletion(val request: MdParseRequest, val outcome: MdParseOutcome)
+
+/** Owned by the serialized parse work, never accessed by UI reads or layout. */
+internal class MdParseEngine {
+    private var options: MarkdownParseOptions? = None
+    private var session: MarkdownProcessingSession? = None
+    private var previous: MarkdownParsedDocument? = None
+
+    fun parse(request: MdParseRequest): MarkdownParsedDocument {
+        val same = when (options) {
+            case Some(val previous) -> previous === request.options
+            case None -> false
+        }
+        if (!same) {
+            options = Some(request.options)
+            session = when (request.options.expansion) {
+                case Some(val expansion) ->
+                    Some(MarkdownProcessingSession(expansion.resolver, expansion.processors))
+                case None -> None
+            }
+        }
+        val result = when (request.options.expansion) {
+            case Some(val expansion) -> {
+                val result = session!!
+                    .process(
+                        request.snapshot,
+                        expansion.baseUri,
+                        request.options.profile
+                    )
+                when (previous) {
+                    case Some(val value) -> {
+                        val sameProcessed = when (value.processed) {
+                            case Some(val old) -> old === result
+                            case None -> false
+                        }
+                        if (value.options === request.options && sameProcessed) return value
+                    }
+
+                    case None -> Unit
+                }
+                MarkdownParsedDocument(
+                    result.sourceParsed,
+                    Some(result),
+                    request.options,
+                    previous
+                )
+            }
+
+            case None -> {
+                when (previous) {
+                    case Some(val value) -> {
+                        if (value.options ===
+                            request.options &&
+                            value.snapshot.documentId ===
+                            request.snapshot.documentId &&
+                            value.snapshot.revision ==
+                            request.snapshot.revision
+                        )
+                            return value
+                    }
+
+                    case None -> Unit
+                }
+                MarkdownParsedDocument(
+                    parseMarkdown(request.snapshot, request.options.profile),
+                    None,
+                    request.options,
+                    previous
+                )
+            }
+        }
+        previous = Some(result)
+        return result
+    }
+
+    fun clear() {
+        options = None
+        session = None
+        previous = None
+    }
+}

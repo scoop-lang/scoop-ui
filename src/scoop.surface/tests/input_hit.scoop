@@ -1,0 +1,296 @@
+package scoop.surface
+
+import scoop.graphics.*
+import scoop.test.*
+import scoop.window.ElementState
+
+@Test
+private class InputHitTest {
+    @Test
+    fun `indexed placements preserve order and accepted lookup across discarded frames`() {
+        InputRig()
+            .use { rig ->
+                val areas = Array<InputArea>(96L) { index -> rig.area(f"row-${index}") }
+                rig
+                    .frame { frame, canvas ->
+                        for (index in 0L..<areas.size)
+                            frame
+                                .place(canvas, areas[index], Rect(index.toDouble(), 0.0, 1.0, 20.0))
+                    }
+                for (index in 0L..<areas.size)
+                    assertEquals(
+                        Some(Rect(index.toDouble(), 0.0, 1.0, 20.0)),
+                        areas[index].windowBounds
+                    )
+                for (y in [20.0, 40.0, 60.0]) {
+                    rig
+                        .frame { frame, canvas ->
+                            for (index in 0L..<areas.size)
+                                frame
+                                    .place(
+                                        canvas,
+                                        areas[index],
+                                        Rect(index.toDouble(), y, 1.0, 20.0)
+                                    )
+                        }
+                    for (index in 0L..<areas.size)
+                        assertEquals(
+                            Some(Rect(index.toDouble(), y, 1.0, 20.0)),
+                            areas[index].windowBounds
+                        )
+                }
+                rig
+                    .router
+                    .beginFrame()
+                    .use { frame ->
+                        rig
+                            .surface
+                            .draw { canvas ->
+                                frame.place(canvas, areas[0L], Rect(100.0, 100.0, 20.0, 20.0))
+                                assertFailsWith<IllegalArgumentException> {
+                                    frame.place(canvas, areas[0L], Rect(0.0, 0.0, 1.0, 20.0))
+                                }
+                                frame.place(canvas, areas[1L], Rect(120.0, 100.0, 20.0, 20.0))
+                            }
+                    }
+                assertEquals(Some(Rect(0.0, 60.0, 1.0, 20.0)), areas[0L].windowBounds)
+                rig
+                    .frame { frame, canvas ->
+                        var index = areas.size
+                        while (index > 0L) {
+                            index -= 1L
+                            frame.place(canvas, areas[index], Rect(0.0, 0.0, 40.0, 40.0))
+                        }
+                    }
+                assertTrue(rig.router.hitInput(Point(10.0, 10.0))[0L].scope === areas[0L].scope)
+                rig
+                    .frame { frame, canvas ->
+                        frame.place(canvas, areas[95L], Rect(20.0, 20.0, 40.0, 40.0))
+                    }
+                for (index in 0L..<95L)
+                    assertEquals(None, areas[index].windowBounds)
+                assertEquals(Some(Rect(20.0, 20.0, 40.0, 40.0)), areas[95L].windowBounds)
+            }
+    }
+
+    @Test
+    fun `failed placements can retry and superseded candidates only release their own geometry`() {
+        InputRig()
+            .use { rig ->
+                val area = rig.area("stable")
+                val previous = rig.router.beginFrame()
+                try {
+                    rig
+                        .surface
+                        .draw { canvas ->
+                            assertFailsWith<IllegalArgumentException> {
+                                previous.place(canvas, area, Rect(0.0, 0.0, -1.0, 20.0))
+                            }
+                            previous.place(canvas, area, Rect(0.0, 0.0, 20.0, 20.0))
+                        }
+                    rig
+                        .router
+                        .beginFrame()
+                        .use { current ->
+                            rig
+                                .surface
+                                .draw { canvas ->
+                                    assertFailsWith<IllegalStateException> {
+                                        previous.place(canvas, area, Rect(10.0, 10.0, 20.0, 20.0))
+                                    }
+                                    current.place(canvas, area, Rect(90.0, 30.0, 20.0, 20.0))
+                                }
+                            assertFailsWith<IllegalStateException> { previous.take() }
+                            rig.router.publish(current)
+                        }
+                    previous.close()
+                    assertEquals(Some(Rect(90.0, 30.0, 20.0, 20.0)), area.windowBounds)
+                    rig
+                        .frame { frame, canvas ->
+                            frame.place(canvas, area, Rect(20.0, 10.0, 20.0, 20.0))
+                        }
+                    assertEquals(Some(Rect(20.0, 10.0, 20.0, 20.0)), area.windowBounds)
+                } finally {
+                    previous.close()
+                }
+            }
+    }
+
+    @Test
+    fun `accepted hits freeze logical coordinates without following capture or changing focus`() {
+        InputRig()
+            .use { rig ->
+                val background = rig.area("background", true)
+                val parent = rig.area("parent")
+                val group = rig.router.createScope(Some(parent.scope)) { _, _ -> Unit }
+                val child = rig.area("child", parent = Some(group))
+                rig
+                    .frame { frame, canvas ->
+                        frame.place(canvas, background, Rect(0.0, 0.0, 300.0, 200.0))
+                        frame.place(canvas, parent, Rect(0.0, 0.0, 5.0, 5.0))
+                        canvas.translate(40.0, 20.0)
+                        canvas.scale(2.0, 2.0)
+                        canvas.clipRect(Rect(0.0, 0.0, 20.0, 20.0))
+                        frame.place(canvas, child, Rect(0.0, 0.0, 40.0, 40.0))
+                    }
+                rig.button(5.0, 100.0, ElementState.Pressed)
+                rig.log.events.clear()
+                val invalidations = rig.log.invalidations
+                val acceptedRevision = rig.router.observeHitRevision()
+                val route = rig.router.hitInput(Point(50.0, 30.0))
+                assertEquals(4L, route.size)
+                assertTrue(route[0L].scope === child.scope)
+                assertEquals(Some(Point(5.0, 5.0)), route[0L].localPosition)
+                assertTrue(route[1L].scope === group)
+                assertEquals(None, route[1L].localPosition)
+                assertTrue(route[2L].scope === parent.scope)
+                assertEquals(Some(Point(50.0, 30.0)), route[2L].localPosition)
+                assertTrue(route[3L].scope === rig.router.rootScope)
+                assertEquals(None, route[3L].localPosition)
+                assertTrue(rig.router.pressed!![0L] === background.scope)
+                assertTrue(background.hasFocus)
+                assertTrue(background.scope.isHovered)
+                assertFalse(child.scope.isHovered)
+                assertEquals(Some(Point(5.0, 100.0)), background.pointerPosition)
+                assertEquals(0L, rig.log.events.size)
+                assertEquals(invalidations, rig.log.invalidations)
+                assertTrue(rig.router.hitInput(Point(90.0, 30.0))[0L].scope === background.scope)
+                rig
+                    .router
+                    .beginFrame()
+                    .use { frame ->
+                        rig
+                            .surface
+                            .draw { canvas ->
+                                canvas.translate(100.0, 100.0)
+                                frame.place(canvas, child, Rect(0.0, 0.0, 40.0, 40.0))
+                            }
+                    }
+                assertEquals(acceptedRevision, rig.router.observeHitRevision())
+                assertTrue(rig.router.hitInput(Point(50.0, 30.0))[0L].scope === child.scope)
+                rig
+                    .frame { frame, canvas ->
+                        frame.place(canvas, parent, Rect(0.0, 0.0, 300.0, 200.0))
+                        canvas.translate(100.0, 100.0)
+                        frame.place(canvas, child, Rect(0.0, 0.0, 40.0, 40.0))
+                    }
+                assertTrue(acceptedRevision != rig.router.observeHitRevision())
+                assertTrue(rig.router.hitInput(Point(50.0, 30.0))[0L].scope === parent.scope)
+                assertEquals(Some(Point(5.0, 5.0)), route[0L].localPosition)
+            }
+    }
+
+    @Test
+    fun `revision follows accepted paths even when their outer bounds stay fixed`() {
+        InputRig()
+            .use { rig ->
+                val background = rig.area("background")
+                val foreground = rig.area("foreground")
+                val bounds = Rect(0.0, 0.0, 80.0, 80.0)
+                val center = Point(40.0, 40.0)
+                val initial = rig.router.observeHitRevision()
+                val solid = { frame: InputFrame, canvas: Canvas ->
+                    frame.place(canvas, background, bounds)
+                    frame.place(canvas, foreground, bounds)
+                }
+                rig.frame(solid)
+                val filled = rig.router.observeHitRevision()
+                assertTrue(initial != filled)
+                assertTrue(rig.router.hitInput(center)[0L].scope === foreground.scope)
+                foreground.setCaret(Some(Rect(4.0, 8.0, 1.0, 16.0)), Some(1L))
+                rig.frame(solid)
+                assertEquals(filled, rig.router.observeHitRevision())
+                path(FillRule.EvenOdd) {
+                    addRect(bounds)
+                    addRect(Rect(20.0, 20.0, 40.0, 40.0))
+                }
+                    .use { hole ->
+                        rig
+                            .frame { frame, canvas ->
+                                frame.place(canvas, background, bounds)
+                                frame.place(canvas, foreground, hole)
+                            }
+                    }
+                assertTrue(filled != rig.router.observeHitRevision())
+                assertTrue(rig.router.hitInput(center)[0L].scope === background.scope)
+                val group = rig.router.createScope(None) { _, _ -> Unit }
+                val beforeReparent = rig.router.observeHitRevision()
+                rig.router.reparent(foreground.scope, Some(group))
+                assertTrue(beforeReparent != rig.router.observeHitRevision())
+                val beforeDisable = rig.router.observeHitRevision()
+                group.enabled = false
+                assertTrue(beforeDisable != rig.router.observeHitRevision())
+            }
+    }
+
+    @Test
+    fun `hit queries retain exact path holes and current eligibility`() {
+        InputRig()
+            .use { rig ->
+                val background = rig.area("background")
+                val ring = rig.area("ring")
+                path(FillRule.EvenOdd) {
+                    addOval(Rect(0.0, 0.0, 80.0, 80.0))
+                    addOval(Rect(20.0, 20.0, 40.0, 40.0))
+                }
+                    .use { shape ->
+                        rig
+                            .frame { frame, canvas ->
+                                frame.place(canvas, background, Rect(0.0, 0.0, 300.0, 200.0))
+                                frame.place(canvas, ring, shape)
+                            }
+                    }
+                assertTrue(rig.router.hitInput(Point(10.0, 40.0))[0L].scope === ring.scope)
+                assertTrue(rig.router.hitInput(Point(40.0, 40.0))[0L].scope === background.scope)
+                assertTrue(rig.router.hitInput(Point(79.0, 1.0))[0L].scope === background.scope)
+                ring.ignoreSelf = true
+                assertTrue(rig.router.hitInput(Point(10.0, 40.0))[0L].scope === background.scope)
+                ring.ignoreSelf = false
+                ring.scope.enabled = false
+                assertTrue(rig.router.hitInput(Point(10.0, 40.0))[0L].scope === background.scope)
+                ring.scope.enabled = true
+                ring.close()
+                assertTrue(rig.router.hitInput(Point(10.0, 40.0))[0L].scope === background.scope)
+                assertEquals(0L, rig.router.hitInput(Point(300.0, 10.0)).size)
+                val beforeClose = rig.router.observeHitRevision()
+                rig.router.close()
+                assertTrue(beforeClose != rig.router.observeHitRevision())
+                assertEquals(0L, rig.router.hitInput(Point(10.0, 40.0)).size)
+            }
+    }
+
+    @Test
+    fun `all-input boundaries constrain the returned path while focus-only boundaries do not`() {
+        InputRig()
+            .use { rig ->
+                val outer = rig.area("outer")
+                val group = rig.router.createScope(Some(outer.scope)) { _, _ -> Unit }
+                val inner = rig.area("inner", parent = Some(group))
+                val outside = rig.area("outside")
+                rig
+                    .frame { frame, canvas ->
+                        frame.place(canvas, inner, Rect(100.0, 0.0, 50.0, 50.0))
+                        frame.place(canvas, outside, Rect(0.0, 0.0, 300.0, 200.0))
+                    }
+                InputBoundary(group)
+                    .use { boundary ->
+                        val route = rig.router.hitInput(Point(110.0, 10.0))
+                        assertEquals(2L, route.size)
+                        assertTrue(route[0L].scope === inner.scope)
+                        assertTrue(route[1L].scope === group)
+                        assertEquals(0L, rig.router.hitInput(Point(10.0, 10.0)).size)
+                        boundary.update(InputBoundaryMode.FocusOnly, true)
+                        assertTrue(
+                            rig.router.hitInput(Point(110.0, 10.0))[0L].scope === outside.scope
+                        )
+                        boundary.update(InputBoundaryMode.AllInput, true)
+                        group.close()
+                        assertEquals(0L, rig.router.hitInput(Point(110.0, 10.0)).size)
+                        boundary.close()
+                        assertTrue(
+                            rig.router.hitInput(Point(110.0, 10.0))[0L].scope === outside.scope
+                        )
+                    }
+            }
+    }
+}

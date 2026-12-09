@@ -1,0 +1,156 @@
+package scoop.window.asyncio
+
+import scoop.asyncio.*
+import scoop.window.*
+import scoop.window.hmos.HarmonyApplication
+import scoop.window.asyncio.hmos.HarmonyEventLoopHost
+import scoop.platform.io.standardError
+import scoop.platform.io.writeLine
+
+/** Connects one Harmony window inside an attached root scope; close at page disconnection. */
+@Unsafe
+public fun attachHarmonyWindow(
+    loop: Ptr<Unit>,
+    handler: ApplicationHandler,
+    onConnected: (HarmonyApplication, Window) -> Unit,
+    onClosed: (Throwable?) -> Unit
+): Closeable {
+    val owner = HarmonyWindowOwner(HarmonyEventLoopHost(loop), loop, handler, onConnected, onClosed)
+    owner.start()
+    return owner
+}
+
+private class HarmonyWindowOwner(
+    private val host: HarmonyEventLoopHost,
+    private val loop: Ptr<Unit>,
+    private val handler: ApplicationHandler,
+    private val onConnected: (HarmonyApplication, Window) -> Unit,
+    private val onClosed: (Throwable?) -> Unit
+) : Closeable, ApplicationHandler {
+    private var application: HarmonyApplication? = None
+    private var window: Window? = None
+    private var session: EventLoopSession? = None
+    private var cancellation: Disposable? = None
+    private var proxy: ApplicationProxy? = None
+    private var closing = false
+    private var ioClosed = false
+    private var reported = false
+    private var failure: Throwable? = None
+
+    fun start() {
+        val io = eventLoop()
+            .attach(host) { error ->
+                session = None
+                ioClosed = true
+                cancellation?.dispose()
+                cancellation = None
+                when (error) {
+                    case Some(val value) -> recordFailure(value)
+                    case None -> {}
+                }
+                close()
+                complete()
+            }
+        session = Some(io)
+        io
+            .post {
+                val scope = this;
+                val owner = this @HarmonyWindowOwner
+                if (owner.closing) return@post
+                context(ScopeBinding(scope)) {
+                    @Unsafe {
+                        val app = HarmonyApplication(
+                            owner.loop,
+                            owner,
+                            Some { error ->
+                                owner.recordFailure(error)
+                                owner.close()
+                            }
+                        )
+                        owner.application = Some(app)
+                        val window = app.connect()
+                        owner.cancellation = Some(
+                            scope
+                                .job
+                                .invokeOnCancellation { owner.proxy?.post { _ -> owner.close() } }
+                        )
+                        if (!owner.closing) owner.onConnected(app, window)
+                    }
+                }
+            }
+    }
+
+    /** Forwards native application events into the asynchronous window host. */
+    public override fun onEvent(active: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case SceneConnected(val value) -> {
+                window = Some(value)
+                proxy = Some(active.proxy())
+            }
+
+            case Window(_, Destroyed) -> window = None
+            else -> {}
+        }
+        try {
+            handler.onEvent(active, event)
+        } catch (error: Throwable) {
+            recordFailure(error)
+            close()
+        }
+        when (event) {
+            case Window(_, Destroyed) -> {
+                close();
+                complete()
+            }
+
+            case Exiting -> session?.requestClose()
+            else -> {}
+        }
+    }
+
+    private fun recordFailure(error: Throwable) {
+        failure = Some(
+            when (failure) {
+                case Some(val primary) -> ResourceUseException(primary, error)
+                case None -> error
+            }
+        )
+    }
+
+    private fun complete() {
+        if (!ioClosed || reported) return
+        when (window) {
+            case Some(_) -> return
+            case None -> {}
+        }
+        reported = true
+        application = None
+        proxy = None
+        try {
+            onClosed(failure)
+        } catch (error: Throwable) {
+            try {
+                val message = if (error is Exception)
+                    error.message ?: "callback failed"
+                else
+                    "callback failed"
+                standardError.writeLine("scoop.window.asyncio attachHarmonyWindow: " + message)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    /** Releases this attachment or native resource once; repeated calls have no effect. */
+    public override fun close() {
+        if (!host.isCurrentThread())
+            throw IllegalStateException(Some("Harmony window close requires the NAPI main thread"))
+        if (closing) return
+        closing = true
+        try {
+            application?.close()
+        } catch (error: Throwable) {
+            recordFailure(error)
+        } finally {
+            session?.requestClose()
+        }
+    }
+}

@@ -1,0 +1,150 @@
+package scoop.tests.ui.component.accessibility
+
+import scoop.platform.time.MonotonicTimeSource
+import scoop.test.*
+import scoop.tests.ui.accessibility.native.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.window.*
+import scoop.window.native.*
+
+@Test
+private class NativeControlActionsTest {
+    @Test(useProcess = true)
+    fun `pressing a quit button through accessibility lets the application exit normally`() {
+        NativeActionProbe(false)
+            .use { probe ->
+                probe.run()
+                assertEquals(1, probe.presses)
+            }
+    }
+
+    @Test(useProcess = true)
+    fun `show menu opens the native context menu and disabling it preserves the child button`() {
+        NativeActionProbe(true)
+            .use { probe ->
+                probe.run()
+                assertTrue(probe.menuClosed)
+                assertEquals(1, probe.presses)
+            }
+    }
+}
+
+private class NativeActionProbe(private val withMenu: Boolean) : Closeable {
+    private val menuEnabled = state(true)
+    private val popup = NativePopupHandle()
+    private var buttonNode: NativeNode? = None
+    private var group: NativeNode? = None
+    private var calls: NativeCalls? = None
+    private var started = false
+    var presses = 0
+    var menuClosed = false
+
+    fun run() {
+        context(glassAccessibilityTheme()) {
+            UiHost { host, active, event ->
+                when (event) {
+                    case Resumed -> {
+                        active
+                            .setControlFlow(
+                                ControlFlow
+                                    .WaitUntil(MonotonicTimeSource.now() + Duration.seconds(10L))
+                            )
+                        val window = active.createWindow()
+                        host.attach(window, { scope -> ActionRoot(this, scope) })
+                        buttonNode = Some(findButton(window))
+                        calls = Some(
+                            NativeCalls(active.proxy()) { tag, result ->
+                                assertEquals(1, result)
+                                if (tag == 1) {
+                                    assertTrue(popup.isPending)
+                                    popup.cancel()
+                                }
+                            }
+                        )
+                    }
+
+                    case AboutToWait ->
+                        if (!started && (buttonNode?.flag(2) ?: false)) {
+                            started = true
+                            if (withMenu) {
+                                group = buttonNode!!.parent()
+                                assertTrue(
+                                    group!!.flag(8),
+                                    Some("context menu must offer AXShowMenu")
+                                )
+                                calls!!.post(group!!, 1, action = 8)
+                            } else
+                                calls!!.post(buttonNode!!, 0)
+                        }
+                    case NewEvents(StartCause.Deadline) ->
+                        fail(Some("native control action timed out"))
+                    else -> {}
+                }
+            }
+                .use { host -> Application().run(host) }
+        }
+    }
+    fun content(active: ActiveApplication): View {
+        val quit = button(
+            "Quit",
+            {
+                presses += 1;
+                active.requestExit()
+            }
+        ) { semantics = ComponentSemantics(automationId = Some("quit")) }
+        if (!withMenu) return quit
+        val probe = this
+        return nativeContextMenu(
+            quit,
+            nativeMenu { item(ViewKey.Text("inspect"), "Inspect", {}) }
+        ) {
+            enabled = probe.menuEnabled.value
+            handle = Some(probe.popup)
+            onClosed = { result -> probe.closedPopup(active, result) }
+        }
+    }
+    private fun closedPopup(active: ActiveApplication, result: PopupResult) {
+        when (result) {
+            case Cancelled(val reason) -> assertEquals(PopupCancelReason.ExplicitClose, reason)
+            else -> fail(Some("expected popup cancellation"))
+        }
+        menuClosed = true
+        menuEnabled.value = false
+        assertTrue(
+            active
+                .proxy()
+                .post { _ ->
+                    assertFalse(group!!.flag(8))
+                    assertTrue(buttonNode!!.flag(3))
+                    calls!!.post(buttonNode!!, 0)
+                }
+        )
+    }
+    public override fun close() {
+        calls?.close()
+        group?.close()
+        buttonNode?.close()
+    }
+}
+
+private class ActionRoot(private val probe: NativeActionProbe, scope: ComponentScope) :
+    Component(scope) {
+    public override fun render(): View = probe.content(scope.application)
+}
+
+private fun findButton(window: Window): NativeNode {
+    @Unsafe {
+        return window
+            .acquireNativeWindow()
+            .use { lease ->
+                @Unsafe {
+                    return@use when (lease.handle) {
+                        case AppKit(_, val view) ->
+                            NativeNode(nativeRoot(view)!!).use { tree -> tree.find("quit")!! }
+                    }
+                }
+            }
+    }
+}

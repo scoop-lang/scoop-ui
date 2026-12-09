@@ -1,0 +1,167 @@
+package scoop.window
+
+import scoop.window.accessibility.AccessibilityProvider
+import scoop.window.accessibility.SemanticIdentity
+import scoop.window.ios.UIKitEditMenu
+import scoop.window.native.NativeWindowLease
+
+/** The window installed into one connected UIWindowScene. */
+public class Window internal constructor(internal val owner: WindowOwner) {
+    /** Stable identity of this window within the application. */
+    public val id: WindowId get() = owner.id
+    /**
+     * Whether this native window is open, closing, or destroyed.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     */
+    public val state: WindowState
+        get() {
+            owner.application.checkThread()
+            return owner.phase
+        }
+    /**
+     * Latest content dimensions, backing scale, and safe-area snapshot.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     * @throws scoop.window.WindowException If the window is no longer open.
+     */
+    public val metrics: WindowMetrics? get() = Some(owner.snapshot().metrics())
+    /**
+     * Current focus, visibility, and occlusion snapshot.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     */
+    public val activity: WindowActivity get() = owner.activitySnapshot()
+    /**
+     * Whether this window is closed or its scene cannot currently accept input.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     * @throws scoop.window.WindowException If the window is no longer open.
+     */
+    public val isInputBlocked: Boolean get() = owner.inputBlocked
+    /**
+     * Whether the native scene currently has keyboard focus.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     */
+    public val isFocused: Boolean get() = activity.focused
+    /**
+     * Whether the native scene is currently visible.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     */
+    public val isVisible: Boolean get() = activity.visible
+    /**
+     * Whether the native scene is currently occluded.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     */
+    public val isOccluded: Boolean get() = activity.occluded
+    /**
+     * Light or dark appearance reported by the current native view snapshot.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     * @throws scoop.window.WindowException If the window is no longer open.
+     */
+    public val observedTheme: Theme?
+        get() = Some(if (owner.snapshot().dark != 0) Theme.Dark else Theme.Light)
+
+    /**
+     * Observes later changes to the window activity snapshot; close the result to stop delivery.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     * @throws scoop.window.WindowException If the window is no longer open.
+     */
+    public fun observeActivity(callback: (WindowActivity) -> Unit): Closeable {
+        owner.requireOpen()
+        val value = WindowActivityObserver(owner, activity, callback)
+        owner.activityObservers.add(value)
+        return value
+    }
+    /**
+     * Creates a deadline callback owned by this window's application.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     * @throws scoop.window.WindowException If the window is no longer open.
+     */
+    public fun createDeadline(callback: () -> Unit): WindowDeadline {
+        owner.requireOpen()
+        val value = WindowDeadline(owner, callback)
+        owner.application.deadlines.add(value)
+        return value
+    }
+    /**
+     * Marks the window dirty and wakes the application event loop.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     * @throws scoop.window.WindowException If the window is no longer open.
+     */
+    public fun requestRedraw() {
+        owner.requireOpen()
+        owner.dirty = true
+        owner.application.mailbox.wake()
+    }
+    /**
+     * Checks that the native window is open before its frame is presented.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     * @throws scoop.window.WindowException If the window is no longer open.
+     */
+    public fun prePresentNotify() {
+        owner.requireOpen()
+    }
+}
+
+internal class WindowOwner(
+    val application: ApplicationOwner,
+    val id: WindowId,
+    val scene: Ptr<Unit>,
+    native: Ptr<Unit>
+) {
+    var pointer: Ptr<Unit>? = Some(native)
+    var phase = WindowState.Open
+    var dirty = true
+    var dispatchingContact: ContactState? = None
+    var capturedDrag: ContactId? = None
+    var dragSession: DragSession? = None
+    var dropTarget: DropTarget? = None
+    var editMenu: UIKitEditMenu? = None
+    var textCommands: TextCommandAvailability? = None
+    val semanticIdentity = SemanticIdentity()
+    var accessibility: AccessibilityProvider? = None
+    val inputBlocked: Boolean get() = phase != WindowState.Open || snapshot().focused == 0
+    var leases = 0L
+    val closingLeases = ArrayList<NativeWindowLease>()
+    val activityObservers = ArrayList<WindowActivityObserver>()
+
+    fun requireOpen() {
+        application.checkThread()
+        if (phase != WindowState.Open)
+            throw WindowException("window operation", WindowErrorKind.InvalidState)
+    }
+    fun snapshot(): UIKitSnapshot {
+        requireOpen()
+        @Unsafe {
+            return iosSceneSnapshot(pointer!!)
+        }
+    }
+    fun beginClose() {
+        if (phase != WindowState.Open) return
+        phase = WindowState.Closing
+        dirty = false
+        editMenu?.close()
+        dragSession?.close()
+        dropTarget?.close()
+        accessibility?.close()
+        application.retireDeadlines(this)
+        for (observer in activityObservers.toArray())
+            observer.close()
+        try {
+            application.notify(ApplicationEvent.Window(id, WindowEvent.Closing))
+        } finally {
+            for (lease in closingLeases.toArray())
+                lease.requestClose()
+            application.mailbox.wake()
+        }
+    }
+}

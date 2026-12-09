@@ -1,0 +1,272 @@
+package scoop.tests.ui.resizable
+
+import scoop.collections.HashMap
+import scoop.graphics.text.*
+import scoop.math.abs
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.test.*
+import scoop.tests.surface.*
+import scoop.tests.textfonts.testSansBytes
+import scoop.tests.window.sendNativeContact
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.ui.style.shadcn.shadcnTheme
+import scoop.ui.text.TextEditorState
+import scoop.window.*
+import scoop.window.native.*
+
+@Test
+private class ResizableWindowTest {
+    @Test(useProcess = true)
+    fun `native splitters preserve keyed content and constrained state through drag and keyboard cancellation`() {
+        run(false)
+    }
+    @Test(useProcess = true)
+    fun `contact splitters preserve constrained sizes cancellation and keyboard behavior`() {
+        run(true)
+    }
+    private fun run(contacts: Boolean) {
+        val p = SplitProbe(contacts)
+        val host = UiHost { owner, active, event -> p.event(owner, active, event) }
+        try {
+            context(p.theme) {
+                host.use { owner -> Application().run(owner) }
+            }
+            assertTrue(p.finished)
+            assertEquals(8, p.mounts);
+            assertEquals(8, p.unmounts)
+            assertEquals(11, p.commits);
+            assertEquals(7, p.cancels);
+            assertEquals(1, p.nestedCommits)
+            assertEquals("Persistent editor", p.text.text)
+            for (handle in p.handles)
+                assertFalse(handle.isAttached)
+            assertFalse(p.editor.isAttached);
+            assertFalse(p.frames!!.snapshot().attached)
+        } catch (error: Throwable) {
+            println(
+                f"resizable phase=${p.phase}, commits=${p.commits}, cancels=${p.cancels}, mounts=${
+                    p.mounts
+                }"
+            )
+            for (index in 0L ..< p.sizes.value.size) {
+                val value = p.sizes.value[index]
+                println(
+                    f"pane ${index}: fraction=${value.fraction}, collapsed=${
+                        value.collapsed
+                    }, extent=${p.extents[value.key] ?: -1.0}"
+                )
+            }
+            reportSplitFailure(error)
+            for (entry in p.pointerTrace)
+                println(entry)
+            throw error
+        } finally {
+            host.close();
+            p.view?.close();
+            p.frames?.close();
+            p.fonts.close()
+        }
+    }
+}
+
+internal class SplitProbe(val contactInput: Boolean = false) {
+    private var contactId = 0L
+    private var contactDown = false
+    val theme = ThemeSource(shadcnTheme())
+    val fonts = FontCollection(false)
+    val sizes = state<Array<ResizableSize>>(splitInitial())
+    val nested = state<Array<ResizableSize>>([])
+    var beforeUnmount: Array<ResizableSize> = []
+    val text = TextEditorState("Persistent editor")
+    val handles = [FocusHandle(), FocusHandle(), FocusHandle(), FocusHandle()]
+    val editor = FocusHandle()
+    val lead = FocusHandle()
+    val generation = state(0)
+    val extents = HashMap<ViewKey, Double>()
+    val pointerTrace = ArrayList<String>()
+    var rendered = -1
+    var phase = 0
+    var mounts = 0
+    var unmounts = 0
+    var commits = 0
+    var nestedCommits = 0
+    var cancels = 0
+    var reject = false
+    var enabled = true
+    var vertical = false
+    var rtl = false
+    var narrow = false
+    var zero = false
+    var gone = false
+    var reordered = false
+    var preventRelease = false
+    var finished = false
+    var native: Window? = None
+    var frames: FrameProbe? = None
+    var view: ViewProbe? = None
+    var quiet: FrameSnapshot? = None
+    val deadline = MonotonicTimeSource.now() + Duration.seconds(70L)
+    init {
+        for (family in theme.current.value.tokens.typography.body.families)
+            fonts.register(testSansBytes, family)
+    }
+    fun event(host: UiHost, active: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                val window =
+                    active.createWindow(
+                        windowAttributes {
+                            title = "Scoop resizable test";
+                            size = LogicalSize(560.0, 610.0)
+                        }
+                    )
+                native = Some(window);
+                view = Some(observeWindow(window));
+                frames = Some(observeFrames(window))
+                window.setWindowLevel(WindowLevel.AlwaysOnTop)
+                host.attach(window, { mount -> SplitScene(this, scope = mount) });
+                window.requestFocus();
+                wait(active)
+            }
+            case NewEvents(StartCause.Deadline) -> {
+                assertTrue(MonotonicTimeSource.now() < deadline, Some("resizable timeout"))
+                if (settled()) {
+                    splitAdvance(this)
+                    if (phase < 53)
+                        generation.value += 1
+                    phase += 1
+                } else
+                    if (!native!!.isFocused)
+                        native!!.requestFocus()
+                if (phase < 57)
+                    wait(active)
+            }
+            case Window(_, WindowEvent.Destroyed) -> {
+                finished = phase == 57;
+                active.requestExit()
+            }
+            else -> {}
+        }
+    }
+    private fun settled(): Boolean {
+        if (
+            !native!!.isFocused ||
+                rendered <
+                generation.value ||
+                frames!!.snapshot().required ||
+                editor.isPending ||
+                lead.isPending
+        )
+            return false
+        for (handle in handles)
+            if (handle.isPending)
+                return false
+        return true
+    }
+    fun key(code: Int, shift: Boolean = false) {
+        assertTrue(sendSurfaceKey(native!!, code, true, shift = shift))
+        assertTrue(sendSurfaceKey(native!!, code, false, shift = shift))
+    }
+    fun press(x: Double, down: Boolean, y: Double = 170.0) {
+        if (contactInput) {
+            if (down) {
+                contactId += 1L
+                contactDown = true
+                contact(0, x, y)
+            } else {
+                move(x, y)
+                contact(2, x, y)
+                contactDown = false
+            }
+        } else {
+            move(x, y)
+            assertTrue(view!!.button(x, y, down))
+        }
+    }
+    fun move(x: Double, y: Double = 170.0) {
+        if (contactInput) {
+            if (contactDown)
+                contact(1, x, y)
+        } else {
+            pointerTrace.add(f"phase ${phase}: send ${x}, ${y}")
+            assertTrue(moveSurfacePointer(native!!, x, y))
+        }
+    }
+    private fun contact(phase: Int, x: Double, y: Double) {
+        val px =
+            x +
+                if (vertical)
+                    0.0
+                else
+                    12.0
+        val py =
+            y +
+                if (vertical)
+                    12.0
+                else
+                    0.0
+        @Unsafe
+        {
+            val lease = native!!.acquireNativeWindow()
+            try {
+                when (lease.handle) {
+                    case AppKit(_, val view) -> sendNativeContact(view, contactId, 0, phase, px, py)
+                }
+            } finally {
+                lease.close()
+            }
+        }
+    }
+    fun expect(a: Double, b: Double, c: Double) {
+        val expected = [a, b, c]
+        for (index in 0L ..< 3L) {
+            if (expected[index] == 0.0)
+                continue
+            val key = [ViewKey.Text("a"), ViewKey.Text("b"), ViewKey.Text("c")][index]
+            val actual = extents[key] ?: -1.0
+            assertTrue(
+                abs(expected[index] - actual) < 1.0e-7,
+                Some(f"pane ${index}: expected ${expected[index]}, actual ${actual}")
+            )
+        }
+    }
+    private fun wait(active: ActiveApplication) {
+        active.setControlFlow(
+            ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.milliseconds(150L))
+        )
+    }
+}
+
+internal fun splitInitial(): Array<ResizableSize> =
+    [
+        ResizableSize(ViewKey.Text("a"), 0.25),
+        ResizableSize(ViewKey.Text("b"), 0.5),
+        ResizableSize(ViewKey.Text("c"), 0.25)
+    ]
+
+private fun reportSplitFailure(error: Throwable) {
+    if (error is ResourceUseException) {
+        reportSplitFailure(error.primaryFailure);
+        reportSplitFailure(error.cleanupFailure)
+    }
+    else
+        if (error is AssertionFailure) {
+            println(
+                f"${error.location.file}:${error.location.line}: ${error.message ?: "assertion"}"
+            )
+            when (error.expected) {
+                case Text(val value) -> println(f"expected: ${value}");
+                else -> {}
+            }
+            when (error.actual) {
+                case Text(val value) -> println(f"actual: ${value}");
+                else -> {}
+            }
+        } else
+            if (error is Exception)
+                println(error.message ?: "resizable failure")
+}

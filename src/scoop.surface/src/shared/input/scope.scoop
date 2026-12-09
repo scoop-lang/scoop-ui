@@ -1,0 +1,255 @@
+package scoop.surface
+
+import scoop.window.TextCommandAvailability
+
+/** A logical route node, with optional area geometry and independently replaceable handlers. */
+public class InputScope internal constructor(
+    internal val owner: InputRouter,
+    /** Input area associated with this scope, or None for a scope without an area. */
+    public val area: InputArea?,
+    internal var ancestor: InputScope?,
+    handler: (RoutedEventContext, InputEvent) -> Unit
+) : Closeable {
+    internal var closed = false
+    internal var accepts = true
+    internal var defaultActions: Array<InputDefaultAction> = []
+    internal var eventHandlers: Array<InputEventHandler> = []
+    internal var finishedHandlers: Array<InputFinishedHandler> = []
+    private var receive = handler
+    private var capture: (RoutedEventContext, InputEvent) -> Unit = { _, _ -> Unit }
+    private var action: (RoutedEventContext, InputEvent) -> Unit = { _, _ -> Unit }
+    private var finished: (InputEvent) -> Unit = { _ -> Unit }
+    private var press: (InputPress) -> Boolean = { _ -> false }
+    private var textCommands: TextCommandAvailability? = None
+    /**
+     * Text edit commands currently available through this scope.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var textCommandAvailability: TextCommandAvailability?
+        get() {
+            owner.checkThread()
+            return textCommands
+        }
+        set(value) {
+            checkOpen()
+            if (textCommands != value) {
+                textCommands = value
+                owner.dispatch {}
+            }
+        }
+    /**
+     * Whether this resource has been closed.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val isClosed: Boolean
+        get() {
+            owner.checkThread()
+            return closed
+        }
+    /**
+     * Logical availability; an area may still be waiting for a committed placement.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val isEnabledInHierarchy: Boolean
+        get() {
+            owner.checkThread()
+            var cursor: InputScope? = Some(this)
+            while (true) {
+                val current = cursor ?: return true
+                if (current.closed || !current.accepts) return false
+                cursor = current.ancestor
+            }
+        }
+    /**
+     * Logical admission to the current input domain, independent of area placement.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val isInputAllowed: Boolean
+        get() {
+            owner.checkThread()
+            return owner.allows(this)
+        }
+    /**
+     * Logical admission to both the current focus and pointer domains.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val isFocusAllowed: Boolean
+        get() {
+            owner.checkThread()
+            return owner.allowsFocus(this)
+        }
+    /** Active presses, scroll routes, text input, boundaries, and contacts in this scope. */
+    public val activity: InputActivity get() = owner.activityFor(this).value
+    /**
+     * Whether this scope is on the pointer's current hover route.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val isHovered: Boolean
+        get() {
+            owner.checkThread()
+            return !closed && containsScope(owner.hover, this)
+        }
+    /**
+     * Notifies changes of the actual owners, including moves within this subtree.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun observeActivity(handler: () -> Unit): Closeable {
+        checkOpen()
+        val value = InputActivityObserver(this, handler)
+        owner.activityObservers.add(value)
+        return value
+    }
+    /**
+     * Only the current domain root decides a new mouse or contact press.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var beforePress: (InputPress) -> Boolean
+        get() {
+            owner.checkThread()
+            return press
+        }
+        set(value) {
+            checkOpen()
+            press = value
+        }
+    /**
+     * Parent item or group associated with this value.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var parent: InputScope?
+        get() {
+            owner.checkThread()
+            return ancestor
+        }
+        set(value) {
+            checkOpen()
+            owner.reparent(this, value)
+        }
+    /**
+     * Whether the control accepts user input.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var enabled: Boolean
+        get() {
+            owner.checkThread()
+            return accepts
+        }
+        set(value) {
+            checkOpen()
+            if (accepts != value) {
+                accepts = value
+                owner.changed(hitRouting = true)
+            }
+        }
+    /**
+     * Handler called during target and bubble delivery.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var handler: (RoutedEventContext, InputEvent) -> Unit
+        get() {
+            owner.checkThread();
+            return receive
+        }
+        set(value) {
+            checkOpen();
+            receive = value
+        }
+    /**
+     * Handler called while the event travels toward its target.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var captureHandler: (RoutedEventContext, InputEvent) -> Unit
+        get() {
+            owner.checkThread();
+            return capture
+        }
+        set(value) {
+            checkOpen();
+            capture = value
+        }
+    /**
+     * Action called after ordinary delivery unless the default has been prevented.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var defaultAction: (RoutedEventContext, InputEvent) -> Unit
+        get() {
+            owner.checkThread();
+            return action
+        }
+        set(value) {
+            checkOpen();
+            action = value
+        }
+    /**
+     * Uncancellable cleanup after a routed event, including a prevented release.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var onEventFinished: (InputEvent) -> Unit
+        get() {
+            owner.checkThread()
+            return finished
+        }
+        set(value) {
+            checkOpen()
+            finished = value
+        }
+    internal fun checkOpen() {
+        owner.checkOpen()
+        if (closed) throw IllegalStateException(Some("input scope is closed"))
+    }
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public override fun close() {
+        owner.checkThread()
+        if (closed) return
+        closed = true
+        retireDefaultActions()
+        owner.retireActivity(this)
+        owner.retirePointerObservers(this)
+        owner.detached(this)
+    }
+}
+
+internal fun sameScope(left: InputScope?, right: InputScope?): Boolean = when (left) {
+    case Some(val a) ->
+        when (right) {
+            case Some(val b) -> a === b
+            case None -> false
+        }
+    case None ->
+        when (right) {
+            case Some(_) -> false
+            case None -> true
+        }
+}
+
+internal fun containsScope(path: Array<InputScope>, scope: InputScope): Boolean {
+    for (candidate in path)
+        if (candidate === scope) return true
+    return false
+}
+
+internal fun samePath(left: Array<InputScope>, right: Array<InputScope>): Boolean {
+    if (left.size != right.size) return false
+    for (index in 0L..<left.size)
+        if (left[index] !== right[index]) return false
+    return true
+}

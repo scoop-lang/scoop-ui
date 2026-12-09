@@ -1,0 +1,296 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.ui.style.Theme
+import scoop.window.*
+import scoop.window.accessibility.*
+
+internal class ScrollControlProps(
+    val state: ScrollState,
+    val axes: ScrollAxes,
+    val lineStep: Double,
+    val chain: ScrollChain,
+    val scrollbars: ScrollbarVisibility,
+    val scrollbar: ScrollbarOptions,
+    val enabled: Boolean,
+    val focus: FocusOptions,
+    val paintCache: PaintCachePolicy,
+    val theme: Theme,
+    val style: StyleOverride = styleOverride(),
+    val focusOutline: OutlineStyle? = None,
+    val scrollbarBehavior: ScrollbarBehavior = scrollbarBehavior(),
+    val semantics: ComponentSemantics = ComponentSemantics(),
+    val touchScroll: TouchScrollOptions = TouchScrollOptions(),
+    val scrollPhysics: ScrollPhysicsOptions = ScrollPhysicsOptions()
+) {
+    val bars = ViewportScrollbarOptions(
+        theme,
+        axes,
+        scrollbars,
+        scrollbar,
+        scrollbarBehavior,
+        lineStep,
+        enabled
+    )
+}
+
+private class ScrollSurface(
+    val theme: Theme,
+    val style: StyleOverride,
+    val focusOutline: OutlineStyle?,
+    val bounds: Rect,
+    val visual: SurfaceVisual,
+    val direction: LayoutDirection,
+    val geometry: SurfaceGeometry
+) {
+    val contentStyle = geometry.contentStyle
+}
+
+/** Shared input, range publication and themed bars for eager and lazy viewports. */
+internal class ScrollControl(
+    private val scope: ComponentScope,
+    private val props: () -> ScrollControlProps
+) {
+    private val decoration = scope.resource { StylePainter() }
+    val semantics = createComponentSemantics(scope, SemanticRole.ScrollArea)
+    val viewport = scope.scrollViewport(props().state)
+    private val area = scope
+        .createArea(focusable = true) { context, event -> handle(context, event) }
+    private val focus = scope.focusTarget(area, props().focus)
+    private val pan = scope
+        .scrollPan(area, viewport, props().axes, props().chain, props().touchScroll)
+    private val bars = ViewportScrollbars(scope, viewport, area, semantics) { props().bars }
+    private var direction = scope.layoutDirection
+    private var surface: ScrollSurface? = None
+    val gutter: Size get() = bars.gutter
+
+    init {
+        area.scope.defaultAction = { context, event -> handle(context, event) }
+        scope.routeChildren(area)
+        scope.routeSemanticsChildren(semantics)
+        semantics?.bindFocus(Some(focus))
+    }
+    fun update(): Boolean {
+        val value = props()
+        viewport.state = value.state
+        viewport.paintCache = value.paintCache
+        viewport.physics = value.scrollPhysics
+        viewport.reduceMotion = value.theme.tokens.motion.preference == MotionPreference.Reduced
+        pan
+            .update(
+                value.axes,
+                value.chain,
+                if (value.enabled)
+                    value.touchScroll
+                else
+                    TouchScrollOptions(
+                        false,
+                        value.touchScroll.threshold,
+                        value.touchScroll.lockAxis,
+                        value.touchScroll.claimAtBoundary
+                    )
+            )
+        focus.options = value.focus
+        area.scope.enabled = value.enabled
+        semantics?.bindReference(value.semantics.reference)
+        semantics
+            ?.update(
+                value.semantics.properties(enabled = value.enabled),
+                relations = value.semantics.relations
+            )
+        return bars.update()
+    }
+    fun contentViewport(outer: Size, direction: LayoutDirection): Rect = bars
+        .contentViewport(outer, direction)
+    fun layout(
+        viewportSize: Size,
+        contentSize: Size,
+        adjustment: ScrollAdjustment? = None
+    ): ScrollLayout = bars.layout(viewportSize, contentSize, adjustment)
+
+    fun scene(
+        context: SceneContext,
+        layout: ScrollLayout,
+        contentOrigin: Point = Point(0.0, 0.0),
+        children: (SceneContext) -> Unit = { content -> content.children() }
+    ) {
+        val value = props()
+        val size = context.size
+        val presentedDirection = context.layoutDirection
+        val body = contentViewport(size, presentedDirection)
+        if (direction != presentedDirection)
+            context
+                .onFrameComplete { frame ->
+                    if (frame.submission == FrameSubmission.Accepted && scope.isMounted) {
+                        direction = presentedDirection
+                    }
+                }
+        val bounds = Rect(0.0, 0.0, size.width, size.height)
+        when (semantics) {
+            case Some(val handle) -> context.semantics(handle, bounds)
+            case None -> {}
+        }
+        val visual = SurfaceVisual(
+            SurfaceKind.Plain,
+            InteractionVisual(enabled = value.enabled, focusVisible = area.isFocusVisible)
+        )
+        val prepared = prepareSurface(value, bounds, visual, presentedDirection)
+        val geometry = prepared.geometry
+        val painter = bars.painter()
+        drawThemedSurface(context, painter, geometry, visual, SurfaceLayer.Background)
+        decoration
+            .scene(context, bounds, prepared.contentStyle) { local ->
+                local.place(area, bounds)
+                local.save()
+                try {
+                    local.translate(body.x, body.y)
+                    viewport
+                        .present(
+                            local,
+                            layout,
+                            Some(children),
+                            contentOrigin
+                        )
+                } finally {
+                    local.restore()
+                }
+                bars.scene(local, layout)
+            }
+        drawThemedSurface(context, painter, geometry, visual, SurfaceLayer.Foreground)
+    }
+
+    private fun prepareSurface(
+        value: ScrollControlProps,
+        bounds: Rect,
+        visual: SurfaceVisual,
+        direction: LayoutDirection
+    ): ScrollSurface {
+        when (surface) {
+            case Some(val previous) ->
+                if (previous.theme ===
+                    value.theme &&
+                    previous.style ===
+                    value.style &&
+                    previous.focusOutline ==
+                    value.focusOutline &&
+                    previous.bounds ==
+                    bounds &&
+                    previous.visual ==
+                    visual &&
+                    previous.direction ==
+                    direction
+                )
+                    return previous
+            case None -> {}
+        }
+        val geometry = value
+            .theme
+            .surfaceGeometry(
+                bounds,
+                visual,
+                scrollSurfaceOptions(value.style, value.focusOutline),
+                direction
+            )
+        val prepared = ScrollSurface(
+            value.theme, value.style, value.focusOutline, bounds, visual, direction, geometry
+        )
+        surface = Some(prepared)
+        return prepared
+    }
+
+    private fun handle(context: RoutedEventContext, event: InputEvent) {
+        if (context.phase == RoutedPhase.Notification) {
+            when (event) {
+                case FocusChanged(_) -> {
+                    if (scope.isMounted) scope.requestFrame()
+                }
+
+                case FocusVisibilityChanged(_) -> {
+                    if (scope.isMounted) scope.requestFrame()
+                }
+
+                else -> {}
+            }
+            return
+        }
+        if (context.phase != RoutedPhase.Default || !props().enabled) return
+        val input = props()
+        val state = props().state
+        when (event) {
+            case Pointer(InputPointerEvent.Wheel(_, _, val phase, val momentum)) ->
+                viewport
+                    .consumeScroll(
+                        context,
+                        input.lineStep,
+                        input.axes,
+                        input.chain,
+                        phase,
+                        momentum
+                    )
+
+            case Keyboard(val key) -> {
+                if (context.target === area.scope && scrollKey(state, input.axes, direction, key))
+                    context.consume()
+            }
+
+            else -> {}
+        }
+    }
+}
+
+private fun scrollKey(
+    state: ScrollState,
+    axes: ScrollAxes,
+    direction: LayoutDirection,
+    key: KeyEvent
+): Boolean {
+    val modifiers = key.modifiers
+    if (key.state !=
+        ElementState.Pressed ||
+        key.synthetic ||
+        modifiers.control ||
+        modifiers.alt ||
+        modifiers.shift ||
+        modifiers.superKey ||
+        modifiers.function
+    )
+        return false
+    val current = state.snapshot
+    val reversed = !axes.vertical && direction == LayoutDirection.Rtl
+    val step = if (axes.vertical)
+        Point(0.0, current.visibleSize.height)
+    else
+        Point(
+            if (reversed) -current.visibleSize.width else current.visibleSize.width,
+            0.0
+        )
+    val start = Point(
+        if (axes.horizontal) 0.0 else current.offset.x,
+        if (axes.vertical) 0.0 else current.offset.y
+    )
+    val end = Point(
+        if (axes.horizontal) current.maximum.x else current.offset.x,
+        if (axes.vertical) current.maximum.y else current.offset.y
+    )
+    when (key.logicalKey) {
+        case Named(NamedKey.PageUp) -> state.scrollBy(Point(-step.x, -step.y), ScrollOrigin.User)
+        case Named(NamedKey.PageDown) -> state.scrollBy(step, ScrollOrigin.User)
+        case Named(NamedKey.Home) ->
+            state
+                .scrollTo(
+                    if (reversed) end else start,
+                    ScrollOrigin.User
+                )
+        case Named(NamedKey.End) ->
+            state
+                .scrollTo(
+                    if (reversed) start else end,
+                    ScrollOrigin.User
+                )
+        else -> return false
+    }
+    return true
+}

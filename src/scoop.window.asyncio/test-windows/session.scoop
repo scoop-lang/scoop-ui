@@ -1,0 +1,125 @@
+package scoop.window.asyncio
+
+import scoop.asyncio.*
+import scoop.window.*
+import scoop.window.native.*
+import scoop.tests.window.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.platform.time.MonotonicTimeSource
+import scoop.time.Duration
+import scoop.test.*
+
+@Test
+private class Win32AsyncioTest {
+    @Test(useProcess = true)
+    fun `native dialog menu and resize keep timers alive and cancellation drains leases`() {
+        val handler = WindowsSessionHandler()
+        Application().runWithAsyncio(handler)
+        assertTrue(handler.modalTicks > 0)
+        assertTrue(handler.menuTicks > 0)
+        assertTrue(handler.resizeTicks > 0)
+        assertTrue(handler.closing && handler.finished && handler.destroyed)
+    }
+}
+
+private class WindowsSessionHandler: ApplicationHandler {
+    val thread = currentThreadId()
+    var lease: NativeWindowLease? = None
+    var hwnd: Ptr<Unit>? = None
+    var modalTicks = 0
+    var menuTicks = 0
+    var resizeTicks = 0
+    var closing = false
+    var finished = false
+    var destroyed = false
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        assertEquals(thread, currentThreadId())
+        when (event) {
+            case Resumed -> start(application)
+            case NewEvents(StartCause.Deadline) -> fail(Some("Win32 asyncio modal timeout"))
+            case Window(_, WindowEvent.Closing) -> {
+                closing = true
+                assertFailsWith<MissingContextException> { currentApplicationScope() }
+            }
+            case Window(_, WindowEvent.Destroyed) -> {
+                assertTrue(finished)
+                destroyed = true
+            }
+            else -> {}
+        }
+    }
+    private fun start(application: ActiveApplication) {
+        val window =
+            application.createWindow(
+                windowAttributes {
+                    this.title = "Scoop Win32 asyncio"
+                    this.size = LogicalSize(320.0, 180.0)
+                }
+            )
+        window.requestFocus()
+        @Unsafe
+        {
+            lease = Some(window.acquireNativeWindow())
+            when (lease!!.handle) {
+                case Win32(val handle, _) -> hwnd = Some(handle)
+            }
+        }
+        application.setControlFlow(
+            ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(10L))
+        )
+        val scope = currentApplicationScope()
+        val loop = currentEventLoop()
+        scope.launch {
+            try {
+                loop.sleep(Duration.seconds(30L))
+            }
+            finally {
+                nonCancellableScope<Unit> {
+                    loop.sleep(Duration.milliseconds(20L))
+                    try {
+                        assertTrue(this @WindowsSessionHandler.closing)
+                    }
+                    finally {
+                        this @WindowsSessionHandler.finished = true;
+                        this @WindowsSessionHandler.lease!!.close()
+                    }
+                }
+            }
+        }
+        scope.launch {
+            @Unsafe
+            {
+                assertTrue(scheduleNativeMode(this @WindowsSessionHandler.hwnd!!, 1, 250) != 0)
+            }
+            var scheduled = 1
+            while (true) {
+                loop.sleep(Duration.milliseconds(10L))
+                @Unsafe
+                {
+                    when (activeNativeMode()) {
+                        1 -> this @WindowsSessionHandler.modalTicks += 1
+                        2 -> this @WindowsSessionHandler.menuTicks += 1
+                        3 -> this @WindowsSessionHandler.resizeTicks += 1
+                        else -> {}
+                    }
+                    val done = completedNativeModes()
+                    if (done == 3)
+                        break
+                    if (done == scheduled) {
+                        scheduled += 1
+                        assertTrue(
+                            scheduleNativeMode(
+                                this @WindowsSessionHandler.hwnd!!,
+                                scheduled,
+                                250
+                            ) !=
+                                0
+                        )
+                    }
+                }
+            }
+            gcCollect()
+            scope.job.cancel()
+        }
+    }
+}

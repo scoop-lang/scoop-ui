@@ -1,0 +1,167 @@
+package scoop.ui.text
+
+import scoop.graphics.text.*
+import scoop.ui.cleanupUi
+import scoop.ui.throwUi
+import scoop.ui.observeFonts
+
+/** Owns the two native snapshots; replacement publishes only fully built results. */
+internal class ParagraphCache: Closeable {
+    private var current: CachedParagraph? = None
+    private var serial = 0L
+    val generation: Long get() = serial
+
+    val layout: TextLayout get() =
+        (current ?: throw IllegalStateException(Some("paragraph has not been measured"))).layout
+
+    fun retainLayout(): RetainedParagraphLayout =
+        (
+            current ?: throw IllegalStateException(Some("paragraph has not been measured"))
+        ).retained.retain()
+
+    fun update(
+        fonts: FontCollection,
+        content: StyledText,
+        settings: ParagraphStyle,
+        width: Double?,
+        metrics: Array<InlineMetrics>
+    ): TextLayout {
+        observeFonts(fonts)
+        when (current) {
+            case Some(val previous) -> {
+                if (previous.matches(fonts, content, settings)) {
+                    if (previous.width == width && equalMetrics(previous.metrics, metrics))
+                        return previous.layout
+                    val result = previous.selectWidth(width, metrics)
+                    serial += 1L
+                    return result
+                }
+            }
+            case None -> {}
+        }
+        val paragraph = Paragraph(fonts, content, settings)
+        val next =
+            try {
+                CachedParagraph(
+                    fonts,
+                    fonts.revision,
+                    content,
+                    settings,
+                    paragraph,
+                    ParagraphLayout(createLayout(paragraph, width, metrics)),
+                    width,
+                    metrics
+                )
+            } catch (error: Throwable) {
+                throwUi(cleanupUi(Some(error)) { paragraph.close() })
+                throw error
+            }
+        val previous = current
+        current = Some(next)
+        serial += 1L
+        previous?.close()
+        return next.layout
+    }
+
+    public override fun close() {
+        val previous = current
+        current = None
+        previous?.close()
+    }
+}
+
+private class AlternateWidth(var width: Double?, var retained: ParagraphLayout)
+
+private class CachedParagraph(
+    val fonts: FontCollection,
+    val revision: Long,
+    val content: StyledText,
+    val settings: ParagraphStyle,
+    val paragraph: Paragraph,
+    var retained: ParagraphLayout,
+    var width: Double?,
+    var metrics: Array<InlineMetrics>
+) : Closeable {
+    private var alternate: AlternateWidth? = None
+    // Plain text commonly alternates between natural and final widths in a parent layout.
+    fun selectWidth(nextWidth: Double?, nextMetrics: Array<InlineMetrics>): TextLayout {
+        val old = retained
+        val other = alternate
+        if (metrics.size == 0L && nextMetrics.size == 0L && nextWidth != width) {
+            when (other) {
+                case Some(val slot) -> {
+                    val next = if (slot.width == nextWidth)
+                        slot.retained
+                    else {
+                        val created = ParagraphLayout(
+                            createLayout(paragraph, nextWidth, nextMetrics)
+                        )
+                        slot.retained.release()
+                        created
+                    }
+                    slot.width = width
+                    slot.retained = old
+                    retained = next
+                }
+
+                case None -> {
+                    val next = ParagraphLayout(createLayout(paragraph, nextWidth, nextMetrics))
+                    alternate = Some(AlternateWidth(width, old))
+                    retained = next
+                }
+            }
+        } else {
+            retained = ParagraphLayout(createLayout(paragraph, nextWidth, nextMetrics))
+            old.release()
+        }
+        width = nextWidth
+        metrics = nextMetrics
+        return retained.layout
+    }
+    val layout: TextLayout get() = retained.layout
+    fun matches(source: FontCollection, text: StyledText, style: ParagraphStyle): Boolean =
+        fonts ===
+            source &&
+            revision ==
+            source.revision &&
+            content ===
+            text &&
+            settings.alignment ==
+            style.alignment &&
+            settings.direction ==
+            style.direction &&
+            settings.maxLines ==
+            style.maxLines &&
+            settings.ellipsis ==
+            style.ellipsis
+
+    public override fun close() {
+        var failure: Throwable? = None
+        failure = cleanupUi(failure) { retained.release() }
+        failure = cleanupUi(failure) { alternate?.retained?.release() }
+        failure = cleanupUi(failure) { paragraph.close() }
+        throwUi(failure)
+    }
+}
+
+private fun createLayout(
+    paragraph: Paragraph,
+    width: Double?,
+    metrics: Array<InlineMetrics>
+): TextLayout =
+    when (width) {
+        case Some(val value) -> paragraph.layout(value, metrics)
+        case None -> paragraph.layoutUnwrapped(metrics)
+    }
+
+private fun equalMetrics(left: Array<InlineMetrics>, right: Array<InlineMetrics>): Boolean {
+    if (left.size != right.size)
+        return false
+    var index = 0L
+    while (index < left.size) {
+        if (left[index] != right[index])
+            return false
+        index += 1L
+    }
+    return true
+}

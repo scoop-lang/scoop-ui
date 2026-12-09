@@ -1,0 +1,445 @@
+package scoop.ui
+
+import scoop.platform.time.MonotonicInstant
+import scoop.graphics.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.time.*
+import scoop.window.*
+
+/**
+ * Behavior and appearance settings for the hover.
+ *
+ * @throws IllegalArgumentException If a delay is negative or corridorPadding is negative or not
+ *   finite.
+ */
+public class HoverOptions public constructor(
+    /** Delay before a hover popup opens. */
+    public val openDelay: Duration = Duration.milliseconds(300L),
+    /** Delay before a hover popup closes after the pointer leaves. */
+    public val closeDelay: Duration = Duration.milliseconds(150L),
+    /** Time allowed for the pointer to move between related hover surfaces. */
+    public val transitDelay: Duration = Duration.milliseconds(350L),
+    /** Extra space around the pointer corridor between a trigger and its popup. */
+    public val corridorPadding: Double = 6.0,
+    /** Keyboard focus and focus indicator options. */
+    public val focus: Boolean = true,
+    /** Whether the control accepts user input. */
+    public val enabled: Boolean = true,
+    /** Settings for recognizing a held press. */
+    public val longPress: LongPressOptions = LongPressOptions(enabled = false)
+) {
+    init {
+        requireUi(
+            openDelay >=
+                Duration.ZERO &&
+                closeDelay >=
+                Duration.ZERO &&
+                transitDelay >=
+                Duration.ZERO,
+            "negative hover delay"
+        )
+        requireUi(
+            corridorPadding.isFinite() && corridorPadding >= 0.0,
+            "invalid hover corridor padding"
+        )
+    }
+}
+
+private enum HoverWait {
+    Open, Close, Transit
+}
+
+/** Trigger and portal input areas share one bounded hover session and one owner deadline. */
+public class Hover internal constructor(
+    private val scope: ComponentScope,
+    private val trigger: InputArea,
+    private var open: Binding<Boolean>,
+    private var options: HoverOptions
+) : Closeable {
+    private val input = scope.input
+    private val window = scope.nativeWindow
+    private var closed = false
+    private var dismissed = false
+    private var contactPinned = false
+    private var content: Array<InputArea> = []
+    private var registrations: Array<Closeable> = []
+    private var observation: Closeable? = None
+    private var pending: HoverWait? = None
+    private var departure: Point? = None
+    private var previous: Point? = None
+    private var transitEnd: MonotonicInstant? = None
+    private val timer = scope.createDeadline { expired() }
+    private val triggerEvents = trigger.scope.addEventHandler { _, event -> areaEvent(event) }
+    private val triggerFocus = trigger.scope.observeActivity { refresh() }
+    private val hold = LongPress(scope, trigger, holdOptions()) { showFromContact() }
+    private val windowEvents = scope
+        .observeWindow(window) { event ->
+            when (event) {
+                case Contact(ContactEvent.Began(val contact)) -> {
+                    val point = contact.pointer.logicalPosition
+                    if (contactPinned && !contains(Point(point.x, point.y))) dismiss()
+                }
+
+                else -> {}
+            }
+        }
+    private var previousActivity = window.activity
+    private val windowActivity = scope
+        .observeWindowActivity { value ->
+            val previous = previousActivity
+            previousActivity = value
+            if ((previous.focused && !value.focused) ||
+                (previous.visible && !value.visible) ||
+                (!previous.occluded && value.occluded)
+            )
+                dismiss()
+            else if ((!previous.visible && value.visible) || (previous.occluded && !value.occluded))
+                refresh()
+        }
+
+    init {
+        try {
+            refresh()
+        } catch (error: Throwable) {
+            throwUi(cleanupUi(Some(error)) { close() });
+            throw error
+        }
+    }
+
+    /** Whether this resource has been closed. */
+    public val isClosed: Boolean
+        get() {
+            val mounted = scope.isMounted;
+            return closed || !mounted || trigger.isClosed
+        }
+    /** Whether an asynchronous request is still in progress. */
+    public val isPending: Boolean get() = timer.isScheduled
+    /** Whether the component is currently open. */
+    public val isOpen: Boolean
+        get() {
+            scope.isMounted
+            return open.value
+        }
+
+    /**
+     * Replaces the current input values used by this component or model.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun update(open: Binding<Boolean>, options: HoverOptions? = None) {
+        checkOpen()
+        this.open = open
+        this.options = options ?: this.options
+        hold.update(holdOptions()) { showFromContact() }
+        if (!this.options.enabled || (contactPinned && !this.options.longPress.enabled))
+            dismiss()
+        else
+            refresh()
+    }
+    /**
+     * Replaces the content displayed by this element.
+     *
+     * @throws IllegalArgumentException If hover content area is closed.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun setContent(areas: Array<InputArea>) {
+        checkOpen()
+        for (area in areas) {
+            requireUi(!area.isClosed, "hover content area is closed")
+            var cursor: InputScope? = Some(area.scope)
+            var belongs = false
+            while (true) {
+                val current = cursor ?: break
+                if (current === input) {
+                    belongs = true;
+                    break
+                }
+                cursor = current.parent
+            }
+            requireUi(belongs, "hover content must be a logical descendant of its owner")
+        }
+        for (registration in registrations)
+            registration.close()
+        val next = ArrayList<Closeable>()
+        content = areas
+        for (area in areas) {
+            next.add(area.scope.addEventHandler { _, event -> areaEvent(event) })
+            next.add(area.scope.observeActivity { refresh() })
+        }
+        registrations = next.toArray()
+        refresh()
+    }
+    private fun holdOptions(): LongPressOptions = LongPressOptions(
+        options.enabled && options.longPress.enabled,
+        options.longPress.delay,
+        options.longPress.threshold
+    )
+    private fun contains(point: Point): Boolean {
+        if (trigger.hitTest(point)) return true
+        for (area in content)
+            if (!area.isClosed && area.hitTest(point)) return true
+        return false
+    }
+    private fun showFromContact() {
+        if (isClosed || !options.enabled || !options.longPress.enabled) return
+        dismissed = false
+        contactPinned = true
+        cancelWait()
+        open.value = true
+        if (isClosed) return
+        contactPinned = open.value
+        if (contactPinned) observe()
+    }
+    private fun areaEvent(event: InputEvent) {
+        when (event) {
+            case Pointer(InputPointerEvent.Entered(val pointer)) -> {
+                val point = Some(pointerPoint(pointer.state))
+                previous = point
+                refresh(point)
+            }
+
+            case Pointer(InputPointerEvent.Left(_)) -> refresh()
+            case Pointer(InputPointerEvent.Cancelled(_, _)) -> refresh()
+            case FocusChanged(_) -> refresh()
+            else -> {}
+        }
+    }
+    private fun within(): Boolean {
+        if (trigger.scope.isHovered) return true
+        for (area in content)
+            if (!area.isClosed && area.scope.isHovered) return true
+        return false
+    }
+    private fun focused(): Boolean {
+        if (!options.focus || !window.isFocused) return false
+        if (trigger.scope.activity.hasFocus && trigger.scope.isInputAllowed) return true
+        for (area in content)
+            if (!area.isClosed && area.scope.activity.hasFocus && area.scope.isInputAllowed)
+                return true
+        return false
+    }
+    private fun refresh(point: Point? = None) {
+        if (isClosed || window.state != WindowState.Open) return
+        if (!window.isVisible || window.isOccluded) {
+            cancelWait()
+            stopObserving()
+            return
+        }
+        if (!options.enabled || !trigger.scope.isInputAllowed) {
+            dismiss();
+            return
+        }
+        if (contactPinned && open.value) {
+            cancelWait()
+            observe()
+            return
+        }
+        contactPinned = false
+        val focus = focused()
+        val inside = within()
+        if (dismissed) {
+            if (inside || focus) {
+                cancelWait()
+                stopObserving()
+                return
+            }
+            dismissed = false
+        }
+        if (inside || focus) {
+            departure = if (inside)
+                when (point) {
+                    case Some(_) -> point;
+                    case None -> previous
+                }
+            else
+                None
+            transitEnd = None
+            if (open.value)
+                cancelWait()
+            else
+                schedule(
+                    HoverWait.Open,
+                    if (focus) Duration.ZERO else options.openDelay
+                )
+            observe()
+            return
+        }
+        if (!open.value) {
+            cancelWait();
+            stopObserving();
+            return
+        }
+        observe()
+        val position = when (point) {
+            case Some(_) -> point;
+            case None -> previous
+        }
+        val start = departure
+        val prior = previous
+        if (position != None && start != None && prior != None) {
+            for (area in content) {
+                val bounds = area.visibleBounds ?: continue
+                if (hoverTransit(start!!, prior!!, position!!, bounds, options.corridorPadding)) {
+                    val end = transitEnd ?: (MonotonicTimeSource.now() + options.transitDelay)
+                    transitEnd = Some(end)
+                    if (pending != Some(HoverWait.Transit)) {
+                        pending = Some(HoverWait.Transit)
+                        timer.schedule(end)
+                    }
+                    return
+                }
+            }
+        }
+        schedule(HoverWait.Close, options.closeDelay)
+    }
+    private fun observe() {
+        if (isClosed) return
+        when (observation) {
+            case Some(_) -> return;
+            case None -> {}
+        }
+        observation = Some(input.observePointer { event -> observed(event) })
+    }
+    private fun observed(event: PointerObservation) {
+        if (closed) return
+        when (event) {
+            case Pointer(PointerEvent.Left(_)) -> dismiss()
+            case Pointer(PointerEvent.Cancelled(_, _)) -> dismiss()
+            case FocusLost -> dismiss()
+            case Closed -> dismiss()
+
+            case Pointer(val value) -> {
+                when (value) {
+                    case Moved(_) -> contactPinned = false
+
+                    case Button(val state, _, ElementState.Pressed, _) -> {
+                        if (contactPinned && !contains(pointerPoint(state))) {
+                            dismiss()
+                            return
+                        }
+                    }
+
+                    else -> {}
+                }
+                val point = when (value) {
+                    case Entered(val state) -> pointerPoint(state)
+                    case Moved(val state) -> pointerPoint(state)
+                    case Button(val state, _, _, _) -> pointerPoint(state)
+                    case Wheel(val state, _, _, _) -> pointerPoint(state)
+                    else -> return
+                }
+                refresh(Some(point))
+                previous = Some(point)
+            }
+        }
+    }
+    private fun schedule(kind: HoverWait, delay: Duration) {
+        if (pending == Some(kind)) return
+        pending = Some(kind)
+        if (delay == Duration.ZERO)
+            expired()
+        else {
+            val requested = MonotonicTimeSource.now() + delay
+            val limit = transitEnd
+            timer
+                .schedule(
+                    if (kind == HoverWait.Close && limit != None && limit!! < requested)
+                        limit!!
+                    else
+                        requested
+                )
+        }
+    }
+    private fun expired() {
+        val next = pending ?: return
+        pending = None
+        if (isClosed || window.state != WindowState.Open || !window.isVisible || window.isOccluded)
+            return
+        val opening = next == HoverWait.Open
+        if (opening && (!options.enabled || (!within() && !focused()))) {
+            stopObserving();
+            return
+        }
+        open.value = opening
+        if (isClosed) return
+        if (open.value) observe() else stopObserving()
+    }
+    private fun cancelWait() {
+        timer.cancel();
+        pending = None
+    }
+    private fun stopObserving() {
+        observation?.close();
+        observation = None
+    }
+    /**
+     * Requests dismissing the current overlay.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun dismiss() {
+        checkOverlayMutation()
+        contactPinned = false
+        hold.cancel()
+        dismissed = !isClosed && window.state == WindowState.Open && (within() || focused())
+        cancelWait()
+        stopObserving()
+        departure = None
+        previous = None
+        transitEnd = None
+        if (!closed && open.value) open.value = false
+    }
+    private fun checkOpen() {
+        checkOverlayMutation()
+        if (isClosed) throw IllegalStateException(Some("hover behavior is no longer mounted"))
+    }
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the resource's owning thread or cleanup
+     *   attempts a forbidden UI mutation.
+     */
+    public override fun close() {
+        scope.isMounted
+        checkOverlayMutation()
+        if (closed) return
+        closed = true
+        contactPinned = false
+        var failure = cleanupUi(None) { hold.close() }
+        failure = cleanupUi(failure) { windowEvents.close() }
+        failure = cleanupUi(failure) { windowActivity.close() }
+        failure = cleanupUi(failure) { timer.close() }
+        failure = cleanupUi(failure) { stopObserving() }
+        failure = cleanupUi(failure) { triggerEvents.close() }
+        failure = cleanupUi(failure) { triggerFocus.close() }
+        for (registration in registrations)
+            failure = cleanupUi(failure) { registration.close() }
+        registrations = []
+        content = []
+        pending = None
+        throwUi(failure)
+    }
+}
+
+private fun pointerPoint(value: PointerState): Point = Point(
+    value.logicalPosition.x,
+    value.logicalPosition.y
+)
+
+/**
+ * Registers a hover recognizer owned by this component scope.
+ *
+ * @throws IllegalArgumentException If the interaction area is closed or does not belong to this mount.
+ */
+public fun ComponentScope.hover(
+    trigger: InputArea,
+    open: Binding<Boolean>,
+    options: HoverOptions = HoverOptions()
+): Hover {
+    requireBehaviorArea(trigger)
+    return resource { Hover(this, trigger, open, options) }
+}

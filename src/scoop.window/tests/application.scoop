@@ -1,0 +1,285 @@
+package scoop.window
+
+import scoop.test.*
+import scoop.platform.concurrent.Thread
+import scoop.platform.concurrent.currentThreadId
+import scoop.platform.time.MonotonicTimeSource
+import scoop.time.Duration
+import scoop.window.native.*
+import scoop.window.platform.macos.*
+
+private class DeliveryContext(val value: Int)
+
+context(value: DeliveryContext)
+private fun deliveryValue(): Int = value.value
+
+@Test
+private class AppKitApplicationTest {
+    @Test(useProcess = true)
+    fun `real AppKit delivers serial callbacks and drains cross-thread native leases`() {
+        val application =
+            Application(applicationOptions { this.lastWindowPolicy = LastWindowPolicy.Exit })
+        val handler = LifecycleHandler(application.proxy())
+        val proxy = application.proxy()
+        assertTrue(
+            proxy.post {
+                _ ->
+                handler.order.add(1);
+                assertEquals(42, deliveryValue())
+            }
+        )
+        assertTrue(
+            proxy.post {
+                _ ->
+                handler.order.add(2);
+                assertEquals(42, deliveryValue())
+            }
+        )
+        context(DeliveryContext(42)) {
+            application.run(handler)
+        }
+        handler.worker!!.join()
+        handler.releaseWorker!!.join()
+        assertEquals(3, handler.redraws)
+        assertEquals(2, handler.closing)
+        assertEquals(2, handler.destroyed)
+        assertEquals(1, handler.exiting)
+        assertTrue(handler.ownerViolation.load())
+        assertEquals(3L, handler.order.size)
+        assertEquals(1, handler.order[0L])
+        assertEquals(2, handler.order[1L])
+        assertEquals(3, handler.order[2L])
+        assertFalse(proxy.post { _ -> fail(Some("post after shutdown")) })
+        assertFalse(proxy.requestExit())
+        assertEquals(WindowState.Destroyed, handler.window!!.state)
+        assertFailsWith<WindowException> { handler.window!!.setTitle("late") }
+        assertFailsWith<WindowException> { handler.window!!.setImeAllowed(true) }
+        assertFailsWith<IllegalStateException> { application.run(handler) }
+        assertFailsWith<IllegalStateException> { Application() }
+    }
+}
+
+private class LifecycleHandler(val proxy: ApplicationProxy): ApplicationHandler {
+    val ownerThread = currentThreadId()
+    val order = ArrayList<Int>()
+    val ownerViolation = AtomicBoolean(false)
+    var window: Window? = None
+    var lease: NativeWindowLease? = None
+    var worker: Thread? = None
+    var releaseWorker: Thread? = None
+    var redraws = 0
+    var closing = 0
+    var destroyed = 0
+    var exiting = 0
+    var depth = 0
+    val input = InputProbe()
+    val ime = ImeProbe()
+
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        assertEquals(ownerThread, currentThreadId())
+        assertEquals(42, deliveryValue())
+        assertEquals(0, depth)
+        depth += 1
+        try {
+            when (event) {
+                case Resumed -> start(application)
+                case NewEvents(StartCause.Deadline) -> fail(
+                    Some(
+                        "native redraw deadline expired: redraws=" +
+                            redraws.toString() +
+                            ", occluded=" +
+                            window!!.isOccluded.toString() +
+                            ", focused=" +
+                            window!!.isFocused.toString()
+                    )
+                )
+                case Window(val identity, WindowEvent.GeometryChanged(val value)) -> {
+                    if (identity == window!!.id) {
+                        assertTrue(value.logicalSize.width > 0.0 && value.logicalSize.height > 0.0)
+                        assertTrue(value.physicalSize.isDrawable)
+                        assertEquals(
+                            value.logicalSize.toPhysical(value.scaleFactor),
+                            value.physicalSize
+                        )
+                        assertEquals(value, window!!.metrics!!)
+                    }
+                }
+                case Window(_, WindowEvent.RedrawRequested) -> {
+                    // Native focus requests are cooperative; wait for actual activation.
+                    if (redraws == 0 && !window!!.isFocused)
+                        return
+                    if (redraws == 0)
+                        application.setControlFlow(
+                            ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(5L))
+                        )
+                    redraws += 1
+                    assertTrue(window!!.metrics!!.physicalSize.isDrawable)
+                    window!!.prePresentNotify()
+                    if (redraws == 1) {
+                        input.start(window!!, lease!!)
+                        window!!.requestRedraw();
+                        window!!.requestRedraw()
+                    }
+                    else
+                        if (redraws == 2) {
+                            input.verify()
+                            ime.start(window!!, lease!!)
+                            window!!.requestRedraw()
+                        }
+                        else {
+                            ime.verify()
+                            window!!.requestDestroy()
+                        }
+                }
+                case Window(val identity, WindowEvent.Focused(true)) -> {
+                    if (identity == window!!.id && redraws == 0)
+                        window!!.requestRedraw()
+                }
+                case Window(_, WindowEvent.Keyboard(val value)) -> {
+                    if (ime.started)
+                        ime.key(value)
+                    else
+                        input.key(value)
+                }
+                case Window(_, WindowEvent.Pointer(val value)) -> input.pointer(value)
+                case Window(_, WindowEvent.TextInput(val value)) -> {
+                    if (ime.started)
+                        ime.event(value)
+                    else
+                        when (value) {
+                            case Edit(val batch) -> input.edit(batch)
+                            else -> {}
+                        }
+                }
+                case Window(val identity, WindowEvent.Closing) -> {
+                    closing += 1
+                    if (identity == window!!.id) {
+                        assertFailsWith<WindowException> {
+                            @Unsafe
+                            {
+                                window!!.acquireNativeWindow()
+                            }
+                        }
+                        val held = lease!!
+                        releaseWorker =
+                            Some(
+                                Thread.start {
+                                    held.close();
+                                    held.close()
+                                }
+                            )
+                    }
+                }
+                case Window(_, WindowEvent.Destroyed) -> destroyed += 1
+                case Exiting -> {
+                    exiting += 1;
+                    assertFalse(proxy.post { _ -> fail() })
+                }
+                else -> {}
+            }
+        } finally {
+            depth -= 1
+        }
+    }
+
+    private fun start(application: ActiveApplication) {
+        val attributes =
+            windowAttributes {
+                this.title = "Scoop AppKit lifecycle test"
+                this.size = LogicalSize(320.0, 180.0)
+                this.visible = false
+            }
+        val first = application.createWindow(attributes)
+        window = Some(first)
+        checkMonitorSnapshots(application, first)
+        assertEquals(LogicalSize(320.0, 180.0), first.metrics!!.logicalSize)
+        assertFalse(first.isVisible)
+        assertEquals(
+            RequestStatus.Requested,
+            first.setSizeConstraints(
+                WindowSizeConstraints(
+                    Some(LogicalSize(100.0, 80.0)),
+                    Some(LogicalSize(640.0, 480.0))
+                )
+            )
+        )
+        assertFailsWith<IllegalArgumentException> { first.requestSize(LogicalSize(700.0, 480.0)) }
+        assertFailsWith<IllegalArgumentException> {
+            first.setSizeConstraints(
+                WindowSizeConstraints(
+                    Some(LogicalSize(500.0, 400.0)),
+                    Some(LogicalSize(200.0, 100.0))
+                )
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            first.setResizeIncrements(Some(LogicalSize(0.0, 1.0)))
+        }
+        first.setResizeIncrements(Some(LogicalSize(2.0, 2.0)))
+        first.setResizable(false)
+        first.setResizable(true)
+        first.setEnabledButtons(WindowButtons(close = false, minimize = true, maximize = false))
+        first.setFrame(WindowFrame.Client)
+        first.setFrame(WindowFrame.System(WindowContentMode.Standard))
+        first.setWindowLevel(WindowLevel.AlwaysOnTop)
+        first.setWindowLevel(WindowLevel.Normal)
+        first.setTransparent(true)
+        first.setBlur(true)
+        first.setBlur(false)
+        first.setTransparent(false)
+        first.requestTheme(Some(Theme.Dark))
+        assertEquals(Some(Theme.Dark), first.observedTheme)
+        first.setMacOSTitlebar(TitlebarOptions(transparent = true, titleHidden = true))
+        first.requestPosition(first.desktopPosition!!)
+        assertEquals(Some(false), first.isMinimized)
+        first.requestAttention(AttentionKind.Cancel)
+        assertFailsWith<IllegalArgumentException> {
+            application.createWindow(
+                windowAttributes {
+                    this.constraints = WindowSizeConstraints(max = Some(LogicalSize(1.0, 1.0)))
+                }
+            )
+        }
+        first.requestRedraw()
+        val second = application.createWindow(windowAttributes { this.visible = false })
+        assertNotEquals(first.id, second.id)
+        second.requestDestroy()
+        second.requestDestroy()
+        @Unsafe
+        {
+            val held = first.acquireNativeWindow()
+            when (held.handle) {
+                case AppKit(val window, val view) -> {
+                    assertTrue(window.toULong() != 0uL);
+                    assertTrue(view.toULong() != 0uL)
+                }
+            }
+            lease = Some(held)
+        }
+        worker =
+            Some(
+                Thread.start {
+                    assertFailsWith<IllegalStateException> { first.setTitle("wrong thread") }
+                    ownerViolation.store(true)
+                    context(DeliveryContext(99)) {
+                        assertTrue(
+                            proxy.post {
+                                _ ->
+                                assertEquals(42, deliveryValue())
+                                order.add(3)
+                                first.setVisible(true)
+                                first.setWindowLevel(WindowLevel.AlwaysOnTop)
+                                first.requestFocus()
+                                prepareNativeInputWindow(first)
+                                first.requestRedraw()
+                                gcCollect()
+                            }
+                        )
+                    }
+                }
+            )
+        application.setControlFlow(
+            ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(30L))
+        )
+    }
+}

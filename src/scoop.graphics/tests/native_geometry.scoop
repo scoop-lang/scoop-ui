@@ -1,0 +1,383 @@
+package scoop.graphics
+
+import scoop.graphics.native.*
+import scoop.test.*
+import scoop.tests.graphics.queryNativeGeometry
+
+@Test
+private class NativeGeometryTest {
+    @Test
+    fun `repeated hit queries agree with native paths at rounded edges holes and clips`() {
+        path(FillRule.EvenOdd) {
+            addRect(Rect(0.0, 0.0, 40.0, 40.0))
+            addRect(Rect(10.0, 10.0, 20.0, 20.0))
+        }
+            .use { ring ->
+                RasterSurface(90, 80)
+                    .use { surface ->
+                        for (
+                            transform in [
+                                Transform(),
+                                Transform(a = 1.5),
+                                Transform(a = 0.0),
+                                Transform(a = -1.0, tx = 40.0),
+                                Transform(a = 0.0, b = 1.0, c = -1.0, d = 0.0, tx = 40.0),
+                                Transform(a = 1.25, b = -0.5, c = 0.75, d = 0.625)
+                            ]
+                        )
+                            surface
+                                .draw { canvas ->
+                                    canvas.clipRect(Rect(0.0, 0.0, 60.0, 48.0))
+                                    canvas.translate(12.25, 17.5)
+                                    canvas.concat(transform)
+                                    @Unsafe
+                                    {
+                                        val geometry = captureGeometry(canvas, ring)
+                                        geometry.use { shape -> compareHits(shape) }
+                                        assertFailsWith<IllegalStateException> {
+                                            geometry.hitTest(Point(75.0, 70.0))
+                                        }
+                                    }
+                                }
+                    }
+            }
+    }
+
+    private fun compareHits(
+        shape: CanvasGeometry,
+        xs: Array<Double> = [0.0, 12.24999999, 12.25, 17.25, 32.25, 52.25, 52.25000001, 75.0],
+        ys: Array<Double> = [17.5, 22.5, 37.5, 48.0, 70.0]
+    ) {
+        @Unsafe
+        {
+            shape
+                .withNativeGeometry { native ->
+                    @Unsafe
+                    {
+                        for (y in ys)
+                            for (x in xs)
+                                assertEquals(
+                                    native.contains(native.context, x, y) == 1,
+                                    shape.hitTest(Point(x, y))
+                                )
+                    }
+                }
+        }
+    }
+
+    @Test
+    fun `broad phase retains rounded hits under cancelling large translations`() {
+        val xs = Array<Double>(256L) { index -> index.toDouble() }
+        for (offset in [16777216.0, -16777216.0, 1600000000.0, -1600000000.0])
+            RasterSurface(256, 96)
+                .use { surface ->
+                    surface
+                        .draw { canvas ->
+                            canvas.translate(-offset, 0.0)
+                            @Unsafe {
+                                captureGeometry(canvas, Rect(offset, 0.0, 128.0, 64.0))
+                                    .use { shape -> compareHits(shape, xs, [10.0]) }
+                            }
+                        }
+                }
+    }
+
+    @Test
+    fun `hit equality uses the shape and full clip chain even when bounds match`() {
+        val box = Rect(0.0, 0.0, 64.0, 64.0)
+        path(FillRule.EvenOdd) {
+            addRect(box)
+            addRect(Rect(8.0, 8.0, 24.0, 24.0))
+        }
+            .use { ring ->
+                RasterSurface(64, 64)
+                    .use { surface ->
+                        val first = surface
+                            .draw { canvas ->
+                                canvas.clipRect(box)
+                                canvas.clipRect(box)
+                                @Unsafe {
+                                    return@draw captureGeometry(canvas, box)
+                                }
+                            }
+                        first
+                            .use { accepted ->
+                                surface
+                                    .draw { canvas ->
+                                        canvas.clipRect(box)
+                                        canvas.clipRect(box)
+                                        @Unsafe {
+                                            captureGeometry(canvas, box)
+                                                .use { same ->
+                                                    assertTrue(accepted.hasSameHitGeometry(same))
+                                                }
+                                            captureGeometry(canvas, ring)
+                                                .use { hole ->
+                                                    assertFalse(accepted.hasSameHitGeometry(hole))
+                                                }
+                                        }
+                                    }
+                                surface
+                                    .draw { canvas ->
+                                        canvas.clipPath(ring)
+                                        canvas.clipRect(box)
+                                        @Unsafe {
+                                            captureGeometry(canvas, box)
+                                                .use { clipped ->
+                                                    assertEquals(
+                                                        accepted.visibleBounds,
+                                                        clipped.visibleBounds
+                                                    )
+                                                    assertFalse(
+                                                        accepted.hasSameHitGeometry(clipped)
+                                                    )
+                                                }
+                                        }
+                                    }
+                            }
+                        assertFailsWith<IllegalStateException> { first.hasSameHitGeometry(first) }
+                    }
+            }
+    }
+
+    @Test
+    fun `rectangle reuse checks current transform clip viewport and capture kind`() {
+        val rect = Rect(2.0, 3.0, 20.0, 13.0)
+        RasterSurface(40, 40)
+            .use { target ->
+                val previous = target
+                    .draw { c ->
+                        @Unsafe {
+                            return@draw captureGeometry(c, rect)
+                        }
+                    }
+                previous
+                    .use { shape ->
+                        target
+                            .draw { c ->
+                                assertTrue(shape.matchesRectangle(c, rect))
+                                assertFalse(shape.matchesRectangle(c, Rect(2.0, 4.0, 20.0, 13.0)))
+                                c
+                                    .withState { local ->
+                                        local.translate(1.0, 0.0)
+                                        assertFalse(shape.matchesRectangle(local, rect))
+                                    }
+                                path { addRect(rect) }
+                                    .use { path ->
+                                        @Unsafe {
+                                            captureGeometry(c, path)
+                                                .use { p ->
+                                                    assertFalse(p.matchesRectangle(c, rect))
+                                                }
+                                        }
+                                        c.clipPath(path)
+                                        assertFalse(shape.matchesRectangle(c, rect))
+                                    }
+                            }
+                        RasterSurface(41, 40)
+                            .use { other ->
+                                other.draw { c -> assertFalse(shape.matchesRectangle(c, rect)) }
+                            }
+                    }
+            }
+    }
+
+    @Test
+    fun `retained native queries preserve transformed holes and viewport after source close`() {
+        val geometry =
+            RasterSurface(100, 80).use {
+                surface -> path(FillRule.EvenOdd) {
+                    addRect(Rect(0.0, 0.0, 100.0, 100.0))
+                    addRect(Rect(20.0, 20.0, 20.0, 20.0))
+                }.use {
+                    hole -> surface.draw {
+                        canvas ->
+                        canvas.translate(10.0, 5.0)
+                        canvas.clipPath(hole)
+                        @Unsafe
+                        {
+                            return@draw captureGeometry(canvas, Rect(-20.0, -20.0, 160.0, 160.0))
+                        }
+                    }
+                }
+            }
+        val retained = retainGeometry(geometry)
+        try {
+            geometry.close()
+            assertNativeHit(retained, Point(15.0, 10.0), 1)
+            assertNativeHit(retained, Point(35.0, 30.0), 0)
+            assertNativeHit(retained, Point(5.0, 10.0), 0)
+            assertNativeHit(retained, Point(99.0, 10.0), 1)
+            assertNativeHit(retained, Point(100.0, 10.0), 0)
+            assertNativeHit(retained, Point(105.0, 10.0), 0)
+            assertNativeHit(retained, Point(15.0, 80.0), 0)
+            assertNativeHit(retained, Point(Double.NaN, 10.0), 0)
+            @Unsafe
+            {
+                val local = retained.toLocal(retained.context, 35.0, 30.0)
+                assertEquals(1, local.status)
+                assertEquals(Point(25.0, 25.0), local.position)
+                val full = retained.mapRect(retained.context, Rect(20.0, 20.0, 20.0, 20.0), 0)
+                assertEquals(1, full.status)
+                assertEquals(Rect(30.0, 25.0, 20.0, 20.0), full.rect)
+                assertEquals(
+                    0,
+                    retained.mapRect(retained.context, Rect(20.0, 20.0, 20.0, 20.0), 1).status
+                )
+                val partial = retained.mapRect(retained.context, Rect(-20.0, 0.0, 40.0, 20.0), 1)
+                assertEquals(1, partial.status)
+                assertEquals(Rect(10.0, 5.0, 20.0, 20.0), partial.rect)
+                assertEquals(-1, retained.toLocal(retained.context, Double.NaN, 0.0).status)
+                assertEquals(
+                    -1,
+                    retained.mapRect(retained.context, Rect(0.0, 0.0, -1.0, 1.0), 0).status
+                )
+            }
+            assertFailsWith<IllegalStateException> {
+                @Unsafe
+                {
+                    geometry.withNativeGeometry { _ -> Unit }
+                }
+            }
+        } finally {
+            geometry.close()
+            @Unsafe
+            {
+                retained.release(retained.context)
+            }
+        }
+    }
+
+    @Test
+    fun `native geometry survives an exceptional borrow and rejects singular transforms`() {
+        val retained = ArrayList<NativeGeometry>()
+        try {
+            RasterSurface(20, 20).use {
+                surface -> surface.draw {
+                    canvas ->
+                    canvas.scale(0.0, 1.0)
+                    @Unsafe
+                    {
+                        captureGeometry(canvas, Rect(0.0, 0.0, 10.0, 10.0)).use {
+                            geometry -> assertFailsWith<IllegalArgumentException> {
+                                @Unsafe
+                                {
+                                    geometry.withNativeGeometry {
+                                        value ->
+                                        @Unsafe
+                                        {
+                                            value.retain(value.context)
+                                        }
+                                        retained.add(value)
+                                        throw IllegalArgumentException(Some("end native borrow"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assertEquals(1L, retained.size)
+            assertNativeHit(retained[0L], Point(0.0, 5.0), 0)
+            @Unsafe
+            {
+                val value = retained[0L]
+                assertEquals(0, value.toLocal(value.context, 0.0, 5.0).status)
+                assertEquals(0, value.mapRect(value.context, Rect(0.0, 0.0, 5.0, 5.0), 1).status)
+            }
+        } finally {
+            for (value in retained)
+                @Unsafe
+                {
+                    value.release(value.context)
+                }
+        }
+    }
+
+    @Test
+    fun `native rectangle clipping matches rotated scene geometry without changing the snapshot`() {
+        RasterSurface(160, 120).use {
+            surface -> surface.draw {
+                canvas ->
+                canvas.translate(30.0, 20.0)
+                canvas.rotate(0.3)
+                canvas.clipRect(Rect(0.0, 0.0, 70.0, 50.0))
+                @Unsafe
+                {
+                    captureGeometry(canvas, Rect(-20.0, -20.0, 150.0, 130.0)).use {
+                        geometry -> @Unsafe
+                        {
+                            captureGeometry(canvas, Rect(40.0, 20.0, 60.0, 50.0)).use {
+                                rectangle -> @Unsafe
+                                {
+                                    geometry.withNativeGeometry {
+                                        native -> @Unsafe
+                                        {
+                                            val source = Rect(40.0, 20.0, 60.0, 50.0)
+                                            val full = native.mapRect(native.context, source, 0)
+                                            val clipped = native.mapRect(native.context, source, 1)
+                                            assertEquals(1, full.status)
+                                            assertEquals(rectangle.bounds, full.rect)
+                                            assertEquals(1, clipped.status)
+                                            assertEquals(rectangle.visibleBounds!!, clipped.rect)
+                                            val point = geometry.toWindow(Point(10.0, 10.0))
+                                            assertEquals(
+                                                1,
+                                                native.contains(native.context, point.x, point.y)
+                                            )
+                                            val outside =
+                                                native.mapRect(
+                                                    native.context,
+                                                    Rect(100.0, 100.0, 5.0, 5.0),
+                                                    1
+                                                )
+                                            assertEquals(0, outside.status)
+                                            assertEquals(
+                                                1,
+                                                native.contains(native.context, point.x, point.y)
+                                            )
+                                            assertEquals(
+                                                clipped.rect,
+                                                native.mapRect(native.context, source, 1).rect
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun retainGeometry(geometry: CanvasGeometry): NativeGeometry {
+    @Unsafe
+    {
+        return geometry.withNativeGeometry {
+            value -> @Unsafe
+            {
+                value.retain(value.context)
+                return@withNativeGeometry value
+            }
+        }
+    }
+}
+
+private fun assertNativeHit(geometry: NativeGeometry, point: Point, expected: Int) {
+    @Unsafe
+    {
+        assertEquals(
+            expected,
+            queryNativeGeometry(
+                geometry.context,
+                geometry.retain,
+                geometry.release,
+                geometry.contains,
+                point.x,
+                point.y
+            )
+        )
+    }
+}

@@ -1,0 +1,112 @@
+package scoop.tests.window.watch
+
+import scoop.os.linux.io.EventFd
+import scoop.platform.time.MonotonicTimeSource
+import scoop.test.*
+import scoop.time.Duration
+import scoop.window.*
+import scoop.window.native.*
+
+@Test
+private class LinuxWatchTest {
+    @Test(useProcess = true)
+    fun `readable watch stays idle and retires its ready snapshot before completing removal`() {
+        EventFd
+            .open()
+            .use { event ->
+                val handler = LinuxWatchHandler(event)
+                @Unsafe {
+                    event
+                        .withFileDescriptor { descriptor ->
+                            @Unsafe {
+                                Application()
+                                    .runAttached(handler) { host ->
+                                        val attachment = LinuxWatchAttachment(host, event)
+                                        handler.attachment = Some(attachment)
+                                        attachment.install(descriptor)
+                                        attachment
+                                    }
+                            }
+                        }
+                }
+                val attachment = handler.attachment!!
+                assertEquals(2, attachment.ready)
+                assertEquals(1, attachment.removed)
+                assertEquals(1, attachment.closeRequests)
+                assertEquals(2, handler.batches)
+                assertEquals(2uL, event.tryTake()!!)
+                assertTrue(event.tryTake() == None)
+            }
+    }
+}
+
+private class LinuxWatchAttachment(
+    val host: ApplicationHost,
+    val counter: EventFd
+) : ApplicationAttachment {
+    var watch: ApplicationWatch? = None
+    var ready = 0
+    var removed = 0
+    var closeRequests = 0
+    var active = false
+    fun install(descriptor: Int) {
+        @Unsafe
+        {
+            watch = Some(host.watchReadable(descriptor) { onReady() })
+        }
+        assertEquals(0, ready)
+    }
+    public override fun post(block: () -> Unit): Boolean = host.postControl(block)
+    public override fun requestClose() {
+        closeRequests += 1
+        watch!!.remove { retired() }
+    }
+    private fun retired() {
+        assertFalse(active)
+        removed += 1
+        host.complete(None)
+    }
+    private fun onReady() {
+        assertTrue(host.isCurrentThread())
+        assertFalse(active)
+        active = true
+        try {
+            ready += 1
+            if (ready == 1) {
+                assertEquals(1uL, counter.tryTake()!!)
+                assertTrue(host.postControl { assertTrue(counter.tryAdd(1uL)) })
+            } else {
+                watch!!.remove { retired() }
+                watch!!.remove { fail(Some("duplicate remove completion")) }
+                assertEquals(0, removed)
+                assertTrue(counter.tryAdd(1uL))
+                host.requestExit()
+            }
+        } finally {
+            active = false
+        }
+    }
+}
+
+private class LinuxWatchHandler(val counter: EventFd) : ApplicationHandler {
+    var attachment: LinuxWatchAttachment? = None
+    var batches = 0
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed ->
+                application
+                    .setControlFlow(
+                        ControlFlow
+                            .WaitUntil(MonotonicTimeSource.now() + Duration.milliseconds(30L))
+                    )
+
+            case NewEvents(StartCause.Deadline) -> {
+                application.setControlFlow(ControlFlow.Wait)
+                assertTrue(counter.tryAdd(1uL))
+            }
+
+            case AboutToWait -> batches += 1
+            else -> {}
+        }
+    }
+}

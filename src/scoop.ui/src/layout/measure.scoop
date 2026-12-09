@@ -1,0 +1,338 @@
+package scoop.ui
+
+import scoop.graphics.Point
+import scoop.graphics.Size
+import scoop.platform.time.MonotonicInstant
+
+private class ChildMeasure(val node: MountedNode) {
+    var measuring = false
+    var skipped = false
+    var hidden = false
+    var constraints: Constraints? = None
+    var result: NodeLayout? = None
+    var origin: Point? = None
+}
+
+/** One synchronous measure callback; children can be remeasured before their single placement. */
+public class MeasureContext internal constructor(
+    private val node: MountedNode,
+    children: Array<MountedNode>,
+    private val mark: MonotonicInstant
+) {
+    private val root = node.root
+    /**
+     * Current direction used to resolve logical start and end edges.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val layoutDirection: LayoutDirection
+        get() {
+            checkActive();
+            return node.layoutDirection
+        }
+    private var active = true
+    internal var usesLayoutInput = false
+    private val entries = Array<ChildMeasure>(children.size) { index ->
+        ChildMeasure(children[index])
+    }
+    /**
+     * Monotonic time associated with this sample or layout pass.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val time: MonotonicInstant
+        get() {
+            checkActive();
+            observeFrameTime()
+            return mark
+        }
+    /**
+     * Number of child items.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val childCount: Long
+        get() {
+            checkActive();
+            return entries.size
+        }
+    private fun checkActive() {
+        root.checkThread()
+        if (!active) throw IllegalStateException(Some("measure context has ended"))
+    }
+    /**
+     * Registers an input handler or updates this scope's input options.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun <T> input(): T {
+        checkActive()
+        usesLayoutInput = true
+        return readLayoutInput<T>(node)
+    }
+    /**
+     * Measures the selected child under the supplied constraints.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun <T> measureChild(
+        index: Long,
+        constraints: Constraints,
+        input: LayoutInput<T>
+    ): LayoutMetrics {
+        checkActive()
+        checkLayoutInputAccess(node)
+        return withLayoutInput<T, LayoutMetrics>(input) { measureChild(index, constraints) }
+    }
+    /**
+     * Measures the selected child under the supplied constraints.
+     *
+     * @throws IllegalStateException If child measurement is reentrant.
+     */
+    public fun measureChild(index: Long, constraints: Constraints): LayoutMetrics {
+        checkActive()
+        val entry = entries[index]
+        if (entry.skipped) throw IllegalStateException(Some("child was skipped for this layout"))
+        if (entry.origin != None) throw IllegalStateException(Some("child was already placed"))
+        if (entry.measuring) throw IllegalStateException(Some("child measurement is reentrant"))
+        when (entry.result) {
+            case Some(val result) ->
+                if (entry.constraints ==
+                    Some(constraints) &&
+                    result.version ==
+                    entry.node.layoutVersion &&
+                    result.matchesEnvironment(currentLayoutEnvironment())
+                )
+                    return result.metrics
+            case None -> {}
+        }
+        entry.result = None
+        entry.constraints = Some(constraints)
+        entry.measuring = true
+        try {
+            val result = entry.node.measure(constraints, mark)
+            usesLayoutInput = usesLayoutInput || result.usesLayoutInput
+            entry.result = Some(result)
+            return result.metrics
+        } catch (error: Throwable) {
+            // A failed trial can still influence the parent's chosen layout.
+            usesLayoutInput = true
+            throw error
+        } finally {
+            entry.measuring = false
+        }
+    }
+    /**
+     * Places the selected child at the supplied logical position.
+     *
+     * @throws IllegalStateException If child is not measured before placement.
+     * @throws IllegalArgumentException If child origin is not finite.
+     */
+    public fun placeChild(index: Long, origin: Point) {
+        checkActive()
+        requireUi(origin.x.isFinite() && origin.y.isFinite(), "non-finite child origin")
+        val entry = entries[index]
+        when (entry.result) {
+            case None ->
+                throw IllegalStateException(
+                    Some("child must be measured before placement")
+                )
+            case Some(_) -> {}
+        }
+        if (entry.origin != None) throw IllegalStateException(Some("child was already placed"))
+        entry.origin = Some(origin)
+    }
+    /**
+     * Skips measurement and placement. Hidden subtrees also leave input and accessibility on
+     * submission.
+     *
+     * @throws IllegalStateException If the operation is requested in a state that does not permit it.
+     */
+    public fun skipChild(index: Long, hidden: Boolean = false) {
+        checkActive()
+        val entry = entries[index]
+        if (entry.skipped || entry.measuring || entry.constraints != None || entry.origin != None)
+            throw IllegalStateException(Some("child was already measured or skipped"))
+        entry.skipped = true
+        entry.hidden = hidden
+    }
+    internal fun finish(): Array<ChildLayout> {
+        for (entry in entries) {
+            when (entry.result) {
+                case None ->
+                    if (!entry.skipped)
+                        throw IllegalStateException(
+                            Some("every child must be measured or explicitly skipped")
+                        )
+                case Some(_) -> {}
+            }
+        }
+        return Array<ChildLayout>(entries.size) { index ->
+            val entry = entries[index]
+            ChildLayout(entry.node, entry.result, entry.origin, entry.hidden)
+        }
+    }
+    internal fun end() {
+        active = false
+    }
+}
+
+/**
+ * Reuses a layout only when the node, constraints, and layout environment match. Newly measured
+ * results are retained for the current layout pass.
+ */
+internal fun MountedNode.measure(constraints: Constraints, time: MonotonicInstant): NodeLayout {
+    if (!root.isOpen) throw UiLayoutEnded()
+    constraints.check()
+    val store = root.layouts
+    val environment = currentLayoutEnvironment()
+    when (currentLayout) {
+        case Some(val previous) ->
+            if (previous.matches(this, constraints, environment)) return previous
+        case None -> {}
+    }
+    for (previous in layoutRequests)
+        if (previous.matches(this, constraints, environment)) return previous
+    val result = when (body) {
+        case Empty ->
+            layoutResult(
+                constraints,
+                LayoutMetrics(Size(constraints.minWidth, constraints.minHeight)),
+                [],
+                LayoutBody.Empty
+            )
+        case Portal(val instance) ->
+            layoutResult(
+                constraints,
+                LayoutMetrics(Size(constraints.minWidth, constraints.minHeight)),
+                [],
+                LayoutBody.Portal(instance)
+            )
+        case Direction -> transparentLayout(constraints, time)
+        case Component(_) -> transparentLayout(constraints, time)
+        case Element(val instance) -> measureElement(instance, constraints, time)
+        case Lazy(val instance, val items) -> measureLazy(instance, items, constraints, time)
+    }
+    store.add(result)
+    return result
+}
+
+private fun NodeLayout.matches(
+    mount: MountedNode,
+    request: Constraints,
+    input: LayoutEnvironment?
+): Boolean = version ==
+    mount.layoutVersion &&
+    direction ==
+    mount.layoutDirection &&
+    constraints ==
+    request &&
+    matchesEnvironment(input)
+
+private fun MountedNode.layoutResult(
+    constraints: Constraints,
+    metrics: LayoutMetrics,
+    children: Array<ChildLayout>,
+    body: LayoutBody,
+    inputs: FrameInputs = emptyFrameInputs,
+    usesLayoutInput: Boolean = false
+): NodeLayout = NodeLayout(
+    this,
+    constraints,
+    layoutVersion,
+    layoutDirection,
+    currentLayoutEnvironment(),
+    metrics,
+    children,
+    body,
+    inputs,
+    usesLayoutInput
+)
+
+private fun MountedNode.transparentLayout(
+    constraints: Constraints,
+    time: MonotonicInstant
+): NodeLayout {
+    val child = children[0L]
+    val result = child.measure(constraints, time)
+    return layoutResult(
+        constraints,
+        result.metrics,
+        [ChildLayout(child, Some(result), Some(Point(0.0, 0.0)))],
+        LayoutBody.Transparent,
+        usesLayoutInput = result.usesLayoutInput
+    )
+}
+
+private fun MountedNode.measureElement(
+    instance: ElementInstance,
+    constraints: Constraints,
+    time: MonotonicInstant
+): NodeLayout {
+    val context = MeasureContext(this, children, time)
+    val reads = FrameReads(this, time)
+    var result: ElementLayout? = None
+    try {
+        val measured = evaluateUi<ElementLayout>(None, Some(reads), Some(this)) {
+            instance.measure(context, constraints)
+        }
+        result = Some(measured)
+        checkLayoutMetrics(measured.metrics, constraints)
+        return layoutResult(
+            constraints,
+            measured.metrics,
+            context.finish(),
+            LayoutBody.Element(measured),
+            reads.finish(),
+            context.usesLayoutInput
+        )
+    } catch (error: Throwable) {
+        val failed = result
+        throwUi(cleanupUi(Some(error)) { failed?.close() })
+        throw error
+    } finally {
+        context.end()
+    }
+}
+
+private fun MountedNode.measureLazy(
+    instance: LazyInstance,
+    items: LazyChildren,
+    constraints: Constraints,
+    time: MonotonicInstant
+): NodeLayout {
+    val context = LazyMeasureContext(this, items, time)
+    val reads = FrameReads(this, time)
+    var result: ElementLayout? = None
+    try {
+        val measured = evaluateUi<ElementLayout>(None, Some(reads), Some(this)) {
+            instance.measure(context, constraints)
+        }
+        result = Some(measured)
+        checkLayoutMetrics(measured.metrics, constraints)
+        val selected = context.finish()
+        val children = Array<ChildLayout>(selected.size) { index ->
+            val child = selected[index]
+            ChildLayout(child.entry.node, Some(child.result), child.origin)
+        }
+        return layoutResult(
+            constraints,
+            measured.metrics,
+            children,
+            LayoutBody.Lazy(measured, selected),
+            reads.finish(),
+            context.usesLayoutInput
+        )
+    } catch (error: Throwable) {
+        val failed = result
+        throwUi(cleanupUi(Some(error)) { failed?.close() })
+        throw error
+    } finally {
+        context.end()
+    }
+}

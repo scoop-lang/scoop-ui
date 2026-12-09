@@ -1,0 +1,279 @@
+package scoop.ui.markdown
+
+import scoop.graphics.*
+import scoop.graphics.text.TextAffinity
+import scoop.markdown.*
+import scoop.surface.*
+import scoop.window.*
+
+internal fun mdRichEvent(host: MarkdownRichHost, context: RoutedEventContext, event: InputEvent) {
+    if (host.closed || !host.scope.isMounted) return
+    if (context.phase == RoutedPhase.Notification) {
+        when (event) {
+            case FocusChanged(val active) -> {
+                host.preview.drag = None
+                host.preview.pressed = None
+                if (active)
+                    host
+                        .perform {
+                            host.editor.acceptComposition();
+                            host.editor.breakUndoGroup()
+                        }
+                else {
+                    if (!host.ownsOtherComposition())
+                        host.perform { host.editor.acceptComposition() }
+                    host.retire()
+                    host.blink.cancel()
+                }
+                host.preview.editorMount?.focused(MarkdownEditorPane.Rich, active)
+            }
+
+            case TextInput(val input) -> mdRichNative(host, input)
+
+            case Pointer(InputPointerEvent.Cancelled(_, _)) -> {
+                host.deferSourceActivation = false
+                host.preview.drag = None
+                host.preview.pressed = None
+            }
+
+            else -> Unit
+        }
+        return
+    }
+    if (context.phase != RoutedPhase.Default || !host.preview.options.enabled) return
+    if (host.readOnly) {
+        mdPreviewReadEvent(host.preview, context, event);
+        return
+    }
+    when (event) {
+        case TextCommand(val command) -> if (host.execute(command)) context.consume()
+
+        case Keyboard(val key) -> {
+            if (!host.area.isFocusActive || key.state != ElementState.Pressed || key.synthetic)
+                return
+            if (mdRichFormatKey(host, key) || mdRichBlockKey(host, key)) {
+                context.consume()
+                return
+            }
+            for (command in key.textCommands)
+                if (host.execute(command)) context.consume()
+        }
+
+        case Pointer(
+            InputPointerEvent.Button(val pointer, MouseButton.Left, val state, val clicks)
+        ) -> {
+            if (state == ElementState.Pressed) {
+                val point = context.localPosition ?: return
+                if (mdPreviewFoldPress(host.preview, point)) {
+                    context.consume()
+                    return
+                }
+                val hit = host.hitTest(point) ?: return
+                host.deferSourceActivation = true
+                host.area.requestFocus(FocusOrigin.Pointer)
+                if (clicks < 2 && !pointer.state.modifiers.shift) {
+                    if (mdFollowLinkModifier(pointer.state.modifiers) && mdIsExternalLink(hit)) {
+                        host.preview.drag = Some(
+                            MdPreviewDrag(MarkdownSelection(hit.position, hit.position))
+                        )
+                        host.preview.pressed = Some(hit)
+                        host.preview.moved = false
+                        context.consume()
+                        return
+                    }
+                    when (hit.action) {
+                        case Some(MdDisplayAction.Navigate(_)) -> {
+                            host.preview.drag = Some(
+                                MdPreviewDrag(MarkdownSelection(hit.position, hit.position))
+                            )
+                            host.preview.pressed = Some(hit)
+                            host.preview.moved = false
+                            context.consume()
+                            return
+                        }
+
+                        else -> Unit
+                    }
+                }
+                val drag = mdPreviewDrag(
+                    host.preview,
+                    point,
+                    hit,
+                    clicks,
+                    pointer.state.modifiers.shift
+                ) ?:
+                    return
+                host.perform { host.editor.setSelection(drag.initial) }
+                host.cursorAffinity = if (drag.unit == MdTextDragUnit.Character)
+                    hit.affinity
+                else
+                    TextAffinity.Upstream
+                host.preferredX = None
+                host.preview.drag = Some(drag)
+                host.preview.pressed = Some(hit)
+                host.preview.moved = pointer.state.modifiers.shift || clicks > 1
+            } else {
+                host.deferSourceActivation = false
+                val hit = host.preview.pressed
+                host.preview.drag = None
+                host.preview.pressed = None
+                when (hit) {
+                    case Some(val value) ->
+                        if (!host.preview.moved) {
+                            when (value.action) {
+                                case Some(MdDisplayAction.Navigate(_)) ->
+                                    host.preview.activate(value)
+
+                                case Some(MdDisplayAction.Link(_)) -> {
+                                    if (mdFollowLinkModifier(pointer.state.modifiers))
+                                        host.preview.activate(value)
+                                }
+
+                                else -> {
+                                    if (value.generated)
+                                        host.preview.openSource(value.sourceRange)
+                                    else
+                                        when (value.action) {
+                                            case Some(MdDisplayAction.Source(_)) ->
+                                                mdRichSourceHit(
+                                                    host,
+                                                    value
+                                                )
+                                            else -> Unit
+                                        }
+                                }
+                            }
+                        }
+                    case None -> Unit
+                }
+                if (!host.preview.moved) host.perform { Unit }
+            }
+            context.consume()
+        }
+
+        case Pointer(InputPointerEvent.Moved(_)) -> {
+            val drag = host.preview.drag ?: return
+            val point = context.localPosition ?: return
+            val hit = host.hitTest(point) ?: return
+            val selection = drag.extend(host.preview, point, hit) ?: return
+            host.preview.moved = true
+            host.perform { host.editor.setSelection(selection) }
+            host.cursorAffinity = if (drag.unit == MdTextDragUnit.Character)
+                hit.affinity
+            else
+                TextAffinity.Upstream
+            context.consume()
+        }
+
+        case Pointer(InputPointerEvent.Wheel(_, _, _, _)) ->
+            mdPreviewReadEvent(
+                host.preview,
+                context,
+                event
+            )
+        else -> Unit
+    }
+}
+
+internal fun mdRichSourceHit(host: MarkdownRichHost, hit: MarkdownPreviewHit) {
+    val snapshot = hit.presentation?.changes?.snapshot ?: hit.document.snapshot
+    if (snapshot !== host.editor.snapshot) return
+    val source = when (hit.action) {
+        case Some(MdDisplayAction.Source(val range)) -> range
+        else -> return
+    }
+    val range = when (hit.presentation) {
+        case Some(val view) -> {
+            val row = view.rowForKey(hit.blockKey) ?: return
+            view.cellRange(row, hit.cellIndex, source)
+        }
+
+        case None -> mdPreviewOriginalRange(hit.document, source)
+    }
+    host.preview.openSource(range)
+}
+
+private fun mdRichNative(host: MarkdownRichHost, event: TextInputEvent) {
+    when (event) {
+        case Enabled(val connection) -> {
+            host.connection = connection
+            host.sessionEnabled = true
+            host.retiring = false
+            host.refresh()
+            host.publishNative()
+        }
+
+        case Disabled(val connection) -> {
+            if (host.connection != None && host.connection != connection) return
+            host.connection = None
+            host.sessionEnabled = false
+            host.retiring = false
+            if (!host.ownsOtherComposition()) host.perform { host.editor.acceptComposition() }
+        }
+
+        case Edit(val batch) -> {
+            if (!host.sessionEnabled ||
+                host.retiring ||
+                !host.area.isFocusActive ||
+                host.readOnly ||
+                !host.preview.options.enabled
+            )
+                return
+            when (batch.origin) {
+                case Some(val origin) -> if (host.connection != Some(origin.connection)) return
+                case None -> Unit
+            }
+            host.refresh()
+            val raw = host.raw
+            val input = host.input
+            if (!host.editingSource)
+                when (input) {
+                    case None -> return;
+                    case Some(_) -> Unit
+                }
+            var invalid = false
+            if (!host.editingSource && host.preview.options.typingShortcuts) {
+                val active = input ?: return
+                val edit = mdTypingShortcut(active, batch) {
+                    host.local?.syntax(host.editor.selection) ?: None
+                }
+                when (edit) {
+                    case Some(val shortcut) -> {
+                        mdRichStructure(host, shortcut, batch.origin)
+                        return
+                    }
+
+                    case None -> Unit
+                }
+            }
+            val prepared = try {
+                when (raw) {
+                    case Some(val active) -> active.input.prepare(batch)
+                    case None -> input!!.prepare(batch)
+                }
+            } catch (_: IllegalArgumentException) {
+                invalid = true;
+                None
+            } catch (_: IllegalStateException) {
+                invalid = true;
+                None
+            }
+            if (invalid) {
+                if (!host.ownsOtherComposition()) host.perform { host.editor.cancelComposition() }
+                host.retire()
+                return
+            }
+            when (prepared) {
+                case Some(val value) ->
+                    host
+                        .perform(batch.origin) {
+                            when (raw) {
+                                case Some(val active) -> active.input.publish(value)
+                                case None -> input!!.publish(value)
+                            }
+                        }
+                case None -> host.publishNative(batch.origin)
+            }
+        }
+    }
+}

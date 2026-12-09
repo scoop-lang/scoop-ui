@@ -1,0 +1,408 @@
+package scoop.surface
+
+import scoop.graphics.Size
+import scoop.graphics.Point
+import scoop.platform.time.MonotonicTimeSource
+import scoop.platform.time.MonotonicInstant
+import scoop.window.*
+
+/** Current lifecycle state of a surface window. */
+public enum SurfaceWindowState {
+    /** The component is open. */
+    Open,
+    /** Window has begun closing and is retiring its owned resources. */
+    Closing,
+    /** The component or resource has closed. */
+    Closed
+}
+
+/** Shared owner of painting, frame demand and the renderer's explicit window lease. */
+public class SurfaceWindow internal constructor(
+    private val host: SurfaceHost,
+    /** Native window owned by this surface window. */
+    public val nativeWindow: Window,
+    private val content: SurfaceContent,
+    private val renderer: WindowRenderer
+) : Closeable {
+    private var phase = SurfaceWindowState.Open
+    private var failure: Throwable? = None
+    private var depth = 0
+    private var configured: WindowMetrics? = None
+    private var drawable = false
+    private val scheduler = FrameScheduler()
+    private var animationDeadline: WindowDeadline? = None
+    private var scheduledAnimationTime: MonotonicInstant? = None
+    /** Timeline that owns this window's animations. */
+    public val animations: AnimationTimeline = windowAnimations(nativeWindow)
+    internal val inputs = windowInputs(nativeWindow)
+    init {
+        host.bindShortcuts(inputs.rootScope)
+        animations.scheduleChanged = { refresh() }
+    }
+    /**
+     * Input field content or its behavior settings.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val input: InputScope
+        get() {
+            host.checkThread()
+            return inputs.rootScope
+        }
+    /**
+     * Revision of accepted hit geometry, order and logical pointer eligibility.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val inputHitRevision: ULong
+        get() {
+            host.checkThread()
+            return inputs.observeHitRevision()
+        }
+    /**
+     * Input area that currently has focus, or None.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val focusedArea: InputArea?
+        get() {
+            host.checkThread();
+            return inputs.logicalFocus
+        }
+    /**
+     * Change counter for the window's focus state.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val focusRevision: ULong
+        get() {
+            host.checkThread()
+            return inputs.focusRevision
+        }
+    /** Records a deferred or rejected focus intent without changing the current target. */
+    public fun reserveFocusRequest(): ULong = inputs.reserveFocusRequest()
+    /**
+     * Boundary currently restricting focus, or None when unrestricted.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val focusBoundary: InputBoundary?
+        get() {
+            host.checkThread()
+            return inputs.currentFocusBoundary
+        }
+    /**
+     * Boundary currently restricting input, or None when unrestricted.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val inputBoundary: InputBoundary?
+        get() {
+            host.checkThread()
+            return inputs.currentBoundary
+        }
+    /**
+     * Shared state used to observe or control this component across renders.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val state: SurfaceWindowState
+        get() {
+            host.checkThread();
+            return phase
+        }
+
+    /** Creates a focusable or text-input area and its associated input scope. */
+    public fun createArea(
+        focusable: Boolean = false,
+        textInput: Boolean = false,
+        parent: InputScope? = None,
+        handler: (RoutedEventContext, InputEvent) -> Unit = { _, _ -> Unit }
+    ): InputArea = inputs.createArea(focusable, textInput, parent, handler)
+    /** Creates a child input scope with the supplied event handler. */
+    public fun createScope(
+        parent: InputScope? = None,
+        handler: (RoutedEventContext, InputEvent) -> Unit = { _, _ -> Unit }
+    ): InputScope = inputs.createScope(parent, handler)
+    /** Queries the accepted foreground route without changing input or focus state. */
+    public fun hitInput(windowPoint: Point): Array<InputHit> = inputs.hitInput(windowPoint)
+    /** Clears keyboard focus from this scope. */
+    public fun clearFocus() {
+        inputs.clearFocus()
+    }
+
+    /**
+     * Requests a future frame from the associated host.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public fun requestFrame() {
+        host.checkThread()
+        if (phase != SurfaceWindowState.Open)
+            throw IllegalStateException(Some("Surface window is closing"))
+        if (scheduler.dirty) return
+        scheduler.request()
+        refresh()
+    }
+    internal fun refresh() {
+        host.checkThread()
+        if (phase != SurfaceWindowState.Open) return
+        callback { refreshWindow() }
+    }
+    internal fun initialize() {
+        refreshWindow()
+    }
+    private fun refreshWindow() {
+        if (nativeWindow.state !=
+            WindowState.Open &&
+            nativeWindow.state !=
+            WindowState.PendingConfigure
+        ) {
+            close();
+            return
+        }
+        drawable = false
+        when (nativeWindow.metrics) {
+            case Some(val metrics) -> {
+                if (configured != Some(metrics)) {
+                    renderer.configure(metrics)
+                    configured = Some(metrics)
+                    scheduler.request()
+                    inputs.windowRegions?.geometryChanged()
+                    inputs.geometryChanged()
+                }
+                if (phase != SurfaceWindowState.Open) return
+                val activity = nativeWindow.activity
+                drawable = metrics.physicalSize.isDrawable && activity.visible && !activity.occluded
+                renderer.setFrameDemand((scheduler.dirty || animations.hasFrameWork) && drawable)
+            }
+
+            case None -> {
+                configured = None
+                renderer.setFrameDemand(false)
+            }
+        }
+        refreshAnimationDeadline(drawable)
+    }
+    private fun refreshAnimationDeadline(drawable: Boolean) {
+        val next = animations.nextDeadline(!drawable)
+        if (next == scheduledAnimationTime) return
+        scheduledAnimationTime = next
+        when (next) {
+            case None -> animationDeadline?.cancel()
+
+            case Some(val time) -> {
+                val deadline = animationDeadline ?:
+                    nativeWindow
+                        .createDeadline {
+                            scheduledAnimationTime = None
+                            callback {
+                                animations.advanceTo(MonotonicTimeSource.now())
+                                refresh()
+                            }
+                        }
+                animationDeadline = Some(deadline)
+                deadline.schedule(time)
+            }
+        }
+    }
+    internal fun event(event: WindowEvent) {
+        host.checkThread()
+        if (phase != SurfaceWindowState.Open) return
+        callback {
+            when (event) {
+                case Closing -> close()
+                case Destroyed -> close()
+
+                case RedrawRequested -> {
+                    scheduler.request();
+                    render()
+                }
+
+                case GeometryChanged(_) -> refresh()
+
+                case Occluded(_) -> {
+                    scheduler.request();
+                    refresh()
+                }
+
+                case ThemeChanged(_) -> requestFrame()
+                else -> otherWindowEvent(event)
+            }
+        }
+    }
+    private fun render() {
+        refresh()
+        if (phase != SurfaceWindowState.Open) return
+        val metrics = configured ?: return
+        if (!drawable) return
+        when (renderer.acquire()) {
+            case Deferred -> {
+                scheduler.request();
+                refresh()
+            }
+
+            case Ready(val frame) -> {
+                val time = MonotonicTimeSource.now()
+                val size = Size(metrics.logicalSize.width, metrics.logicalSize.height)
+                val accepted = frame
+                    .use { current ->
+                        inputs
+                            .beginFrame()
+                            .use { placements ->
+                                placements.decorations = inputs
+                                    .windowRegions
+                                    ?.beginFrame(metrics.scaleFactor)
+                                scheduler.begin()
+                                animations
+                                    .withFrame<Unit>(time) {
+                                        if (phase == SurfaceWindowState.Open) {
+                                            current
+                                                .draw { canvas ->
+                                                    inputs
+                                                        .dispatch {
+                                                            content
+                                                                .paint(
+                                                                    FrameContext(
+                                                                        this,
+                                                                        canvas,
+                                                                        size,
+                                                                        time,
+                                                                        placements,
+                                                                        metrics.scaleFactor,
+                                                                        metrics.safeAreaInsets
+                                                                    )
+                                                                )
+                                                        }
+                                                }
+                                        }
+                                    }
+                                // A painter can resize or close its native window synchronously.
+                                refresh()
+                                val submitted = phase ==
+                                    SurfaceWindowState.Open &&
+                                    nativeWindow.state ==
+                                    WindowState.Open &&
+                                    drawable &&
+                                    current.submit()
+                                if (submitted) {
+                                    placements.decorations?.publish()
+                                    inputs.publish(placements)
+                                }
+                                submitted
+                            }
+                    }
+                if (!accepted) scheduler.request()
+                if (phase == SurfaceWindowState.Open)
+                    content
+                        .onFrameComplete(
+                            FrameCompletion(
+                                time,
+                                size,
+                                if (accepted)
+                                    FrameSubmission.Accepted
+                                else
+                                    FrameSubmission.Discarded
+                            )
+                        )
+                refresh()
+            }
+        }
+    }
+    private fun callback(block: () -> Unit) {
+        depth += 1
+        var error: Throwable? = None
+        try {
+            block()
+        } catch (caught: Throwable) {
+            error = Some(caught)
+        }
+        depth -= 1
+        when (error) {
+            case Some(val value) -> fail(value)
+            case None -> finishClosing()
+        }
+    }
+    /**
+     * Runs synchronous logical work under this window's callback and retirement boundary.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public fun dispatch(block: () -> Unit): Boolean {
+        host.checkThread()
+        if (phase != SurfaceWindowState.Open) return false
+        callback(block)
+        return phase == SurfaceWindowState.Open
+    }
+    private fun fail(error: Throwable) {
+        failure = cleanupFailure(failure) { throw error }
+        stop()
+        finishClosing()
+    }
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public override fun close() {
+        host.checkThread()
+        stop()
+        finishClosing()
+    }
+    private fun stop() {
+        if (phase != SurfaceWindowState.Open) return
+        phase = SurfaceWindowState.Closing
+        host.requestRetirement()
+        failure = cleanupFailure(failure) { renderer.setFrameDemand(false) }
+        failure = cleanupFailure(failure) { animationDeadline?.close() }
+        failure = cleanupFailure(failure) { inputs.windowRegions?.close() }
+        inputs.windowRegions = None
+        failure = cleanupFailure(failure) { inputs.close() }
+        failure = cleanupFailure(failure) { animations.close() }
+    }
+    internal fun finishClosing() {
+        if (phase == SurfaceWindowState.Closing && depth == 0 && !host.callbackActive) {
+            val error = retire()
+            when (error) {
+                case Some(val value) -> host.reportWindowError(nativeWindow.id, value)
+                case None -> {}
+            }
+        }
+    }
+    internal fun rollbackAttach() {
+        stop()
+        // A failed attach has not exposed this window or entered its content callbacks.
+        throwFailure(retire())
+    }
+    private fun retire(): Throwable? {
+        if (phase == SurfaceWindowState.Closed) return None
+        phase = SurfaceWindowState.Closed
+        failure = cleanupFailure(failure) { content.close() }
+        failure = cleanupFailure(failure) { renderer.close() }
+        val error = failure
+        failure = None
+        // Releasing a failed shared renderer remains a host-level error.
+        try {
+            host.detached(this)
+        } catch (shared: Throwable) {
+            throw cleanupFailure(error) { throw shared }!!
+        }
+        return error
+    }
+}
+
+private fun windowAnimations(window: Window): AnimationTimeline = AnimationTimeline {
+    if (window.state == WindowState.Open) window.requestRedraw()
+}
+
+private fun windowInputs(window: Window): InputRouter = InputRouter(
+    window.isFocused,
+    { if (window.state == WindowState.Open) window.requestRedraw() },
+    { allowed ->
+        if (window.state == WindowState.Open) {
+            window.setImeAllowed(allowed)
+        }
+    },
+    { caret -> if (window.state == WindowState.Open) publishWindowCaret(window, caret) else false },
+    { commands -> if (window.state == WindowState.Open) window.textCommandAvailability = commands }
+)

@@ -1,0 +1,134 @@
+package scoop.ui
+
+import scoop.collections.HashMap
+import scoop.graphics.*
+import scoop.platform.time.MonotonicInstant
+
+internal class PaintTile(val image: Image, val source: Rect, val destination: Rect)
+
+/** A complete recording owns its optional raster tiles, never a user drawing callback. */
+internal class CachedPaintLayer(
+    val key: PaintKey,
+    val input: PaintLayerInput,
+    val drawing: Drawing,
+    val inputs: FrameInputs = FrameInputs()
+) : Closeable {
+    var grid: PaintTileGrid? = None
+    val tiles = HashMap<PaintTileIndex, PaintTile>()
+    private val canTile = drawing.canRasterizeTiles
+
+    fun compatible(canvas: Canvas): Boolean = !drawing.isClosed && canvas.isCompatible(drawing)
+
+    fun current(time: MonotonicInstant?): Boolean = when (time) {
+        case Some(val mark) -> !inputs.changed(mark)
+        case None -> !inputs.dynamic && inputs.fonts.size == 0L
+    }
+
+    fun paint(canvas: Canvas, policy: PaintCachePolicy) {
+        if (!paintLayerVisible(canvas, input.bounds)) {
+            clearTiles()
+            return
+        }
+        paintVisible(canvas, policy)
+    }
+    fun paintVisible(canvas: Canvas, policy: PaintCachePolicy) {
+        val next = when (policy) {
+            case None -> None
+            case Tiles(val size, val overscan) ->
+                if (canTile) paintTileGrid(canvas.pixelTransform, input, size, overscan) else None
+        }
+        if (grid != next) {
+            clearTiles()
+            grid = next
+        }
+        when (next) {
+            case Some(val value) -> {
+                val range = when (canvas.localClipBounds) {
+                    case Some(val clip) -> value.range(input.bounds, clip)
+                    case None -> None
+                }
+                when (range) {
+                    case Some(val visible) ->
+                        if (value.representable(visible)) {
+                            paintTiles(canvas, value, visible)
+                        } else {
+                            clearTiles()
+                            replay(canvas)
+                        }
+                    case None -> clearTiles()
+                }
+            }
+
+            case None -> replay(canvas)
+        }
+    }
+    private fun replay(canvas: Canvas) {
+        canvas
+            .withState { target ->
+                if (input.composition == PaintComposition.Isolated)
+                    target.saveLayer(bounds = Some(input.bounds))
+                target.drawDrawing(drawing)
+            }
+    }
+    private fun paintTiles(canvas: Canvas, grid: PaintTileGrid, range: PaintTileRange) {
+        val retired = ArrayList<PaintTileIndex>()
+        for (entry in tiles)
+            if (!range.contains(entry.key)) retired.add(entry.key)
+        for (index in retired)
+            tiles.remove(index)!!.image.close()
+        for (y in range.top..<range.bottom) {
+            for (x in range.left..<range.right) {
+                val index = PaintTileIndex(x, y)
+                val tile = tiles[index] ?: rasterize(canvas, grid, index)
+                canvas.drawImageRegion(tile.image, tile.source, tile.destination)
+            }
+        }
+    }
+    private fun rasterize(canvas: Canvas, grid: PaintTileGrid, index: PaintTileIndex): PaintTile {
+        val core = grid.core(index)
+        val image = canvas
+            .createSurface(grid.pixelWidth, grid.pixelHeight)
+            .use { surface ->
+                surface
+                    .draw { target ->
+                        target.clear(Color.Transparent)
+                        target.translate(grid.paddingX.toDouble(), grid.paddingY.toDouble())
+                        target.scale(grid.scaleX, grid.scaleY)
+                        target.translate(-core.x, -core.y)
+                        target.drawDrawing(drawing)
+                    }
+                surface.snapshot()
+            }
+        val tile = PaintTile(
+            image,
+            Rect(
+                grid.paddingX.toDouble(),
+                grid.paddingY.toDouble(),
+                grid.tileSize.toDouble(),
+                grid.tileSize.toDouble()
+            ),
+            core
+        )
+        try {
+            tiles.put(index, tile)
+            return tile
+        } catch (error: Throwable) {
+            image.close()
+            throw error
+        }
+    }
+    fun clearTiles() {
+        var failure: Throwable? = None
+        for (tile in tiles.values)
+            failure = cleanupUi(failure) { tile.image.close() }
+        tiles.clear()
+        throwUi(failure)
+    }
+    public override fun close() {
+        var failure: Throwable? = None
+        failure = cleanupUi(failure) { clearTiles() }
+        grid = None
+        failure = cleanupUi(failure) { drawing.close() }
+        throwUi(failure)
+    }
+}

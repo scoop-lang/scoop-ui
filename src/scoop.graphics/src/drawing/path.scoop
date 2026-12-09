@@ -1,0 +1,292 @@
+package scoop.graphics
+
+/** The winding rule used consistently by drawing, clipping and contains. */
+public enum FillRule {
+    /** Fills where clockwise and counterclockwise contour crossings do not cancel. */
+    NonZero,
+    /** A point is inside when a ray from it crosses the outline an odd number of times. */
+    EvenOdd
+}
+
+/** An immutable native path. Builder changes and builder closure do not change it. */
+public class Path internal constructor(internal val resource: GraphicsResource) : Closeable {
+    /** Whether this graphics resource has been released. */
+    public val isClosed: Boolean get() = resource.isClosed
+    /**
+     * Outer rectangle in logical coordinates.
+     *
+     * @throws IllegalArgumentException If the backend reports a nonfinite transform or invalid
+     *   geometry.
+     */
+    public val bounds: Rect
+        get() {
+            @Unsafe
+            {
+                val result = pathBounds(resource.get());
+                checkRect(result);
+                return result
+            }
+        }
+    /**
+     * Tests whether the point is inside the path according to its fill rule.
+     *
+     * @throws IllegalArgumentException If a coordinate is not finite or the rectangle has a negative
+     *   size.
+     */
+    public fun contains(point: Point): Boolean {
+        checkPoint(point)
+        @Unsafe
+        {
+            return pathContains(resource.get(), point) != 0
+        }
+    }
+    /**
+     * Creates a path measure for position and tangent queries.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     */
+    public fun measure(): PathMeasure {
+        @Unsafe
+        {
+            return PathMeasure(ownedGraphics(pathMeasure(resource.get()), "measure path"))
+        }
+    }
+    /** Releases this graphics resource; existing independent owners keep their own resources. */
+    public override fun close() {
+        resource.close()
+    }
+}
+
+/**
+ * Builds an owned, immutable path and closes the temporary builder on every exit.
+ * The configuration runs once, synchronously. An empty configuration creates an empty path.
+ */
+public fun path(
+    fillRule: FillRule = FillRule.NonZero,
+    configure: PathBuilder.() -> Unit = {}
+): Path = PathBuilder(fillRule)
+    .use { builder ->
+        builder.configure()
+        builder.build()
+    }
+
+/** Incremental native path construction. build returns a snapshot and preserves the builder. */
+public class PathBuilder public constructor(fillRule: FillRule = FillRule.NonZero) : Closeable {
+    private val resource: GraphicsResource = createPathBuilder(fillRule)
+    /** Starts a new contour at the supplied point. */
+    public fun moveTo(point: Point): Unit = command(0, point)
+    /** Adds a straight segment from the current point to the supplied point. */
+    public fun lineTo(point: Point): Unit = command(1, point)
+    /** Adds a quadratic curve with one control point and an endpoint. */
+    public fun quadraticTo(control: Point, end: Point): Unit = command(2, control, end)
+    /** Adds a cubic curve with two control points and an endpoint. */
+    public fun cubicTo(control1: Point, control2: Point, end: Point): Unit = command(
+        3,
+        control1,
+        control2,
+        end
+    )
+    /** Joins the current contour's endpoint to its starting point. */
+    public fun closeContour(): Unit = command(4)
+    /**
+     * Appends a rectangular contour.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If geometry contains a negative size or radius or a nonfinite
+     *   coordinate.
+     */
+    public fun addRect(rect: Rect) {
+        checkRect(rect)
+        @Unsafe
+        {
+            graphicsResult(pathAddRect(resource.get(), rect, 0), "add rectangle")
+        }
+    }
+    /**
+     * Appends an oval contour inside the rectangle.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If geometry contains a negative size or radius or a nonfinite
+     *   coordinate.
+     */
+    public fun addOval(rect: Rect) {
+        checkRect(rect)
+        @Unsafe
+        {
+            graphicsResult(pathAddRect(resource.get(), rect, 1), "add oval")
+        }
+    }
+    /** Adds the same rounded outline used by drawing, clipping and hit geometry. */
+    public fun addRoundRect(rect: Rect, radiusX: Double, radiusY: Double): Unit = addRoundRect(
+        rect,
+        CornerRadii.all(Size(radiusX, radiusY))
+    )
+    /**
+     * Appends a rectangular contour with the supplied corner radii.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If geometry contains a negative size or radius or a nonfinite
+     *   coordinate.
+     */
+    public fun addRoundRect(rect: Rect, radii: CornerRadii) {
+        val outline = RoundedOutline(rect, radii).normalized()
+        val corners = outline.radii
+        @Unsafe
+        {
+            graphicsResult(
+                pathAddRoundRect(
+                    resource.get(),
+                    rect,
+                    cornerPoint(corners.topLeft),
+                    cornerPoint(corners.topRight),
+                    cornerPoint(corners.bottomRight),
+                    cornerPoint(corners.bottomLeft)
+                ),
+                "add rounded rectangle"
+            )
+        }
+    }
+    /**
+     * Adds a clockwise arc in radians, optionally starting a new contour.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If the oval has a negative size or a coordinate or angle is not
+     *   finite.
+     */
+    public fun arcTo(oval: Rect, start: Double, sweep: Double, moveToStart: Boolean = false) {
+        checkRect(oval);
+        checkScalar(start);
+        checkScalar(sweep)
+        @Unsafe
+        {
+            graphicsResult(pathArc(resource.get(), oval, start, sweep, moveToStart), "add arc")
+        }
+    }
+    /**
+     * Returns an independent snapshot without clearing the accumulated geometry.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     */
+    public fun build(): Path {
+        @Unsafe
+        {
+            return Path(ownedGraphics(pathBuild(resource.get()), "build path"))
+        }
+    }
+    /** Clears the geometry and preserves the winding rule. */
+    public fun reset(): Unit = command(5)
+    private fun command(
+        kind: Int,
+        first: Point = Point(0.0, 0.0),
+        second: Point = Point(0.0, 0.0),
+        third: Point = Point(0.0, 0.0)
+    ) {
+        checkPoint(first);
+        checkPoint(second);
+        checkPoint(third)
+        @Unsafe
+        {
+            graphicsResult(pathCommand(resource.get(), kind, first, second, third), "path command")
+        }
+    }
+    /** Releases this graphics resource; existing independent owners keep their own resources. */
+    public override fun close() {
+        resource.close()
+    }
+}
+
+/** Position and unit tangent at a distance along the path's contours. */
+public struct PathSample(
+    /** Point on the path or result of the geometry query. */
+    val position: Point,
+    /** Direction vector along the path at the sampled point. */
+    val tangent: Point
+)
+
+/** A measurement snapshot that remains valid after closing the original path. */
+public class PathMeasure internal constructor(private val resource: GraphicsResource) : Closeable {
+    /** Total measured path length in logical units. */
+    public val length: Double
+        get() {
+            @Unsafe
+            {
+                return measureLength(resource.get())
+            }
+        }
+    /**
+     * Returns position and tangent at the requested path distance, or None when no sample is
+     * available.
+     *
+     * @throws IllegalArgumentException If distance is not finite or outside 0..length.
+     */
+    public fun sample(distance: Double): PathSample? {
+        requireGraphics(
+            distance.isFinite() && distance >= 0.0 && distance <= length,
+            "distance outside path"
+        )
+        @Unsafe
+        {
+            val value = measureSample(resource.get(), distance)
+            return if (value.found == 0) None else Some(PathSample(value.position, value.tangent))
+        }
+    }
+    /** Releases this graphics resource; existing independent owners keep their own resources. */
+    public override fun close() {
+        resource.close()
+    }
+}
+
+private fun createPathBuilder(rule: FillRule): GraphicsResource {
+    @Unsafe
+    {
+        return ownedGraphics(
+            pathBuilder(
+                if (rule == FillRule.EvenOdd) 1 else 0
+            ),
+            "create path builder"
+        )
+    }
+}
+
+@CLayout
+internal struct NativePathSample(val found: Int, val position: Point, val tangent: Point)
+
+@Extern(name = "scoop_graphics_path_builder")
+private fun pathBuilder(rule: Int): Ptr<Unit>?
+
+@Extern(name = "scoop_graphics_path_command")
+private fun pathCommand(path: Ptr<Unit>, kind: Int, first: Point, second: Point, third: Point): Int
+
+@Extern(name = "scoop_graphics_path_rect")
+private fun pathAddRect(path: Ptr<Unit>, rect: Rect, oval: Int): Int
+
+@Extern(name = "scoop_graphics_path_round_rect")
+private fun pathAddRoundRect(
+    path: Ptr<Unit>,
+    rect: Rect,
+    topLeft: Point,
+    topRight: Point,
+    bottomRight: Point,
+    bottomLeft: Point
+): Int
+
+@Extern(name = "scoop_graphics_path_arc")
+private fun pathArc(path: Ptr<Unit>, oval: Rect, start: Double, sweep: Double, move: Boolean): Int
+
+@Extern(name = "scoop_graphics_path_build")
+private fun pathBuild(path: Ptr<Unit>): Ptr<Unit>?
+
+@Extern(name = "scoop_graphics_path_bounds")
+private fun pathBounds(path: Ptr<Unit>): Rect
+
+@Extern(name = "scoop_graphics_path_contains")
+private fun pathContains(path: Ptr<Unit>, point: Point): Int
+
+@Extern(name = "scoop_graphics_path_measure")
+private fun pathMeasure(path: Ptr<Unit>): Ptr<Unit>?
+
+@Extern(name = "scoop_graphics_measure_length")
+private fun measureLength(measure: Ptr<Unit>): Double
+
+@Extern(name = "scoop_graphics_measure_sample")
+private fun measureSample(measure: Ptr<Unit>, distance: Double): NativePathSample

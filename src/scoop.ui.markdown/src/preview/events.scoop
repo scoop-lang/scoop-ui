@@ -1,0 +1,197 @@
+package scoop.ui.markdown
+
+import scoop.graphics.*
+import scoop.markdown.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.window.*
+
+internal fun mdPreviewEvent(
+    host: MarkdownPreviewHost,
+    context: RoutedEventContext,
+    event: InputEvent
+) {
+    if (host.closed || !host.scope.isMounted) return
+    // Shared gesture defaults still receive the press and its threshold movement.
+    if (host.interactions.handle(context, event)) return
+    when (host.rich) {
+        case Some(val rich) -> mdRichEvent(rich, context, event)
+        case None -> mdPreviewReadEvent(host, context, event)
+    }
+}
+
+internal fun mdPreviewReadEvent(
+    host: MarkdownPreviewHost,
+    context: RoutedEventContext,
+    event: InputEvent
+) {
+    if (host.closed || !host.scope.isMounted) return
+    if (context.phase == RoutedPhase.Notification) {
+        when (event) {
+            case FocusChanged(val active) -> {
+                host.drag = None
+                host.pressed = None
+                if (active) {
+                    host.editor.acceptComposition()
+                    host.editor.breakUndoGroup()
+                }
+            }
+
+            case Pointer(InputPointerEvent.Cancelled(_, _)) -> {
+                host.drag = None
+                host.pressed = None
+            }
+
+            else -> Unit
+        }
+        return
+    }
+    if (context.phase != RoutedPhase.Default || !host.options.enabled) return
+    when (event) {
+        case Pointer(
+            InputPointerEvent.Button(val pointer, MouseButton.Left, val state, val clicks)
+        ) -> {
+            if (state == ElementState.Pressed) {
+                val point = context.localPosition ?: return
+                if (mdPreviewFoldPress(host, point)) {
+                    context.consume()
+                    return
+                }
+                val hit = host.hitTest(point) ?: return
+                host.area.requestFocus(FocusOrigin.Pointer)
+                val link = when (hit.action) {
+                    case Some(MdDisplayAction.Link(_)) -> true
+                    case Some(MdDisplayAction.Navigate(_)) -> true
+                    else -> false
+                }
+                if (link && clicks < 2 && !pointer.state.modifiers.shift) {
+                    host.drag = Some(MdPreviewDrag(MarkdownSelection(hit.position, hit.position)))
+                    host.pressed = Some(hit)
+                    host.moved = false
+                    context.consume()
+                    return
+                }
+                val drag = mdPreviewDrag(host, point, hit, clicks, pointer.state.modifiers.shift) ?:
+                    return
+                host.editor.setSelection(drag.initial)
+                host.drag = Some(drag)
+                host.pressed = Some(hit)
+                host.moved = pointer.state.modifiers.shift || clicks > 1
+                host.scope.requestLayout()
+            } else {
+                val hit = host.pressed
+                host.drag = None
+                host.pressed = None
+                when (hit) {
+                    case Some(val value) -> if (!host.moved) host.activate(value)
+                    case None -> Unit
+                }
+            }
+            context.consume()
+        }
+
+        case Pointer(InputPointerEvent.Moved(_)) -> {
+            val drag = host.drag ?: return
+            val point = context.localPosition ?: return
+            val hit = host.hitTest(point) ?: return
+            host.moved = true
+            host.editor.setSelection(drag.extend(host, point, hit) ?: return)
+            host.scope.requestLayout()
+            context.consume()
+        }
+
+        case Pointer(InputPointerEvent.Wheel(_, _, val phase, val momentum)) -> {
+            host.anchor = None
+            host.revealTarget = None
+            host
+                .viewport
+                .consumeScroll(
+                    context,
+                    host.style.text.fontSize,
+                    phase = phase,
+                    momentumPhase = momentum
+                )
+        }
+
+        case TextCommand(val command) -> if (host.execute(command)) context.consume()
+
+        case Keyboard(val key) -> {
+            if (!host.area.isFocusActive || key.state != ElementState.Pressed || key.synthetic)
+                return
+            for (command in key.textCommands)
+                if (host.execute(command)) context.consume()
+        }
+
+        else -> Unit
+    }
+}
+
+internal fun mdPreviewCommand(host: MarkdownPreviewHost, command: TextEditCommand): Boolean =
+    when (command) {
+        case TextEditCommand.SelectAll -> {
+            host
+                .editor
+                .setSelection(
+                    MarkdownSelection(
+                        MarkdownPosition(0L),
+                        MarkdownPosition(host.editor.snapshot.byteLength)
+                    )
+                )
+            host.scope.requestLayout()
+            true
+        }
+
+        case TextEditCommand.Copy -> mdClipboardCopy(host)
+        else -> false
+    }
+
+internal fun mdPreviewSelectedText(
+    model: MarkdownParsedDocument,
+    selection: MarkdownRange,
+    presentation: MdRichPresentation? = None
+): String {
+    val output = StringBuilder()
+    var wroteRow = false
+    for (index in 0L..<mdFrameRowCount(model, presentation)) {
+        val row = mdFrameRow(model, presentation, index)
+        var wroteCell = false
+        for (cellIndex in 0L..<row.cells.size) {
+            val cell = row.cells[cellIndex]
+            val first = mdFrameCellPosition(
+                model,
+                presentation,
+                index,
+                cellIndex,
+                MarkdownPosition(selection.start),
+                MarkdownBias.Before
+            )
+                .byteOffset
+            val last = mdFrameCellPosition(
+                model,
+                presentation,
+                index,
+                cellIndex,
+                MarkdownPosition(selection.end),
+                MarkdownBias.After
+            )
+                .byteOffset
+            if (cell.sourceRange.start >= last || cell.sourceRange.end <= first) continue
+            if (!wroteCell && wroteRow) output.append('\n')
+            if (wroteCell) output.append('\t')
+            wroteCell = true
+            val a = cell.textAt(first, MarkdownBias.Before)
+            val b = cell.textAt(last, MarkdownBias.After)
+            for (run in cell.runs) {
+                val from = if (run.range.start < a) a else run.range.start
+                val to = if (run.range.end > b) b else run.range.end
+                if (from >= to) continue
+                when (run.objectValue) {
+                    case Some(val value) -> output.append(mdDisplayObjectText(value))
+                    case None -> output.append(mdDisplaySlice(cell.text, from, to))
+                }
+            }
+        }
+        wroteRow = wroteRow || wroteCell
+    }
+    return output.toString()
+}

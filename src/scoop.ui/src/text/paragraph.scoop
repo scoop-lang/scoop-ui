@@ -1,0 +1,132 @@
+package scoop.ui.text
+
+import scoop.graphics.Point
+import scoop.graphics.Rect
+import scoop.graphics.text.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.surface.InputArea
+import scoop.ui.*
+
+/** Public text/child adapter for any Element; it owns layouts but not fonts or children. */
+public class ParagraphHost public constructor() : Closeable {
+    private val thread = currentThreadId()
+    private val cache = ParagraphCache()
+    private val paintKey = PaintKey()
+    private val inkVersion = TextInkVersion()
+    private var closed = false
+
+    /**
+     * Whether this resource has been closed.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val isClosed: Boolean
+        get() {
+            checkUiThread(thread)
+            return closed
+        }
+    private fun checkOpen() {
+        checkUiThread(thread)
+        if (closed) throw IllegalStateException(Some("paragraph host is closed"))
+    }
+
+    /**
+     * Measures this node under the supplied constraints.
+     *
+     * @throws IllegalArgumentException If width is negative or not finite, or inline metrics do not
+     *   match the content.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun measure(
+        context: MeasureContext,
+        constraints: Constraints,
+        fonts: FontCollection,
+        content: StyledText,
+        settings: ParagraphStyle? = None,
+        inlines: Array<InlineView> = []
+    ): ParagraphMeasurement {
+        checkOpen()
+        constraints.check()
+        val ordered = orderedInlines(content, inlines)
+        requireUi(
+            context.childCount == ordered.size,
+            "paragraph children do not match inline views"
+        )
+        val metrics = Array<InlineMetrics>(ordered.size) { index ->
+            val item = ordered[index]
+            val limits = when (item.size) {
+                case Some(val size) -> Constraints.tight(size)
+                case None -> Constraints(maxWidth = constraints.maxWidth)
+            }
+            item.metrics(context.measureChild(index, limits))
+        }
+        val resolved = settings ?:
+            paragraphStyle { direction = context.layoutDirection.textDirection() }
+        val result = cache.update(fonts, content, resolved, constraints.maxWidth, metrics)
+        var index = 0L
+        for (placement in result.inlineObjects) {
+            when (placement.box) {
+                case Some(val box) -> context.placeChild(index, Point(box.rect.x, box.rect.y))
+                case None -> {}
+            }
+            index += 1L
+        }
+        return ParagraphMeasurement(
+            LayoutMetrics(
+                constraints.constrain(result.size),
+                Some(result.alphabeticBaseline),
+                Some(result.ideographicBaseline)
+            ),
+            cache.retainLayout(),
+            cache.generation
+        )
+    }
+
+    /** Adds this element's current drawing and input areas to the scene. */
+    public fun scene(context: SceneContext, measurement: ParagraphMeasurement) {
+        scene(context, measurement, None, [])
+    }
+
+    internal fun scene(
+        context: SceneContext,
+        measurement: ParagraphMeasurement,
+        ink: TextSelectionInk?,
+        boxes: Array<TextBox>
+    ) {
+        checkOpen()
+        val layout = measurement.layout
+        val bounds = layout.paintBounds
+        val paintBounds = Rect(
+            bounds.x - 1.0,
+            bounds.y - 1.0,
+            bounds.width + 2.0,
+            bounds.height + 2.0
+        )
+        context
+            .drawTextLayer(
+                paintKey,
+                paintBounds,
+                inkVersion.update(measurement.generation, ink)
+            ) { paint ->
+                drawSelectionText(paint.canvas, paintBounds, boxes, ink) { canvas ->
+                    canvas.drawText(layout)
+                }
+            }
+        context.children()
+    }
+
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the resource's owning thread or cleanup
+     *   attempts a forbidden UI mutation.
+     */
+    public override fun close() {
+        checkUiThread(thread)
+        if (closed) return
+        closed = true
+        cache.close()
+    }
+}

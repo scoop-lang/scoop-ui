@@ -1,0 +1,372 @@
+package scoop.surface
+
+import scoop.graphics.Rect
+import scoop.graphics.Point
+
+private val inputAreaSequence = AtomicLong(0L)
+
+internal struct InputAreaId(val value: Long) : Equals<InputAreaId>, Hash {
+    public override operator fun equals(other: InputAreaId): Boolean = value == other.value
+    public override fun hash(): Long = value.hash()
+}
+
+/** Stable input identity; geometry is supplied by each successfully submitted frame. */
+public class InputArea internal constructor(
+    internal val owner: InputRouter,
+    focusable: Boolean,
+    textInput: Boolean,
+    parent: InputScope,
+    handler: (RoutedEventContext, InputEvent) -> Unit
+) : Closeable {
+    internal val id = InputAreaId(inputAreaSequence.fetchAdd(1L, MemoryOrder.Relaxed))
+    internal var placementStamp = 0L
+    internal var caret: Rect? = None
+    internal var caretRevision: Long? = None
+    internal var textInputRevision = 0UL
+    private var acceptsFocus = focusable
+    private var acceptsText = textInput
+    internal var lastFocusRequest: ULong? = None
+    internal var lastFocusOrigin = FocusOrigin.Programmatic
+    private var visibility = FocusVisibility.Automatic
+    /** Scope that owns this component's state and registrations. */
+    public val scope: InputScope = InputScope(owner, Some(this), Some(parent), handler)
+    internal val closed: Boolean get() = scope.closed
+    private var ignored = false
+    /**
+     * Whether this area may receive keyboard focus.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     * @throws IllegalArgumentException If focus is disabled while this area still accepts text input.
+     */
+    public var focusable: Boolean
+        get() {
+            owner.checkThread()
+            return acceptsFocus
+        }
+        set(value) {
+            checkOpen()
+            requireInput(value || !acceptsText, "text input requires focus capability")
+            if (acceptsFocus != value) {
+                acceptsFocus = value
+                owner.changed()
+            }
+        }
+    /**
+     * Whether this area accepts platform text input events.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var textInput: Boolean
+        get() {
+            owner.checkThread();
+            return acceptsText
+        }
+        set(value) {
+            checkOpen()
+            if (acceptsText != value) {
+                acceptsText = value
+                if (value) acceptsFocus = true
+                owner.changed()
+            }
+        }
+    /**
+     * Whether this resource has been closed.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val isClosed: Boolean
+        get() {
+            owner.checkThread();
+            return closed
+        }
+    /**
+     * Keyboard focus options for the has.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val hasFocus: Boolean
+        get() {
+            owner.checkThread();
+            return sameArea(owner.logicalFocus, Some(this))
+        }
+    /**
+     * Whether this area is the current active focus target.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val isFocusActive: Boolean
+        get() {
+            owner.checkThread();
+            return sameArea(owner.activeFocus, Some(this))
+        }
+    /**
+     * Input or program action that most recently focused this area.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val focusOrigin: FocusOrigin
+        get() {
+            owner.checkThread()
+            return lastFocusOrigin
+        }
+    /**
+     * Policy for showing this area's keyboard focus indicator.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var focusVisibility: FocusVisibility
+        get() {
+            owner.checkThread();
+            return visibility
+        }
+        set(value) {
+            checkOpen()
+            if (visibility != value) {
+                visibility = value
+                owner.changed()
+            }
+        }
+    /**
+     * Whether this area's focus indicator is currently visible.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val isFocusVisible: Boolean
+        get() {
+            owner.checkThread()
+            return !closed &&
+                isFocusActive &&
+                when (visibility) {
+                    case Automatic -> textInput || lastFocusOrigin != FocusOrigin.Pointer
+                    case Always -> true
+                    case Never -> false
+                }
+        }
+    /**
+     * Window sequence of the last successful focus request, including pointer focus.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val focusRevision: ULong?
+        get() {
+            owner.checkThread()
+            return if (closed) None else lastFocusRequest
+        }
+    /**
+     * This area's bounds in window coordinates, or None before placement.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val windowBounds: Rect?
+        get() {
+            owner.checkThread()
+            if (closed) return None
+            val placement = owner.scene.find(this) ?: return None
+            return Some(placement.geometry.bounds)
+        }
+    /**
+     * Latest observed window pointer mapped through the currently committed geometry.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val pointerPosition: Point?
+        get() {
+            owner.checkThread()
+            if (closed || !owner.inside) return None
+            val pointer = owner.pointer ?: return None
+            val placement = owner.scene.find(this) ?: return None
+            return placement
+                .geometry
+                .toLocal(
+                    Point(pointer.logicalPosition.x, pointer.logicalPosition.y)
+                )
+        }
+    /**
+     * Bounds remaining after ancestor clipping, or None when the area is not visible.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val visibleBounds: Rect?
+        get() {
+            owner.checkThread()
+            if (closed) return None
+            val placement = owner.scene.find(this) ?: return None
+            return placement.geometry.visibleBounds
+        }
+    /**
+     * The clipped caret from a successful frame that still matches the current document.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val visibleCaretBounds: Rect?
+        get() {
+            owner.checkThread()
+            return if (closed) None else owner.currentCaret(this).rect
+        }
+    /**
+     * Tests the current accepted hit path, including clipping and foreground areas.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public fun hitTest(windowPoint: Point): Boolean {
+        owner.checkThread()
+        return !closed && containsScope(owner.hit(windowPoint), scope)
+    }
+    /**
+     * Maps a window point through the current successful placement.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public fun toLocal(windowPoint: Point): Point? {
+        owner.checkThread()
+        if (closed) return None
+        val placement = owner.scene.find(this) ?: return None
+        return placement.geometry.toLocal(windowPoint)
+    }
+    /**
+     * Maps a local subregion without exposing a borrowed geometry object.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public fun toWindow(localRect: Rect): Rect? {
+        owner.checkThread()
+        if (closed) return None
+        val placement = owner.scene.find(this) ?: return None
+        if (placement.geometry.toLocal(Point(0.0, 0.0)) == None) return None
+        return Some(placement.geometry.toWindow(localRect))
+    }
+    /**
+     * Keyboard focus options for the can.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val canFocus: Boolean
+        get() {
+            owner.checkThread()
+            return !closed &&
+                focusable &&
+                owner.allowsFocus(scope) &&
+                owner.path(scope).size >
+                0L &&
+                visibleBounds !=
+                None
+        }
+    /**
+     * Whether hit testing skips this area's own region while retaining its descendants.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public var ignoreSelf: Boolean
+        get() {
+            owner.checkThread();
+            return ignored
+        }
+        set(value) {
+            checkOpen();
+            if (ignored != value) {
+                ignored = value
+                owner.changed(hitRouting = true)
+            }
+        }
+    /**
+     * Returns false when this area has no active placement or does not accept focus.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun requestFocus(origin: FocusOrigin = FocusOrigin.Programmatic): Boolean {
+        checkOpen();
+        return owner.focus(this, origin)
+    }
+    /**
+     * Clears keyboard focus from this scope.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun clearFocus() {
+        checkOpen()
+        if (hasFocus) owner.clearFocus() else owner.reserveFocusRequest()
+    }
+    /**
+     * Returns whether this area already owns the native cycle being retired.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun restartTextInput(): Boolean {
+        checkOpen()
+        return owner.restartTextInput(this)
+    }
+    /**
+     * Continues the source's current native document when ordinary focus reaches this area.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun continueTextInputFrom(source: InputArea): Boolean {
+        checkOpen()
+        return owner.continueTextInput(source, this)
+    }
+    /**
+     * Stages a value for the next placement; None withdraws unavailable geometry.
+     *
+     * @throws IllegalArgumentException If a supplied revision is negative or the caret rectangle has a
+     *   negative size or nonfinite coordinates.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun setCaret(rect: Rect?, revision: Long? = None) {
+        checkOpen()
+        when (revision) {
+            case Some(val value) -> requireInput(value >= 0L, "negative text revision");
+            case None -> {}
+        }
+        when (rect) {
+            case Some(val value) ->
+                requireInput(
+                    value.x.isFinite() &&
+                        value.y.isFinite() &&
+                        value.width.isFinite() &&
+                        value.height.isFinite() &&
+                        value.width >=
+                        0.0 &&
+                        value.height >=
+                        0.0 &&
+                        (value.x + value.width).isFinite() &&
+                        (value.y + value.height).isFinite(),
+                    "invalid area caret rectangle"
+                )
+            case None -> {}
+        }
+        if (caret != rect || caretRevision != revision) {
+            caret = rect
+            caretRevision = revision
+            owner.changed()
+        }
+    }
+    internal fun checkOpen() {
+        scope.checkOpen()
+    }
+    /** Releases this resource. Repeated calls after release have no effect. */
+    public override fun close() {
+        scope.close()
+    }
+}
+
+internal fun sameArea(left: InputArea?, right: InputArea?): Boolean = when (left) {
+    case Some(val a) ->
+        when (right) {
+            case Some(val b) -> a === b;
+            case None -> false
+        }
+    case None ->
+        when (right) {
+            case Some(_) -> false;
+            case None -> true
+        }
+}
+
+internal fun requireInput(condition: Boolean, message: String) {
+    if (!condition) throw IllegalArgumentException(Some(message))
+}

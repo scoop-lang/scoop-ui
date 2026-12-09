@@ -1,0 +1,182 @@
+package scoop.ui
+
+import scoop.graphics.Point
+
+/** Immutable layout data; returning it transfers its disposal to the mounted layout. */
+public class LayoutResult<L> public constructor(
+    /** Measured size, baselines, and optional overlay anchor of the element. */
+    public val metrics: LayoutMetrics,
+    /** Data displayed by this component. */
+    public val data: L,
+    dispose: () -> Unit = {}
+) {
+    private var cleanup: (() -> Unit)? = Some(dispose)
+    internal fun release() {
+        val action = cleanup ?: return
+        cleanup = None
+        action()
+    }
+}
+
+/** Keeps the layout type paired with its element without restoring member fields. */
+internal interface ElementLayout : Closeable {
+    val metrics: LayoutMetrics
+    fun scene(context: SceneContext)
+}
+
+internal class TypedElementLayout<L>(
+    private val result: LayoutResult<L>,
+    private val draw: (SceneContext, L) -> Unit
+) : ElementLayout {
+    override val metrics: LayoutMetrics get() = result.metrics
+    override fun scene(context: SceneContext) {
+        draw(context, result.data)
+    }
+    public override fun close() {
+        result.release()
+    }
+}
+
+internal class LayoutRound
+
+/** An absent result means skipped; a measured child may intentionally remain unplaced. */
+internal class ChildLayout(
+    val node: MountedNode,
+    val result: NodeLayout?,
+    val origin: Point?,
+    val hidden: Boolean = false
+)
+
+internal enum LayoutBody {
+    Empty, Transparent, Portal(PortalInstance), Element(ElementLayout),
+    Lazy(ElementLayout, Array<LazyLayoutItem>)
+}
+
+internal class NodeLayout(
+    val node: MountedNode,
+    val constraints: Constraints,
+    val version: Long,
+    val direction: LayoutDirection,
+    val environment: LayoutEnvironment?,
+    val metrics: LayoutMetrics,
+    val children: Array<ChildLayout>,
+    val body: LayoutBody,
+    val inputs: FrameInputs = emptyFrameInputs,
+    val usesLayoutInput: Boolean = false
+) : Closeable {
+    val containsLazy: Boolean = when (body) {
+        case Lazy(_, _) -> true
+        else -> hasLazyChild(children)
+    }
+    var selected: LayoutRound? = None
+    var sceneCache: CachedScene? = None
+    private var closed = false
+    fun matchesEnvironment(value: LayoutEnvironment?): Boolean = !usesLayoutInput ||
+        sameLayoutEnvironment(environment, value)
+    public override fun close() {
+        if (closed) return
+        closed = true
+        sceneCache = None
+        when (body) {
+            case Element(val value) -> value.close()
+            case Lazy(val value, _) -> value.close()
+            else -> {}
+        }
+    }
+}
+
+private fun hasLazyChild(children: Array<ChildLayout>): Boolean {
+    for (child in children)
+        if (child.result?.containsLazy ?: false) return true
+    return false
+}
+
+/** The previous roots own the committed graph. New trials belong to the current round. */
+internal class LayoutStore : Closeable {
+    var round = LayoutRound()
+    private var roots = ArrayList<NodeLayout>()
+    private var nextRoots = ArrayList<NodeLayout>()
+    private val trials = ArrayList<NodeLayout>()
+    private val touched = ArrayList<MountedNode>()
+
+    fun begin() {
+        round = LayoutRound()
+    }
+    fun touch(node: MountedNode) {
+        if (sameLayoutRound(node.layoutRound, round)) return
+        node.layoutRound = Some(round)
+        touched.add(node)
+    }
+    fun add(result: NodeLayout) {
+        touch(result.node)
+        trials.add(result)
+        result.node.layoutRequests.add(result)
+    }
+    fun select(result: NodeLayout) {
+        nextRoots.add(result)
+        result.finishMeasurement()
+    }
+    fun finish(success: Boolean) {
+        var failure: Throwable? = None
+        for (result in trials) {
+            if (success && result.node.active && sameLayoutRound(result.selected, round)) {
+                result.node.currentLayout = Some(result)
+                result.node.frameInputs.setLayout(result.inputs)
+            } else {
+                failure = cleanupUi(failure) { result.close() }
+            }
+        }
+        trials.clear()
+        for (node in touched)
+            node.layoutRequests.clear()
+        touched.clear()
+        if (success) {
+            val previous = roots
+            roots = nextRoots
+            nextRoots = previous
+            for (result in previous)
+                failure = result.releaseOutside(round, failure)
+        }
+        nextRoots.clear()
+        throwUi(failure)
+    }
+    public override fun close() {
+        // A fresh round matches none of the selected roots.
+        round = LayoutRound()
+        var failure: Throwable? = None
+        for (result in roots)
+            failure = result.releaseOutside(round, failure)
+        roots.clear()
+        nextRoots.clear()
+        failure = cleanupUi(failure) { finish(false) }
+        throwUi(failure)
+    }
+}
+
+/** A selected result retains its complete immutable child graph, including shared trial children. */
+private fun NodeLayout.releaseOutside(round: LayoutRound, previous: Throwable?): Throwable? {
+    if (node.active && sameLayoutRound(selected, round)) return previous
+    if (sameNodeLayout(node.currentLayout, this)) {
+        node.currentLayout = None
+        node.frameInputs.setLayout(emptyFrameInputs)
+    }
+    var failure = cleanupUi(previous) { close() }
+    for (child in children) {
+        when (child.result) {
+            case Some(val result) -> failure = result.releaseOutside(round, failure)
+            case None -> {}
+        }
+    }
+    return failure
+}
+
+internal fun sameLayoutRound(previous: LayoutRound?, current: LayoutRound): Boolean = when (previous
+) {
+    case Some(val value) -> value === current
+    case None -> false
+}
+
+internal fun sameNodeLayout(previous: NodeLayout?, current: NodeLayout): Boolean = when (previous) {
+    case Some(val value) -> value === current
+    case None -> false
+}

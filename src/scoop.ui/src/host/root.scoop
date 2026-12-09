@@ -1,0 +1,296 @@
+package scoop.ui
+
+import scoop.collections.sortedBy
+import scoop.graphics.Rect
+import scoop.graphics.Size
+import scoop.math.min
+import scoop.math.max
+import scoop.graphics.Point
+import scoop.graphics.Color
+import scoop.graphics.text.FontCollection
+import scoop.surface.*
+import scoop.window.Window
+import scoop.window.WindowState
+import scoop.window.InteractionPreferences
+
+private struct SceneCompletion(val node: MountedNode, val action: (FrameCompletion) -> Unit)
+
+/** Owns one root; closing it leaves the caller's native window intact. */
+public class UiWindow internal constructor(internal val root: UiRoot) : Closeable {
+    /** Native window to which this UI is attached. */
+    public val nativeWindow: Window get() = root.window
+    /**
+     * UI preference overrides; omitted values follow the platform.
+     *
+     * @throws IllegalArgumentException If semantic node was already placed this frame. If text scale
+     *   factor is invalid. If caret blink interval is negative.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public var preferences: UiPreferences
+        get() {
+            checkOpen()
+            return root.preferences.options
+        }
+        set(value) {
+            checkOpen()
+            checkFocusMutation()
+            value.check()
+            root.surface.dispatch { root.preferences.replace(value) }
+        }
+    /**
+     * Resolved platform settings used for input behavior.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val interactionPreferences: InteractionPreferences
+        get() {
+            checkOpen()
+            return root.preferences.value
+        }
+    /**
+     * Font collection used when a view does not supply its own collection.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public var defaultFonts: FontCollection
+        get() {
+            checkOpen();
+            return root.fonts.value
+        }
+        set(value) {
+            checkOpen()
+            root.fonts.replace(value)
+            root.requestFrame()
+        }
+    private fun checkOpen() {
+        root.checkThread()
+        if (!root.isOpen) throw IllegalStateException(Some("UI root is closed"))
+    }
+    /**
+     * Whether this resource has been closed.
+     *
+     * @throws IllegalStateException If the caller is not the resource's owning thread.
+     */
+    public val isClosed: Boolean
+        get() {
+            root.checkThread();
+            return root.closed
+        }
+    /** Releases this resource. Repeated calls after release have no effect. */
+    public override fun close() {
+        root.requestClose()
+    }
+}
+
+internal class UiRoot(
+    val host: UiHost,
+    val window: Window,
+    private val initial: View,
+    defaultFonts: FontCollection? = None,
+    initialPreferences: UiPreferences = uiPreferences()
+) : SurfaceContent, UiUpdateRoot {
+    private var attached: SurfaceWindow? = None
+    internal var node: MountedNode? = None
+    val layouts = LayoutStore()
+    val frameDependencies = FrameDependencies()
+    val focus = FocusController(this)
+    val overlays = OverlayController(this)
+    var semantics: RootSemantics? = None
+    var drops: RootDrops? = None
+    var dragSource: DragSource? = None
+    var windowFrame: UiWindowFrameClaim? = None
+    internal var scrollInput: ScrollInputFrame? = None
+    internal val scrollEdges = ArrayList<ScrollInputEntry>()
+    internal val scrollInertias = ArrayList<ScrollInertia>()
+    private var scrollCompletion: Closeable? = None
+    private val pending = ArrayList<MountedNode>()
+    private val completions = ArrayList<SceneCompletion>()
+    override var pendingEnqueued = false
+    override var isOpen = true
+    var closed = false
+    val surface: SurfaceWindow
+        get() = attached ?: throw IllegalStateException(Some("UI root is not attached"))
+
+    val preferences = RootPreferences(this, initialPreferences)
+    val fonts = RootFonts(defaultFonts)
+
+    fun checkThread() {
+        host.checkThread()
+    }
+    fun requestFrame() {
+        if (isOpen && surface.state == SurfaceWindowState.Open) surface.requestFrame()
+    }
+    fun mount(value: SurfaceWindow) {
+        attached = Some(value)
+        scrollCompletion = Some(
+            value
+                .input
+                .addEventFinished { _ ->
+                    val pending = scrollInput
+                    scrollInput = None
+                    pending?.cancel()
+                }
+        )
+        val current = createNode(this, None, initial)
+        node = Some(current)
+        preferences.start()
+        focus.start()
+        overlays.start()
+        current.rebuild(UpdateTurn())
+        current.mountPending()
+        semantics?.publish()
+    }
+    private val acceptsUpdates: Boolean
+        get() = isOpen &&
+            surface.state ==
+            SurfaceWindowState.Open &&
+            window.state !=
+            WindowState.Closing &&
+            window.state !=
+            WindowState.Destroyed
+    fun enqueue(value: MountedNode) {
+        if (!acceptsUpdates) return
+        pending.add(value)
+        host.enqueue(this)
+    }
+    fun scheduleUpdate() {
+        if (acceptsUpdates) host.enqueue(this)
+    }
+    fun flush() {
+        if (!acceptsUpdates) return
+        val turn = UpdateTurn()
+        val work = pending.toArray().sortedBy<MountedNode, Long> { value -> value.depth }
+        pending.clear()
+        for (value in work) {
+            value.queued = false
+        }
+        for (value in work) {
+            if (value.active && isOpen && !sameTurn(value.updated, turn)) {
+                value.rebuild(turn)
+                value.mountPending()
+            }
+        }
+        overlays.flush()
+        semantics?.publish()
+        drops?.flushLeaves()
+        dragSource?.reconcile()
+    }
+    override fun dispatchUpdate() {
+        surface.dispatch { flush() }
+    }
+    public override fun paint(frame: FrameContext) {
+        if (!isOpen) return
+        for (motion in scrollInertias.toArray())
+            motion.advance()
+        val current = node ?: throw IllegalStateException(Some("UI root has not mounted"))
+        frame.canvas.clear(Color.Transparent)
+        focus.beginFrame()
+        semantics?.beginFrame()
+        overlays.beginFrame()
+        frameDependencies.check(frame.time)
+        layouts.begin()
+        var success = false
+        var failure: Throwable? = None
+        try {
+            val insets = frame.safeAreaInsets
+            val x = min(frame.size.width, insets.left)
+            val y = min(frame.size.height, insets.top)
+            val extent = Size(
+                max(0.0, frame.size.width - x - insets.right),
+                max(0.0, frame.size.height - y - insets.bottom)
+            )
+            val bounds = Rect(x, y, extent.width, extent.height)
+            val result = current.measure(Constraints.tight(extent), frame.time)
+            layouts.select(result)
+            semantics?.publish()
+            frame
+                .withState { content ->
+                    content.canvas.clipRect(bounds)
+                    result.scene(content, Point(x, y))
+                    overlays.paint(content, bounds)
+                }
+            success = true
+        } catch (error: Throwable) {
+            if (!(error is UiLayoutEnded) || isOpen) failure = Some(error)
+        }
+        val completed = success
+        failure = cleanupUi(failure) { layouts.finish(completed) }
+        throwUi(failure)
+        semantics?.publish()
+    }
+
+    fun addCompletion(node: MountedNode, action: (FrameCompletion) -> Unit) {
+        completions.add(SceneCompletion(node, action))
+    }
+    public override fun onFrameComplete(frame: FrameCompletion) {
+        if (isOpen) focus.publishScene(frame)
+        if (isOpen) overlays.complete(frame)
+        if (isOpen) focus.complete(frame)
+        if (isOpen) semantics?.complete(frame)
+        val work = completions.toArray()
+        completions.clear()
+        for (completion in work) {
+            if (isOpen && completion.node.active) completion.action(frame)
+        }
+    }
+    fun stop() {
+        if (!isOpen) return
+        isOpen = false
+        pending.clear()
+        completions.clear()
+        prepareUi {
+            var failure: Throwable? = None
+            failure = cleanupUi(failure) { scrollInput?.cancel() }
+            scrollInput = None
+            scrollEdges.clear()
+            for (motion in scrollInertias.toArray())
+                failure = cleanupUi(failure) { motion.stop() }
+            failure = cleanupUi(failure) { scrollCompletion?.close() }
+            scrollCompletion = None
+            failure = cleanupUi(failure) { preferences.close() }
+            failure = cleanupUi(failure) { focus.close() }
+            failure = cleanupUi(failure) { drops?.close() }
+            failure = cleanupUi(failure) { dragSource?.close() }
+            failure = cleanupUi(failure) { semantics?.close() }
+            failure = cleanupUi(failure) { node?.deactivate() }
+            failure = cleanupUi(failure) { overlays.stop() }
+            throwUi(failure)
+        }
+    }
+    fun requestClose() {
+        checkThread()
+        if (!isOpen) return
+        surface
+            .dispatch {
+                stop()
+                host.retire(this)
+            }
+    }
+    fun closeSurface() {
+        when (attached) {
+            case Some(val value) -> value.close()
+            case None -> close()
+        }
+    }
+    public override fun close() {
+        checkThread()
+        if (closed) return
+        var failure = cleanupUi(None) { stop() }
+        closed = true
+        val current = node
+        node = None
+        when (current) {
+            case Some(val value) -> failure = cleanupUi(failure) { value.unmount() }
+            case None -> {}
+        }
+        failure = cleanupUi(failure) { layouts.close() }
+        failure = cleanupUi(failure) { frameDependencies.close() }
+        failure = cleanupUi(failure) { overlays.close() }
+        failure = cleanupUi(failure) { fonts.close() }
+        host.detached(this)
+        throwUi(failure)
+    }
+}

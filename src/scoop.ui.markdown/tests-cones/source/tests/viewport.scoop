@@ -1,0 +1,493 @@
+package scoop.tests.markdown.source
+
+import scoop.concurrent.multiThreadExecutor
+import scoop.graphics.*
+import scoop.graphics.native.withSkiaCanvas
+import scoop.markdown.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.FrameSubmission
+import scoop.surface.addEventFinished
+import scoop.test.*
+import scoop.tests.graphics.readNativePixel
+import scoop.tests.surface.*
+import scoop.tests.window.*
+import scoop.tests.markdown.native.nativeMarkdownCursor
+import scoop.text.repeat
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.text.*
+import scoop.window.accessibility.SemanticProperties
+import scoop.ui.markdown.*
+import scoop.window.*
+
+@Test
+private class MarkdownViewportWindowTests {
+    @Test
+    fun scrollbarsAndSystemCursorsFollowSourcePreviewAndRichViewports() {
+        mdRunViewportProbe(MdViewportTest.Scrollbars)
+    }
+}
+
+internal enum MdViewportTest {
+    Scrollbars, Interactions, Pointer, DragPreview
+}
+
+internal fun mdRunViewportProbe(scenario: MdViewportTest) {
+    val app = Application()
+    val workers = multiThreadExecutor {
+        workers = 1;
+        blocking { threads = 1 }
+    }
+    val probe = MdViewportProbe(workers, app.proxy(), scenario)
+    try {
+        UiHost { host, active, event -> probe.event(host, active, event) }
+            .use { host -> app.run(host) }
+        assertTrue(probe.finished)
+    } catch (failure: Throwable) {
+        println("Viewport kind=" + probe.kind.toString() + " step=" + probe.step.value.toString())
+        throw failure
+    } finally {
+        probe.close()
+        workers.close()
+    }
+}
+
+internal class MdViewportProbe(
+    workers: CoroutineExecutor,
+    proxy: ApplicationProxy,
+    val scenario: MdViewportTest
+) : Closeable {
+    val interactions: Boolean get() = scenario == MdViewportTest.Interactions
+    val original = if (scenario != MdViewportTest.Scrollbars)
+        "one **two** 中文\n\n".repeat(60L)
+    else
+        ("Long source line with selectable text. ".repeat(24L) + "\n\n").repeat(60L)
+    val editor = MarkdownEditorState(MarkdownDocument.fromText(original))
+    val parser = MarkdownParseController(editor, workers, proxy)
+    val sourceStyle = MarkdownSourceStyle()
+    val previewStyle = MarkdownPreviewStyle()
+    val interaction = MarkdownInteractionOptions(
+        contextMenu = textContextMenu {
+            mode = TextContextMenuMode.StandardNative
+            labels = Some(
+                TextContextMenuLabels(
+                    Some("MD Undo"),
+                    Some("MD Redo"),
+                    Some("MD Cut"),
+                    Some("MD Copy"),
+                    Some("MD Paste"),
+                    Some("MD Delete"),
+                    Some("MD Select All")
+                )
+            )
+        },
+        touch = TextTouchOptions(multiTapInterval = Some(Duration.seconds(10L))),
+        scrollbarBehavior = scrollbarBehavior { preset = ScrollbarPreset.Static },
+        semantics = ComponentSemantics(automationId = Some("markdown-interactions"))
+    )
+    val step = state(0)
+    var kind = 0
+    var enabled = true
+    var mounted = true
+    var field: MdViewportField? = None
+    var window: Window? = None
+    var frames: FrameProbe? = None
+    var accepted = -1
+    var beforeFrame = 0L
+    var waiting = false
+    var finished = false
+    var selection = editor.selection
+    var dragObserved = false
+    var interactionRevision = -1L
+    var openedLinks = 0
+    val width = 400.0
+    val height = 240.0
+
+    fun event(host: UiHost, active: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                if (interactions) mdObserveInteractionMenus()
+                val windowSize = LogicalSize(width, height)
+                val native = active
+                    .createWindow(
+                        windowAttributes {
+                            title = "Scoop Markdown viewport verification"
+                            size = windowSize
+                        }
+                    )
+                window = Some(native)
+                frames = Some(observeFrames(native))
+                native.setWindowLevel(WindowLevel.AlwaysOnTop)
+                native.requestFocus()
+                host.attach(native, { scope -> MdViewportRoot(this, scope) })
+                parser.start()
+                native
+                    .createDeadline {
+                        fail(
+                            Some(
+                                "Viewport timeout at " +
+                                    kind.toString() +
+                                    ":" +
+                                    step.value.toString() +
+                                    " selection=" +
+                                    editor.selection.anchor.byteOffset.toString() +
+                                    ":" +
+                                    editor.selection.cursor.byteOffset.toString()
+                            )
+                        )
+                    }
+                    .schedule(MonotonicTimeSource.now() + Duration.seconds(45L))
+            }
+
+            case AboutToWait -> {
+                if (!waiting && ready()) {
+                    waiting = true
+                    active
+                        .proxy()
+                        .post { owner ->
+                            waiting = false
+                            if (ready()) advance(owner)
+                        }
+                }
+            }
+
+            else -> Unit
+        }
+    }
+
+    private fun ready(): Boolean {
+        if (!window!!.isFocused || window!!.isOccluded || frames!!.snapshot().required) return false
+        if (!mounted) return frames!!.snapshot().presentations > beforeFrame
+        if (scenario == MdViewportTest.DragPreview && step.value == 3 && !dragObserved) return false
+        return (!interactions || mdInteractionReady(this)) &&
+            accepted ==
+            step.value &&
+            parser.current?.snapshot?.revision ==
+            Some(editor.snapshot.revision)
+    }
+
+    fun next(action: () -> Unit = {}) {
+        beforeFrame = frames!!.snapshot().presentations
+        action()
+        step.value += 1
+    }
+
+    private fun move(x: Double, y: Double) {
+        assertTrue(moveSurfacePointer(window!!, x, y))
+    }
+
+    private fun button(x: Double, y: Double, down: Boolean) {
+        mdNativeView(window!!) { view ->
+            @Unsafe
+            {
+                assertEquals(0, nativeEditorPointer(view, x, y, down, 1, false))
+            }
+        }
+    }
+
+    private fun cursor(text: Boolean) {
+        assertTrue(
+            mdNativeView(window!!) { view ->
+                @Unsafe
+                {
+                    return@mdNativeView nativeMarkdownCursor(view, text)
+                }
+            }
+        )
+    }
+
+    private fun advance(active: ActiveApplication) {
+        if (scenario == MdViewportTest.DragPreview) {
+            mdAdvanceDragPreview(this, active)
+            return
+        }
+        if (scenario == MdViewportTest.Pointer) {
+            mdAdvancePointer(this, active);
+            return
+        }
+        if (interactions) {
+            mdAdvanceInteractions(this, active);
+            return
+        }
+        val scroll = field!!.scroll
+        when (step.value) {
+            case 0 -> {
+                assertTrue(scroll.maximum.y > height)
+                assertTrue(field!!.barPainted)
+                selection = editor.selection
+                next { move(40.0, 40.0) }
+            }
+
+            case 1 -> {
+                cursor(true)
+                next {
+                    button(width - 6.0, height - 40.0, true)
+                    button(width - 6.0, height - 40.0, false)
+                }
+            }
+
+            case 2 -> {
+                cursor(false)
+                assertTrue(scroll.offset.y >= height * 0.5)
+                assertEquals(selection, editor.selection)
+                next { scroll.scrollTo(Point(0.0, 0.0)) }
+            }
+
+            case 3 -> next { button(width - 6.0, 14.0, true) }
+            case 4 -> next { move(width - 6.0, height - 50.0) }
+
+            case 5 -> {
+                cursor(false)
+                assertTrue(scroll.offset.y > height)
+                assertEquals(selection, editor.selection)
+                next { button(width - 6.0, height - 50.0, false) }
+            }
+
+            case 6 ->
+                next {
+                    if (kind == 0) {
+                        assertTrue(scroll.maximum.x > width)
+                        button(width - 40.0, height - 6.0, true)
+                        button(width - 40.0, height - 6.0, false)
+                    }
+                }
+
+            case 7 -> {
+                if (kind == 0) assertTrue(scroll.offset.x > 0.0)
+                assertEquals(selection, editor.selection)
+                next { move(40.0, 40.0) }
+            }
+
+            case 8 -> {
+                cursor(true)
+                next { enabled = false }
+            }
+
+            case 9 -> {
+                cursor(false)
+                next { enabled = true }
+            }
+
+            case 10 -> {
+                cursor(true)
+                next {
+                    editor.replace(MarkdownRange(0L, editor.snapshot.byteLength), "Short")
+                    scroll.scrollTo(Point(0.0, 0.0))
+                }
+            }
+
+            case 11 -> {
+                assertEquals(Point(0.0, 0.0), scroll.maximum)
+                assertFalse(field!!.barPainted)
+                next { move(width - 6.0, 14.0) }
+            }
+
+            case 12 -> {
+                cursor(true)
+                next { mounted = false }
+            }
+
+            case 13 -> {
+                cursor(false)
+                assertTrue(field!!.retired)
+                if (kind < 2) {
+                    editor.replace(MarkdownRange(0L, editor.snapshot.byteLength), original)
+                    kind += 1
+                    accepted = -1
+                    mounted = true
+                    step.value = 0
+                } else {
+                    finished = true
+                    active.requestExit()
+                }
+            }
+
+            else -> fail(Some("Unexpected viewport test step"))
+        }
+    }
+
+    public override fun close() {
+        if (interactions) mdCloseInteractionMenus()
+        frames?.close()
+        parser.close()
+        editor.close()
+    }
+}
+
+private class MdViewportRoot(val probe: MdViewportProbe, scope: ComponentScope) : Component(scope) {
+    public override fun render(): View {
+        val step = probe.step.value
+        probe.parser.status
+        return if (probe.mounted)
+            element(
+                step,
+                { props, owner -> MdViewportField(probe, props, owner) },
+                key = ViewKey.Number(probe.kind.toLong())
+            )
+        else
+            empty()
+    }
+}
+
+internal enum MdViewportHost {
+    Source(MarkdownSourceHost), Preview(MarkdownPreviewHost), Rich(MarkdownRichHost)
+}
+
+internal enum MdViewportLayout {
+    Source(MarkdownSourceMeasurement), Preview(MarkdownPreviewMeasurement)
+    val metrics: LayoutMetrics
+        get() = when (this) {
+            case Source(val value) -> value.metrics
+            case Preview(val value) -> value.metrics
+        }
+    fun close() {
+        when (this) {
+            case Source(val value) -> value.close()
+            case Preview(val value) -> value.close()
+        }
+    }
+}
+
+internal class MdViewportField(
+    val probe: MdViewportProbe,
+    val step: Props<Int>,
+    scope: ComponentScope
+) : Element<MdViewportLayout>(scope) {
+    val host = when (probe.kind) {
+        case 0 ->
+            MdViewportHost
+                .Source(
+                    scope.resource { MarkdownSourceHost(scope, probe.editor) }
+                )
+        case 1 ->
+            MdViewportHost
+                .Preview(
+                    scope.resource { MarkdownPreviewHost(scope, probe.parser) }
+                )
+        else -> MdViewportHost.Rich(scope.resource { MarkdownRichHost(scope, probe.parser) })
+    }
+    var barPainted = false
+    var retired = false
+    val scroll: ScrollState
+        get() = when (host) {
+            case Source(val value) -> value.scroll
+            case Preview(val value) -> value.scroll
+            case Rich(val value) -> value.scroll
+        }
+    public override fun onMount() {
+        probe.field = Some(this)
+        if (probe.scenario == MdViewportTest.DragPreview)
+            scope
+                .resource {
+                    mdInteractionArea(this)
+                        .scope
+                        .addEventFinished { event -> mdInspectDragPreview(this, event) }
+                }
+        update()
+    }
+    public override fun update(): UiInvalidation {
+        // Equivalent option objects must preserve an in-progress touch sequence.
+        val interaction = MarkdownInteractionOptions(
+            contextMenu = probe.interaction.contextMenu,
+            drag = if (probe.scenario == MdViewportTest.DragPreview)
+                mdPreviewOptions(probe.kind)
+            else
+                probe.interaction.drag,
+            touch = probe.interaction.touch,
+            scrollbarBehavior = probe.interaction.scrollbarBehavior,
+            semantics = probe.interaction.semantics
+        )
+        when (host) {
+            case Source(val value) ->
+                value
+                    .update(
+                        probe.editor,
+                        probe.sourceStyle,
+                        MarkdownSourceOptions(
+                            wrap = false,
+                            enabled = probe.enabled,
+                            interaction = interaction
+                        )
+                    )
+            case Preview(val value) ->
+                value
+                    .update(
+                        probe.parser,
+                        probe.previewStyle,
+                        MarkdownPreviewOptions(enabled = probe.enabled, interaction = interaction),
+                        onOpenLink = { _ -> probe.openedLinks += 1 }
+                    )
+            case Rich(val value) ->
+                value
+                    .update(
+                        probe.parser,
+                        probe.previewStyle,
+                        MarkdownPreviewOptions(enabled = probe.enabled, interaction = interaction),
+                        onOpenLink = { _ -> probe.openedLinks += 1 }
+                    )
+        }
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        MdViewportLayout
+    > {
+        val measured = when (host) {
+            case Source(val value) ->
+                MdViewportLayout
+                    .Source(
+                        value.measure(context, constraints)
+                    )
+            case Preview(val value) ->
+                MdViewportLayout
+                    .Preview(
+                        value.measure(context, constraints)
+                    )
+            case Rich(val value) ->
+                MdViewportLayout
+                    .Preview(
+                        value.measure(context, constraints)
+                    )
+        }
+        return LayoutResult(measured.metrics, measured, { measured.close() })
+    }
+    public override fun scene(context: SceneContext, measured: MdViewportLayout) {
+        when ((host, measured)) {
+            case(MdViewportHost.Source(val value), MdViewportLayout.Source(val layout)) ->
+                value.scene(context, layout)
+            case(MdViewportHost.Preview(val value), MdViewportLayout.Preview(val layout)) ->
+                value.scene(context, layout)
+            case(MdViewportHost.Rich(val value), MdViewportLayout.Preview(val layout)) ->
+                value.scene(context, layout)
+            else -> fail(Some("Mismatched viewport test layout"))
+        }
+        context
+            .draw { paint ->
+                @Unsafe
+                {
+                    barPainted = paint
+                        .canvas
+                        .withSkiaCanvas { canvas ->
+                            @Unsafe
+                            {
+                                return@withSkiaCanvas readNativePixel(
+                                    canvas,
+                                    probe.width - 6.0,
+                                    8.0
+                                ) %
+                                    256L <
+                                    235L
+                            }
+                        }
+                }
+            }
+        val ticket = step.value
+        context
+            .onFrameComplete { frame ->
+                if (frame.submission == FrameSubmission.Accepted) probe.accepted = ticket
+            }
+    }
+    public override fun onUnmount() {
+        retired = true
+    }
+}

@@ -1,0 +1,158 @@
+package scoop.examples.markdown.editor
+
+import scoop.concurrent.multiThreadExecutor
+import scoop.platform.env.*
+import scoop.platform.fs.*
+import scoop.platform.process.*
+import scoop.platform.system.OsString
+import scoop.platform.time.*
+import scoop.test.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.style.ThemeSource
+import scoop.window.*
+
+@Test
+private class EditorCrashRecoveryTests {
+    @Test
+    fun twoUnsavedWindowsRecoverAfterForcedExit() {
+        val phase = environmentVariable("SCOOP_MD_RECOVERY_PHASE")?.decodeUtf8()
+        if (phase != None) {
+            recoveryWindow(
+                Path.fromOsString(environmentVariable("SCOOP_MD_RECOVERY_DIR")!!),
+                phase!!
+            )
+            return
+        }
+        val dir = createTempDirectory(prefix = "markdown-crash-")
+        try {
+            val ready = dir.resolve(Path.fromString("ready"))
+            recoveryChild(dir, "write")
+                .use { child ->
+                    try {
+                        val deadline = MonotonicTimeSource.now() + Duration.seconds(40L)
+                        while (!ready.exists() && MonotonicTimeSource.now() < deadline) {
+                            assertEquals(None, child.tryWait())
+                            sleep(Duration.milliseconds(50L))
+                        }
+                        assertTrue(ready.exists())
+                    } finally {
+                        child.kill()
+                        child.wait()
+                    }
+                }
+            for (stage in ["restore", "verify"]) {
+                recoveryChild(dir, stage)
+                    .use { child -> assertEquals(ExitStatus.Exited(0), child.wait()) }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}
+
+private fun recoveryChild(dir: Path, stage: String): ChildProcess = command(executablePath()) {
+    arg(OsString.fromString("--scoop-test-filter"))
+    arg(OsString.fromString("twoUnsavedWindowsRecoverAfterForcedExit"))
+    env(OsString.fromString("SCOOP_MD_RECOVERY_DIR"), OsString.fromString(dir.decodeUtf8()))
+    env(OsString.fromString("SCOOP_MD_RECOVERY_PHASE"), OsString.fromString(stage))
+    removeEnv(OsString.fromString("SCOOP_TEST_RUN_DIR"))
+}
+    .spawn()
+
+private class RecoveryWindowProbe(val dir: Path, val phase: String, val docs: EditorApplication) {
+    var created = false
+    var finished = false
+    fun visit(app: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed ->
+                docs
+                    .windows[0L]
+                    .window
+                    .createDeadline { fail(Some("Recovery window timed out: " + phase)) }
+                    .schedule(MonotonicTimeSource.now() + Duration.seconds(30L))
+
+            case AboutToWait -> {
+                if (finished || docs.windows.size == 0L) return
+                for (session in docs.windows) {
+                    when (session.root) {
+                        case None -> return;
+                        case Some(_) -> Unit
+                    }
+                }
+                if (phase == "write") {
+                    if (!created) {
+                        created = true
+                        docs.newDocument()
+                        return
+                    }
+                    val sessions = docs.windows
+                    if (!sessions[0L].document.editor.isDirty) {
+                        for (index in 0L..<2L)
+                            sessions[index]
+                                .document
+                                .editor
+                                .replaceSelection("草稿" + index.toString())
+                    } else {
+                        for (session in sessions)
+                            if (!session
+                                .document
+                                .draftFolder()
+                                .directory
+                                .resolve(Path.fromString("draft.json"))
+                                .exists()
+                            )
+                                return
+                        dir.resolve(Path.fromString("ready")).writeText("ready")
+                        finished = true
+                    }
+                } else {
+                    if (phase == "restore") {
+                        for (index in 0L..<2L) {
+                            val item = docs.pendingRecovery!!
+                            docs.resolveRecovery(true)
+                            val session = docs.windows[docs.windows.size - 1L]
+                            assertEquals(item.text, session.document.editor.snapshot.toMarkdown())
+                            session.document.save(dir.resolve(Path.fromString(item.text + ".md")))
+                        }
+                    }
+                    when (docs.pendingRecovery) {
+                        case Some(_) -> fail(Some("unexpected remaining draft"));
+                        case None -> Unit
+                    }
+                    for (name in ["草稿0", "草稿1"])
+                        assertEquals(name, dir.resolve(Path.fromString(name + ".md")).readText())
+                    finished = true
+                    app.requestExit()
+                }
+            }
+
+            else -> Unit
+        }
+    }
+}
+
+private fun recoveryWindow(dir: Path, phase: String) {
+    multiThreadExecutor {
+        workers = 1;
+        blocking { threads = 1 }
+    }
+        .use { workers ->
+            EditorApplication(workers, [], None, Some(dir.resolve(Path.fromString("recent.json"))))
+                .use { docs ->
+                    val probe = RecoveryWindowProbe(dir, phase, docs)
+                    context(ThemeSource(editorTheme())) {
+                        UiHost(
+                            onRootError = { _, error -> docs.fail(error) },
+                            onApplicationError = { error -> docs.fail(error) }
+                        ) { host, app, event ->
+                            docs.event(host, app, event);
+                            probe.visit(app, event)
+                        }
+                            .use { host -> Application().run(host) }
+                    }
+                    docs.rethrowFailure()
+                    assertTrue(probe.finished)
+                }
+        }
+}

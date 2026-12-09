@@ -1,0 +1,362 @@
+package scoop.surface
+
+import scoop.graphics.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.platform.time.MonotonicTimeSource
+import scoop.window.*
+
+internal enum ImeSession {
+    Off, Opening(InputArea), On(InputArea), Closing(InputArea)
+}
+
+/** Shared routing state; the window adapter supplies only invalidation and IME operations. */
+internal class InputRouter(
+    internal var osFocused: Boolean,
+    private val invalidate: () -> Unit,
+    internal val imeAllowed: (Boolean) -> Unit,
+    internal val imeCursor: (ImeCaret) -> Boolean,
+    internal val publishTextCommands: (TextCommandAvailability?) -> Unit = { _ -> }
+) : Closeable {
+    private val thread = currentThreadId()
+    internal var closed = false
+    internal var windowRegions: WindowDecorations? = None
+    internal var scene = AreaScene([], AreaIndex([]))
+    internal var placementStamp = 0L
+    private var tracksHits = false
+    private var hitRevision = 0UL
+    fun observeHitRevision(): ULong {
+        tracksHits = true
+        return hitRevision
+    }
+    private val owned = ArrayList<InputScope>()
+    internal val rootScope = InputScope(this, None, None, { _, _ -> Unit })
+    private val retired = ArrayList<AreaScene>()
+    private val retiredScopes = ArrayList<InputScope>()
+    private var depth = 0
+    private var draining = false
+    internal var pending = false
+    internal var pointer: PointerState? = None
+    internal var inside = false
+    internal var hover: Array<InputScope> = []
+    internal var pressed: Array<InputScope>? = None
+    internal var pointerClaim: InputScope? = None
+    internal var scrollRoute: InputScrollRoute? = None
+    internal val gestureRoutes = ArrayList<InputGestureRoute>()
+    internal val contactRoutes = ArrayList<InputContactRoute>()
+    internal val buttons = ArrayList<MouseButton>()
+    internal var logicalFocus: InputArea? = None
+    internal var activeFocus: InputArea? = None
+    internal var activeFocusVisible = false
+    internal var publishedTextCommands: TextCommandAvailability? = None
+    internal var focusRevision = 0uL
+    internal val boundaries = ArrayList<InputBoundary>()
+    internal var pendingBoundaryChange = false
+    internal var boundaryRevision = 0uL
+    internal var ime = ImeSession.Off
+    internal var imeCaret: ImeCaret? = None
+    internal var imeConnection: TextInputConnection? = None
+    internal var imeRequest = 0UL
+    internal var textContinuation: InputTextContinuation? = None
+    internal var caretFrameValid = false
+    internal val activityObservers = ArrayList<InputActivityObserver>()
+    internal val pointerObservers = ArrayList<WindowPointerObserver>()
+    private var activityDirty = false
+
+    init {
+        owned.add(rootScope)
+        refreshTextCommands()
+    }
+
+    fun createArea(
+        focusable: Boolean,
+        textInput: Boolean,
+        parent: InputScope?,
+        handler: (RoutedEventContext, InputEvent) -> Unit
+    ): InputArea {
+        checkOpen()
+        val result = InputArea(
+            this,
+            focusable || textInput,
+            textInput,
+            acceptParent(parent),
+            handler
+        )
+        owned.add(result.scope)
+        return result
+    }
+    fun createScope(
+        parent: InputScope?,
+        handler: (RoutedEventContext, InputEvent) -> Unit
+    ): InputScope {
+        checkOpen()
+        val result = InputScope(this, None, Some(acceptParent(parent)), handler)
+        owned.add(result)
+        return result
+    }
+    private fun acceptParent(parent: InputScope?): InputScope {
+        val result = parent ?: rootScope
+        requireInput(result.owner === this, "input parent belongs to another window")
+        result.checkOpen()
+        return result
+    }
+    fun reparent(scope: InputScope, parent: InputScope?) {
+        if (scope === rootScope) {
+            when (parent) {
+                case Some(_) ->
+                    throw IllegalArgumentException(
+                        Some("window input root cannot be reparented")
+                    )
+                case None -> {}
+            }
+            return
+        }
+        val next = acceptParent(parent)
+        var cursor: InputScope? = Some(next)
+        while (true) {
+            val current = cursor ?: break
+            requireInput(current !== scope, "input parent would create a cycle")
+            cursor = current.ancestor
+        }
+        if (!sameScope(scope.ancestor, Some(next))) {
+            scope.ancestor = Some(next)
+            changed(hitRouting = true)
+        }
+    }
+    fun beginFrame(): InputFrame {
+        checkOpen()
+        val stamp = placementStamp + 1L
+        val frame = InputFrame(this, stamp)
+        placementStamp = stamp
+        return frame
+    }
+    fun publish(frame: InputFrame) {
+        checkOpen()
+        requireInput(frame.owner === this, "input frame belongs to another window")
+        val next = frame.take()
+        try {
+            val hitsChanged = tracksHits && !scene.sameHits(next)
+            retired.add(scene)
+            if (hitsChanged) hitRevision += 1UL
+        } catch (error: Throwable) {
+            throwFailure(cleanupFailure(Some(error)) { next.close() });
+            throw error
+        }
+        scene = next
+        caretFrameValid = true
+        pending = true
+        activityDirty = true
+        drain()
+    }
+    fun changed(hitRouting: Boolean = false) {
+        checkThread()
+        if (closed) return
+        if (hitRouting) hitRevision += 1UL
+        windowRegions?.refreshEligibility()
+        pending = true
+        dispatch { invalidate() }
+    }
+    fun geometryChanged() {
+        imeCaret = None;
+        caretFrameValid = false
+        changed()
+    }
+    fun detached(scope: InputScope) {
+        when (textContinuation) {
+            case Some(val value) ->
+                if (value.source.scope === scope || value.target.scope === scope)
+                    textContinuation = None
+            case None -> {}
+        }
+        retiredScopes.add(scope)
+        var index = 0L
+        while (index < owned.size) {
+            if (owned[index] === scope) {
+                owned.removeAt(index);
+                break
+            }
+            index += 1L
+        }
+        changed(hitRouting = true)
+    }
+    fun dispatchWindowInput(
+        event: WindowEvent,
+        pointer: PointerEvent? = None,
+        platformInput: () -> Unit = {}
+    ) {
+        checkThread()
+        if (closed) return
+        val snapshot = pointerObservers.toArray()
+        val observation = when (pointer) {
+            case Some(val value) -> Some(PointerObservation.Pointer(value))
+            case None ->
+                when (event) {
+                    case Focused(false) -> Some(PointerObservation.FocusLost)
+                    else -> None
+                }
+        }
+        var failure = cleanupFailure(None) {
+            dispatch {
+                when (event) {
+                    case Contact(val value) -> contactEvent(value)
+
+                    case Focused(val value) -> {
+                        osFocused = value
+                        pending = true
+                        if (!value)
+                            cancelWindowInput(
+                                InputCancelReason.Window(PointerCancelReason.FocusLost),
+                                inputObservation()
+                            )
+                    }
+
+                    case Keyboard(val value) -> routeFocused(InputEvent.Keyboard(value))
+                    case TextCommand(val value) -> routeFocused(InputEvent.TextCommand(value))
+                    case ModifiersChanged(val value) ->
+                        notifyFocused(
+                            InputEvent.ModifiersChanged(value)
+                        )
+                    case TextInput(val value) -> textEvent(value)
+                    else -> platformInput()
+                }
+            }
+        }
+        if (!closed) {
+            when (observation) {
+                case Some(val value) ->
+                    failure = cleanupFailure(failure) { deliverPointerObservation(snapshot, value) }
+                case None -> {}
+            }
+        }
+        throwFailure(failure)
+    }
+    internal fun dispatch(block: () -> Unit) {
+        checkThread()
+        depth += 1
+        activityDirty = true
+        var failure: Throwable? = None
+        try {
+            block()
+        } catch (error: Throwable) {
+            failure = Some(error)
+        }
+        depth -= 1
+        if (depth == 0) failure = cleanupFailure(failure) { drain() }
+        throwFailure(failure)
+    }
+    private fun drain() {
+        if (depth != 0 || draining) return
+        draining = true
+        var failure: Throwable? = None
+        try {
+            while (pending || activityDirty) {
+                if (closed) {
+                    finishClose();
+                    break
+                }
+                if (pending) {
+                    pending = false
+                    val boundaryChange = pendingBoundaryChange
+                    pendingBoundaryChange = false
+                    reconcilePress(boundaryChange)
+                    if (closed) continue
+                    reconcileScroll()
+                    if (closed) continue
+                    reconcileGestures()
+                    if (closed) continue
+                    reconcileContacts()
+                    if (closed) continue
+                    reconcileFocus()
+                    if (closed) continue
+                    refreshHover(inputObservation())
+                }
+                if (!pending) {
+                    refreshTextCommands()
+                    activityDirty = false
+                    notifyActivity()
+                }
+            }
+        } catch (error: Throwable) {
+            failure = Some(error)
+        }
+        draining = false
+        for (old in retired)
+            failure = cleanupFailure(failure) { old.close() }
+        retired.clear()
+        for (scope in retiredScopes)
+            scope.retireEventHandlers()
+        retiredScopes.clear()
+        throwFailure(failure)
+    }
+    private fun finishClose() {
+        val time = inputObservation()
+        var failure = cleanupFailure(None) { cancelWindowInput(InputCancelReason.Closed, time) }
+        failure = cleanupFailure(failure) { replaceHover([], time) }
+        val previous = activeFocus
+        logicalFocus = None
+        activeFocus = None
+        activeFocusVisible = false
+        failure = cleanupFailure(failure) { changeTextCommands(None) }
+        when (previous) {
+            case Some(val area) ->
+                failure = cleanupFailure(failure) {
+                    notify(area.scope, InputEvent.FocusChanged(false), terminal = true)
+                };
+            case None -> {}
+        }
+        val session = ime
+        ime = ImeSession.Off
+        imeCaret = None
+        imeConnection = None
+        textContinuation = None
+        caretFrameValid = false
+        when (session) {
+            case Off -> {};
+            else -> failure = cleanupFailure(failure) { imeAllowed(false) }
+        }
+        failure = cleanupFailure(failure) {
+            deliverPointerObservation(
+                pointerObservers.toArray(),
+                PointerObservation.Closed,
+                terminal = true
+            )
+        }
+        for (observer in pointerObservers)
+            observer.closed = true
+        pointerObservers.clear()
+        failure = cleanupFailure(failure) { scene.close() }
+        scene = AreaScene([], AreaIndex([]))
+        for (scope in owned)
+            scope.retireEventHandlers()
+        owned.clear()
+        throwFailure(failure)
+    }
+    internal fun checkThread() {
+        if (thread != currentThreadId())
+            throw IllegalStateException(Some("input requires its owner thread"))
+    }
+    internal fun checkOpen() {
+        checkThread()
+        if (closed) throw IllegalStateException(Some("input router is closed"))
+    }
+    public override fun close() {
+        checkThread()
+        if (closed) return
+        dispatch {
+            closed = true
+            hitRevision += 1UL
+            for (scope in owned) {
+                scope.closed = true
+                scope.retireDefaultActions()
+            }
+            for (observer in activityObservers)
+                observer.closed = true
+            activityObservers.clear()
+            for (boundary in boundaries)
+                boundary.closed = true
+            boundaries.clear()
+            pending = true
+        }
+    }
+}
+
+internal fun inputObservation(): InputTime = InputTime.Observed(MonotonicTimeSource.now())

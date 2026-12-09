@@ -1,0 +1,169 @@
+package scoop.ui
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.test.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.time.Duration
+import scoop.window.*
+import scoop.window.accessibility.*
+
+@Test
+private class ActivationReuseTest {
+    @Test(useProcess = true)
+    fun `activation follows accepted occlusion and exact geometry across appearance-only frames`() {
+        val finished = state(false)
+        UiHost(
+            onRootError = { _, error -> throw error },
+            handler = { host, active, event ->
+                when (event) {
+                    case Resumed -> {
+                        active
+                            .setControlFlow(
+                                ControlFlow
+                                    .WaitUntil(MonotonicTimeSource.now() + Duration.seconds(20L))
+                            )
+                        val window = active
+                            .createWindow(windowAttributes { size = LogicalSize(160.0, 100.0) })
+                        host
+                            .attach(
+                                window,
+                                { scope ->
+                                    ActivationRoot(scope) {
+                                        finished.value = true;
+                                        active.requestExit()
+                                    }
+                                }
+                            )
+                    }
+
+                    case NewEvents(StartCause.Deadline) -> fail(Some("activation redraw timed out"))
+                    else -> {}
+                }
+            }
+        )
+            .use { host -> Application().run(host) }
+        assertTrue(finished.value)
+    }
+}
+
+private class ActivationRoot(scope: ComponentScope, done: () -> Unit) : Component(scope) {
+    private val view = element({ mount -> ActivationElement(mount, done) })
+    public override fun render(): View = view
+}
+
+private struct ActivationCheck(
+    val change: String,
+    val x: Double?,
+    val inputChanged: Boolean = false
+)
+
+private val activationChecks = [
+    ActivationCheck("initial center", Some(48.0)),
+    ActivationCheck("color change", Some(48.0)),
+    ActivationCheck("center occluded", Some(28.0), true),
+    ActivationCheck("fully occluded", None, true),
+    ActivationCheck("same occlusion", None),
+    ActivationCheck("occluder moved behind target", Some(48.0), true),
+    ActivationCheck("target ignores self", None, true),
+    ActivationCheck("input boundary excludes target", None, true),
+    ActivationCheck("boundary removed, semantic path has hole", Some(28.0), true),
+    ActivationCheck("semantic hole filled with equal outer bounds", Some(48.0)),
+    ActivationCheck("semantic clip", Some(28.0)),
+    ActivationCheck("input and semantics translated", Some(60.0), true),
+    ActivationCheck("target unbound", None),
+    ActivationCheck("target rebound", Some(60.0)),
+    ActivationCheck("semantics disabled", None),
+    ActivationCheck("semantics enabled", Some(60.0)),
+    ActivationCheck("focus target closed while its area stays mounted", None)
+]
+
+private class ActivationElement(scope: ComponentScope, private val done: () -> Unit) :
+    Element<Unit>(scope) {
+    private val front = scope.createArea()
+    private val area = scope.createArea(focusable = true)
+    private val target = scope.focusTarget(area)
+    private val semantic = scope.semantics(SemanticRole.Button)
+    private val box = Rect(8.0, 8.0, 80.0, 40.0)
+    private var stage = 0
+    private var previousRevision = 0UL
+    private var barrier: InputBoundary? = None
+    init {
+        semantic.bindFocus(Some(target))
+    }
+
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > = LayoutResult(LayoutMetrics(constraints.constrain(Size(160.0, 100.0))), Unit)
+
+    public override fun scene(context: SceneContext, layout: Unit) {
+        if (stage >= 11) context.translate(12.0, 0.0)
+        if (stage >= 5) context.place(front, box)
+        context.place(area, box)
+        if (stage == 2) context.place(front, Rect(40.0, 8.0, 16.0, 40.0))
+        if (stage == 3 || stage == 4) context.place(front, box)
+        context
+            .withState<Unit> { child ->
+                if (stage == 10) child.clipRect(Rect(8.0, 8.0, 40.0, 40.0))
+                if (stage == 8) {
+                    val outline = box
+                    path(FillRule.EvenOdd) {
+                        addRect(outline)
+                        addRect(Rect(40.0, 16.0, 16.0, 24.0))
+                    }
+                        .use { ring -> child.semantics(semantic, ring) }
+                } else
+                    child.semantics(semantic, box)
+            }
+        context
+            .draw { paint ->
+                paint.canvas.drawRect(box, Paint(if (stage == 1) Color.White else Color.Black))
+            }
+        context
+            .onFrameComplete { frame ->
+                if (frame.submission == FrameSubmission.Accepted) accepted()
+            }
+    }
+
+    private fun accepted() {
+        val check = activationChecks[stage.toLong()]
+        val expected = when (check.x) {
+            case Some(val x) -> Some(LogicalPosition(x, 28.0))
+            case None -> None
+        }
+        assertEquals(expected, semantic.resource.activationPoint, Some(check.change))
+        val revision = scope.root.surface.inputHitRevision
+        if (stage > 0)
+            assertEquals(check.inputChanged, previousRevision != revision, Some(check.change))
+        previousRevision = revision
+        when (stage) {
+            5 -> area.ignoreSelf = true
+
+            6 -> {
+                area.ignoreSelf = false;
+                barrier = Some(InputBoundary(front.scope))
+            }
+
+            7 -> {
+                barrier!!.close();
+                barrier = None
+            }
+
+            11 -> semantic.bindFocus(None)
+            12 -> semantic.bindFocus(Some(target))
+            13 -> semantic.update(SemanticProperties(enabled = false))
+            14 -> semantic.update(SemanticProperties(enabled = true))
+
+            15 -> target.close()
+
+            16 -> {
+                done();
+                return
+            }
+
+            else -> {}
+        }
+        stage += 1
+        scope.requestFrame()
+    }
+}

@@ -1,0 +1,199 @@
+package scoop.examples.markdown.editor
+
+import scoop.collections.*
+import scoop.markdown.*
+import scoop.platform.fs.*
+import scoop.platform.system.*
+import scoop.text.*
+import scoop.ui.markdown.*
+import scoop.url.*
+
+/** Files newly created for an operation are removed if that operation cannot be committed. */
+internal class EditorAssetCopies {
+    private val paths = ArrayList<Path>()
+    fun add(path: Path) {
+        paths.add(path)
+    }
+    fun rollback() {
+        for (path in paths)
+            path.delete()
+    }
+}
+
+internal class EditorAttachments {
+    private val managed = ArrayList<String>()
+
+    fun importImages(base: Path, request: MarkdownImageImport): Array<MarkdownImportedImage> {
+        val dir = base.resolve(Path.fromString("assets"))
+        dir.createDirectories()
+        val copies = EditorAssetCopies()
+        val images = ArrayList<MarkdownImportedImage>()
+        val added = ArrayList<String>()
+        try {
+            when (request) {
+                case Files(val paths) ->
+                    for (path in paths) {
+                        val name = path.fileName?.decodeUtf8() ?:
+                            throw IllegalArgumentException(Some("图片缺少文件名"))
+                        addImage(dir, name, path.readAllBytes(), added, images, copies)
+                    }
+                case Png(val bytes) -> addImage(dir, "截图.png", bytes, added, images, copies)
+            }
+        } catch (error: Throwable) {
+            copies.rollback()
+            throw error
+        }
+        for (name in added)
+            managed.add(name)
+        return images.toArray()
+    }
+
+    private fun addImage(
+        dir: Path,
+        name: String,
+        bytes: Array<Byte>,
+        added: ArrayList<String>,
+        images: ArrayList<MarkdownImportedImage>,
+        copies: EditorAssetCopies
+    ) {
+        val dot = name.lastIndexOf(".")
+        if (dot <= 0L) throw IllegalArgumentException(Some("需要 PNG 或 JPEG 图片：" + name))
+        val stem = name.substring(0L, dot)
+        val ext = name.substring(dot).lowercaseAscii()
+        val png = ext ==
+            ".png" &&
+            bytes.size >=
+            8L &&
+            bytes[0L] ==
+            137.toByte() &&
+            bytes[1L] ==
+            80.toByte() &&
+            bytes[2L] ==
+            78.toByte() &&
+            bytes[3L] ==
+            71.toByte() &&
+            bytes[4L] ==
+            13.toByte() &&
+            bytes[5L] ==
+            10.toByte() &&
+            bytes[6L] ==
+            26.toByte() &&
+            bytes[7L] ==
+            10.toByte()
+        val jpeg = (ext == ".jpg" || ext == ".jpeg") &&
+            bytes.size >=
+            3L &&
+            bytes[0L] ==
+            255.toByte() &&
+            bytes[1L] ==
+            216.toByte() &&
+            bytes[2L] ==
+            255.toByte()
+        if (!png && !jpeg) throw IllegalArgumentException(Some("需要 PNG 或 JPEG 图片：" + name))
+        val stage = createTempFile(Some(dir), ".image-")
+        var moved = false
+        try {
+            stage.writeAllBytes(bytes)
+            var number = 1L
+            while (true) {
+                val candidate = if (number == 1L) name else stem + "-" + number.toString() + ext
+                val destination = dir.resolve(Path.fromString(candidate))
+                try {
+                    stage.moveTo(destination)
+                } catch (error: PlatformException) {
+                    if (error.kind != PlatformErrorKind.AlreadyExists) throw error
+                    number += 1L
+                    continue
+                }
+                moved = true
+                copies.add(destination)
+                added.add(candidate)
+                images
+                    .add(MarkdownImportedImage(stem, "assets/" + PercentEncoding.encode(candidate)))
+                return
+            }
+        } finally {
+            if (!moved) stage.delete()
+        }
+    }
+
+    fun relocate(base: Path?, destination: Path, snapshot: MarkdownSnapshot): EditorAssetCopies {
+        val copies = EditorAssetCopies()
+        val from = base ?: return copies
+        if (from == destination) return copies
+        val source = from.resolve(Path.fromString("assets"))
+        if (!source.exists()) return copies
+        val names = HashSet<String>()
+        for (name in managed)
+            names.add(name)
+        val todo = ArrayList<MarkdownNode>()
+        todo.add(parseMarkdown(snapshot, MarkdownProfile.Editor).root)
+        while (todo.size > 0L) {
+            val node = todo.removeAt(todo.size - 1L)
+            when (node.content) {
+                case MarkdownContent.Image(val image) -> {
+                    val uri = image.destination.text
+                    if (uri.startsWith("assets/")) {
+                        val name = PercentEncoding.decodeUtf8(uri.substring(7L))
+                        if (Path.fromString(name).fileName?.decodeUtf8() == Some(name))
+                            names.add(name)
+                    }
+                }
+
+                else -> Unit
+            }
+            for (child in node.children)
+                todo.add(child)
+        }
+        if (names.size == 0L) return copies
+        val target = destination.resolve(Path.fromString("assets"))
+        target.createDirectories()
+        try {
+            for (name in names) {
+                val local = Path.fromString(name)
+                val src = source.resolve(local)
+                val dst = target.resolve(local)
+                val stage = createTempFile(Some(target), ".image-")
+                var moved = false
+                try {
+                    src.copyTo(stage, replaceExisting = true)
+                    try {
+                        stage.moveTo(dst)
+                        moved = true
+                        copies.add(dst)
+                    } catch (error: PlatformException) {
+                        if (error.kind != PlatformErrorKind.AlreadyExists) throw error
+                        if (!editorSameImage(src, dst))
+                            throw IllegalStateException(Some("目标目录已有不同的附件 " + name))
+                    }
+                } finally {
+                    if (!moved) stage.delete()
+                }
+            }
+        } catch (error: Throwable) {
+            copies.rollback()
+            throw error
+        }
+        return copies
+    }
+}
+
+private fun editorSameImage(a: Path, b: Path): Boolean {
+    val left = a.readAllBytes()
+    val right = b.readAllBytes()
+    if (left.size != right.size) return false
+    for (index in 0L..<left.size)
+        if (left[index] != right[index]) return false
+    return true
+}
+
+internal fun EditorWindow.importEditorImages(request: MarkdownImageImport): Array<
+    MarkdownImportedImage
+> {
+    try {
+        return document.importImages(request)
+    } catch (error: Exception) {
+        documents.report("无法插入图片：" + (error.message ?: "读取或写入失败"), Some(this))
+        return []
+    }
+}

@@ -1,0 +1,188 @@
+package scoop.ui.markdown
+
+import scoop.graphics.text.FontCollection
+import scoop.markdown.*
+import scoop.ui.*
+import scoop.ui.component.*
+
+internal class MdRichProps(
+    val controller: MarkdownParseController,
+    val style: MarkdownPreviewStyle?,
+    val options: MarkdownPreviewOptions,
+    val readOnly: Boolean,
+    val fonts: FontCollection?,
+    val focus: FocusOptions,
+    val changed: (MarkdownChange) -> Unit,
+    val openLink: (MarkdownLinkRequest) -> Unit,
+    val source: ((MarkdownRange) -> Unit)?,
+    val images: MarkdownImageController?,
+    val documentUri: String,
+    val mount: MdEditorMount? = None,
+    val searchResult: MarkdownSearchResult? = None,
+    val folding: MarkdownFoldingController? = None
+)
+
+/**
+ * Creates a native rich editor sharing the parser's document, selection and undo history.
+ *
+ * Source islands and composed input use the same document transactions as source
+ * editing. None for onSource selects built-in source-island editing; an explicit
+ * callback lets the application handle source activation. Models and fonts are borrowed.
+ *
+ * @param controller Parser sharing the source editor state.
+ * @param configure Appearance, read-only policy, input callbacks and stable view identity.
+ * @throws IllegalArgumentException If options or folding ownership are invalid.
+ * @throws Throwable If configure throws.
+ */
+public fun markdownRichEditor(
+    controller: MarkdownParseController,
+    configure: MarkdownRichEditorBuilder.() -> Unit = {}
+): View {
+    val builder = MarkdownRichEditorBuilder()
+    builder.configure()
+    builder.options.check()
+    mdCheckPreviewFolding(controller, builder.folding)
+    return mdRichEditor(
+        MdRichProps(
+            controller, builder.style, builder.options, builder.readOnly, builder.fonts,
+            builder.focus, builder.onChanged, builder.onOpenLink, builder.onSource,
+            builder.images, builder.documentUri, searchResult = builder.searchResult,
+            folding = builder.folding
+        ),
+        builder.key
+    )
+}
+
+internal fun mdRichEditor(props: MdRichProps, key: ViewKey = ViewKey.Position): View = component(
+    props, { input, scope -> MdRichComponent(input, scope) }, key = key
+)
+
+private class MdRichComponent(val props: Props<MdRichProps>, scope: ComponentScope) :
+    Component(
+        scope
+    ) {
+    private val source = MdRichSourceSession()
+    private val defaults = MdDefaultStyles(scope)
+    public override fun render(): View {
+        val session = source
+        val supplied = props.value
+        val input = when (supplied.style) {
+            case Some(_) -> supplied
+            case None ->
+                MdRichProps(
+                    supplied.controller, Some(defaults.preview()), supplied.options,
+                    supplied.readOnly, supplied.fonts, supplied.focus, supplied.changed,
+                    supplied.openLink, supplied.source, supplied.images, supplied.documentUri,
+                    supplied.mount, supplied.searchResult, supplied.folding
+                )
+        }
+        input.controller.status
+        input.controller.editor.selection
+        input.controller.editor.markedRange
+        val _ = input.folding?.projection
+        val current = source.current.value
+        val local = when (current) {
+            case Some(val value) ->
+                if (value.editor === input.controller.editor && value.range != None)
+                    Some(value)
+                else
+                    None
+            case None -> None
+        }
+        val content = element(input, { value, mount -> MdRichElement(value, mount, source) })
+        return column {
+            alignment = CrossAlignment.Stretch
+            item(content) {
+                grow = 1.0
+                basis = FlexBasis.Fixed(0.0)
+            }
+            when (local) {
+                case Some(val value) -> item(mdCodeSourceActions(input, value, session))
+                case None -> Unit
+            }
+        }
+    }
+    public override fun onUnmount() {
+        source.close()
+    }
+}
+
+private class MdRichElement(
+    val props: Props<MdRichProps>,
+    scope: ComponentScope,
+    val source: MdRichSourceSession
+) : Element<MarkdownPreviewMeasurement>(scope) {
+    private val defaults = MarkdownPreviewStyle()
+    private val host = scope
+        .resource {
+            MarkdownRichHost(
+                scope,
+                props.value.controller,
+                props.value.style ?: defaults,
+                props.value.options,
+                props.value.readOnly,
+                props.value.fonts,
+                props.value.images,
+                props.value.documentUri,
+                props.value.mount?.state?.richScroll
+            )
+        }
+    public override fun onMount() {
+        update()
+    }
+    public override fun update(): UiInvalidation {
+        val value = props.value
+        source.attach(host)
+        source.bind(value.controller.editor, value.controller.current)
+        val requestedFocus = value.focus
+        source.returnFocus = requestedFocus.handle ?: source.richFocus
+        val invalidation = host
+            .update(
+                value.controller,
+                value.style ?: defaults,
+                value.options,
+                value.readOnly,
+                FocusOptions(
+                    Some(source.returnFocus),
+                    requestedFocus.tabStop,
+                    requestedFocus.order,
+                    requestedFocus.visibility
+                ),
+                value.fonts,
+                value.changed,
+                value.openLink,
+                Some { range ->
+                    value.folding?.reveal(MarkdownPosition(range.start))
+                    value.folding?.reveal(MarkdownPosition(range.end))
+                    when (value.source) {
+                        case Some(val handler) -> handler(range)
+
+                        case None -> {
+                            host.editSource(range);
+                            Unit
+                        }
+                    }
+                },
+                value.images,
+                value.documentUri,
+                value.searchResult,
+                value.folding
+            )
+        value.mount?.attach(host.preview)
+        if (!value.controller.isClosed) value.controller.start()
+        return invalidation
+    }
+    public override fun onUnmount() {
+        props.value.mount?.detach(host.preview)
+        source.detach(host)
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        MarkdownPreviewMeasurement
+    > {
+        val result = host.measure(context, constraints)
+        return LayoutResult(result.metrics, result, { result.close() })
+    }
+    public override fun scene(context: SceneContext, layout: MarkdownPreviewMeasurement) {
+        host.scene(context, layout)
+    }
+}

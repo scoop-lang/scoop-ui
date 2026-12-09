@@ -1,0 +1,189 @@
+package scoop.window.hmos
+
+import scoop.window.*
+
+/** State supplied by the owning UIAbility/UIContext, in logical content coordinates. */
+public struct HarmonyViewState(
+    /** Physical pixels per logical content unit; update requires a finite positive value. */
+    val scaleFactor: Double,
+    /** Whether the owning ability is in the foreground. */
+    val foreground: Boolean = true,
+    /** Whether the owning UI context has keyboard focus. */
+    val focused: Boolean = true,
+    /** Light or dark appearance supplied by the owning UI context. */
+    val theme: Theme = Theme.Light,
+    /** Reserved content edges in logical units; each edge must be finite and nonnegative. */
+    val safeAreaInsets: WindowInsets = WindowInsets(0.0, 0.0, 0.0, 0.0),
+    /** Platform text-size multiplier; update requires a finite positive value. */
+    val textScaleFactor: Double = 1.0,
+    /** Physical screen position supplied by the owning UI context. */
+    val screenOrigin: PhysicalPosition = PhysicalPosition(0.0, 0.0),
+    /** Explicit backing dimensions in physical pixels, or None to use the native surface dimensions. */
+    val viewport: PhysicalSize? = None,
+    /** Platform motion preference, or None when no preference is supplied. */
+    val reduceMotion: Boolean? = None
+)
+
+/** Registers with the NAPI owner's uv_loop_t; the system continues to run the loop. */
+public class HarmonyApplication @Unsafe public constructor(
+    loop: Ptr<Unit>,
+    handler: ApplicationHandler,
+    onFailure: ((Throwable) -> Unit)? = None
+) : Closeable {
+    private val owner = ApplicationOwner(loop, handler, onFailure)
+
+    /** Creates a logical window, independently of its replaceable native surface. */
+    public fun connect(): Window {
+        @Unsafe {
+            return owner.connect()
+        }
+    }
+
+    /**
+     * Binds the actual OH_NativeXComponent and ArkUI_ContextHandle on the owner thread.
+     * Text input also requires that thread's napi_env in environment. The host
+     * keeps its environment alive through asynchronous input notification retirement.
+     */
+    @Unsafe
+    public fun bind(
+        window: Window,
+        component: Ptr<Unit>,
+        context: Ptr<Unit>,
+        surface: Ptr<Unit>? = None,
+        environment: Ptr<Unit>? = None
+    ) {
+        owner.checkWindow(window)
+        window.owner.requireOpen()
+        checkNativeStatus(
+            hmosSceneBind(window.owner.pointer!!, component, context, surface, environment),
+            "bind XComponent"
+        )
+    }
+
+    /** Retires only the native component binding; the Window and its content remain alive. */
+    public fun unbind(window: Window) {
+        owner.checkWindow(window)
+        window.owner.requireOpen()
+        @Unsafe {
+            hmosSceneUnbind(window.owner.pointer!!)
+        }
+    }
+
+    /**
+     * Copies the native view's latest geometry and activity state into its connected Scoop window.
+     *
+     * @throws IllegalArgumentException If a scale is not a finite positive value, an inset is negative
+     *   or not finite, or the viewport or screen origin is invalid.
+     * @throws IllegalStateException If the caller is not the application's owning thread.
+     * @throws scoop.window.WindowException If window belongs to another application, has closed, or
+     *   the native update fails.
+     */
+    public fun update(window: Window, state: HarmonyViewState) {
+        owner.checkWindow(window)
+        window.owner.requireOpen()
+        requireWindow(
+            state.scaleFactor.isFinite() && state.scaleFactor > 0.0,
+            "invalid display scale"
+        )
+        requireWindow(
+            state.textScaleFactor.isFinite() && state.textScaleFactor > 0.0,
+            "invalid text scale"
+        )
+        requireWindow(
+            state.screenOrigin.x.isFinite() && state.screenOrigin.y.isFinite(),
+            "invalid screen origin"
+        )
+        val insets = state.safeAreaInsets
+        for (value in [insets.top, insets.left, insets.bottom, insets.right])
+            requireWindow(value.isFinite() && value >= 0.0, "invalid safe area inset")
+        when (state.viewport) {
+            case Some(val size) ->
+                requireWindow(size.width >= 0 && size.height >= 0, "invalid viewport")
+            case None -> {}
+        }
+        @Unsafe {
+            checkNativeStatus(
+                hmosSceneUpdate(
+                    window.owner.pointer!!, state.scaleFactor,
+                    flag(state.foreground), flag(state.focused), flag(state.theme == Theme.Dark),
+                    insets.top, insets.left, insets.bottom, insets.right, state.textScaleFactor,
+                    state.screenOrigin.x, state.screenOrigin.y,
+                    state.viewport?.width ?: -1, state.viewport?.height ?: -1,
+                    when (state.reduceMotion) {
+                        case Some(val reduced) -> flag(reduced)
+                        case None -> -1
+                    }
+                ),
+                "update Harmony window"
+            )
+        }
+    }
+
+    /** Disconnects the native scene from its Scoop window and retires its pending work. */
+    public fun disconnect(window: Window) {
+        owner.disconnect(window)
+    }
+
+    /**
+     * Delivers one unconsumed ArkTS key event without synthesizing text input.
+     *
+     * @throws IllegalArgumentException If the key code exceeds Int.MAX_VALUE or unicode is not a valid
+     *   Unicode scalar.
+     * @throws IllegalStateException If the caller is not the application's owning thread.
+     * @throws scoop.window.WindowException If window belongs to another application, has closed, or
+     *   native key delivery fails.
+     */
+    public fun dispatchKey(window: Window, input: HarmonyKeyInput) {
+        owner.checkWindow(window)
+        window.owner.requireOpen()
+        requireWindow(input.keyCode <= Int.MAX_VALUE.toUInt(), "invalid Harmony key code")
+        requireWindow(
+            input.unicode <= 0x10ffffu && (input.unicode < 0xd800u || input.unicode > 0xdfffu),
+            "invalid key Unicode scalar"
+        )
+        @Unsafe {
+            checkNativeStatus(
+                hmosKey(
+                    window.owner.pointer!!, input.keyCode, flag(input.pressed),
+                    input.unicode, harmonyKeyFlags(input)
+                ),
+                "deliver Harmony key"
+            )
+        }
+    }
+
+    /** Publishes the actual overlap with this window's logical content. */
+    public fun updateSoftwareKeyboard(window: Window, state: SoftwareKeyboardState) {
+        owner.checkWindow(window)
+        window.owner.requireOpen()
+        val code = when (state) {
+            case Unknown -> 0
+            case Hidden -> 1
+            case Shown(None) -> 2
+            case Shown(Some(_)) -> 3
+        }
+        val area = when (state) {
+            case Shown(Some(val rect)) -> {
+                checkImeCursorArea(rect);
+                Some(rect)
+            }
+
+            else -> None
+        }
+        @Unsafe {
+            checkNativeStatus(
+                hmosKeyboard(
+                    window.owner.pointer!!, code,
+                    area?.origin?.x ?: 0.0, area?.origin?.y ?: 0.0,
+                    area?.size?.width ?: 0.0, area?.size?.height ?: 0.0
+                ),
+                "update Harmony keyboard"
+            )
+        }
+    }
+
+    /** Releases this attachment or native resource once; repeated calls have no effect. */
+    public override fun close() {
+        owner.close()
+    }
+}

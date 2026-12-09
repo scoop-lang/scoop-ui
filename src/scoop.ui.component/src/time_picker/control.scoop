@@ -1,0 +1,173 @@
+package scoop.ui.component
+
+import scoop.datetime.LocalTime
+import scoop.platform.time.MonotonicTimeSource
+import scoop.ui.*
+import scoop.window.accessibility.SemanticActionResult
+
+internal class TimePickerControl(val props: Props<TimePickerProps>, val scope: ComponentScope) {
+    private val ownFocus = FocusHandle()
+    private val localOpen = state(false)
+    val pending = state(LocalTime(0, 0))
+    val opening = state(LocalTime(0, 0))
+    val wheelSession = state(0L)
+    val anchor = LayoutAnchor()
+    val popup = OverlayHandle()
+    val reference = SemanticsReference()
+    private val ownTarget = FieldTarget()
+    val target: FieldTarget get() = props.value.labelTarget ?: ownTarget
+    val focus: FocusHandle get() = props.value.focus.handle ?: ownFocus
+    val open = binding(
+        { if (scope.isMounted) props.value.open?.value ?: localOpen.value else false },
+        { value -> setOpen(value) }
+    )
+    private var previousOpen = false
+    private var focused = false
+    private var blurRevision: Long? = None
+    private val blur = scope.createDeadline { commitBlur() }
+    private fun setOpen(value: Boolean) {
+        if (!scope.isMounted) return
+        val input = props.value
+        if (value && (!input.mutable || input.state.editor.isComposing)) return
+        val before = open.value
+        if (before == value) return
+        when (input.open) {
+            case Some(val target) -> target.value = value
+            case None -> localOpen.value = value
+        }
+        val accepted = open.value
+        if (before != accepted) {
+            if (accepted) {
+                pending.value = input.state.value.value ?: LocalTime(0, 0)
+                opening.value = pending.value
+                wheelSession.value += 1L
+            }
+            previousOpen = accepted
+            blur.cancel()
+            blurRevision = None
+            if (scope.isMounted) props.value.onOpenChange(accepted)
+        }
+    }
+    fun synchronize(showing: Boolean) {
+        val input = props.value
+        if (showing && !previousOpen) {
+            pending.value = input.state.value.value ?: LocalTime(0, 0)
+            opening.value = pending.value
+            wheelSession.value += 1L
+        }
+        previousOpen = showing
+        input.state.synchronize((input.editable && focus.hasFocus) || showing)
+        if (!input.mutable || showing || !input.commitOnBlur) {
+            blur.cancel();
+            blurRevision = None
+        }
+    }
+    fun show(): Boolean {
+        setOpen(true);
+        return open.value
+    }
+    fun close(): Boolean {
+        if (!scope.isMounted || !open.value) return false
+        popup.requestClose()
+        return !open.value
+    }
+    fun expand(value: Boolean): SemanticActionResult = if (value) {
+        if (show()) SemanticActionResult.Completed else SemanticActionResult.Rejected
+    } else {
+        if (close() || !open.value)
+            SemanticActionResult.Completed
+        else
+            SemanticActionResult.Rejected
+    }
+    fun toggle() {
+        if (open.value) close() else show()
+    }
+    private fun change(action: () -> Boolean): Boolean {
+        if (!scope.isMounted) return false
+        val input = props.value
+        if (!input.mutable || input.state.editor.isComposing) return false
+        val before = input.state.value.value
+        val accepted = action()
+        val after = input.state.value.value
+        if (accepted && before != after && scope.isMounted) props.value.onValueChange(after)
+        return accepted
+    }
+    fun commit(): Boolean = change { props.value.state.commit() }
+    fun apply(): Boolean {
+        val accepted = change { props.value.state.accept(Some(pending.value)) }
+        if (accepted) close()
+        return accepted
+    }
+    fun activity() {
+        if (!scope.isMounted) return
+        val active = scope.input.activity.hasFocus
+        if (focused && !active && !open.value && props.value.editable && props.value.commitOnBlur) {
+            blurRevision = Some(props.value.state.editor.revision)
+            blur.schedule(MonotonicTimeSource.now())
+        }
+        if (active || open.value) {
+            blur.cancel();
+            blurRevision = None
+        }
+        focused = active
+    }
+    private fun commitBlur() {
+        if (!scope.isMounted) return
+        val revision = blurRevision ?: return
+        blurRevision = None
+        if (!scope.input.activity.hasFocus &&
+            !open.value &&
+            props.value.commitOnBlur &&
+            revision ==
+            props.value.state.editor.revision
+        )
+            commit()
+    }
+}
+
+internal enum TimePickerPart {
+    Hour, Minute, Second, Period
+}
+
+internal fun timePartValue(control: TimePickerControl, part: TimePickerPart): Int {
+    val time = control.pending.value
+    return when (part) {
+        case Hour -> timeHour(time, control.props.value.state.options.clock)
+        case Minute -> time.minute
+        case Second -> time.second
+        case Period -> if (time.hour < 12) 0 else 1
+    }
+}
+
+internal fun setTimePart(control: TimePickerControl, part: TimePickerPart, value: Long?) {
+    val next = value ?: return
+    if (!control.scope.isMounted || !control.props.value.mutable || !control.open.value) return
+    val options = control.props.value.state.options
+    val minimum = if (part == TimePickerPart.Hour && options.clock == TimePickerClock.Hour12)
+        1L
+    else
+        0L
+    val maximum = when (part) {
+        case Hour -> if (options.clock == TimePickerClock.Hour12) 12L else 23L
+        case Period -> 1L
+        else -> 59L
+    }
+    if (next < minimum || next > maximum) return
+    val old = control.pending.value
+    val actual = next.toInt()
+    val hour = when (part) {
+        case Hour ->
+            if (options.clock == TimePickerClock.Hour12)
+                actual % 12 + (if (old.hour >= 12) 12 else 0)
+            else
+                actual
+        case Period -> old.hour % 12 + actual * 12
+        else -> old.hour
+    }
+    control.pending.value = LocalTime(
+        hour,
+        if (part == TimePickerPart.Minute) actual else old.minute,
+        if (part == TimePickerPart.Second) actual else old.second,
+        old.nanosecond
+    )
+}

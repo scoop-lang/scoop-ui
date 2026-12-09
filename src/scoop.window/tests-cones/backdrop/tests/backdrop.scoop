@@ -1,0 +1,229 @@
+package scoop.tests.window.backdrop
+
+import scoop.test.*
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.window.*
+import scoop.platform.concurrent.Thread
+import scoop.platform.time.MonotonicTimeSource
+import scoop.time.Duration
+
+@Test
+private class NativeBackdropTests {
+    @Test(useProcess = true)
+    fun `system backdrop requests preserve transparency frames and renderer lifetime`() {
+        val probe = BackdropProbe()
+        val host = SurfaceHost { owner, application, event ->
+            probe.host = Some(owner)
+            probe.onEvent(application, event)
+        }
+        try {
+            Application(applicationOptions { lastWindowPolicy = LastWindowPolicy.Exit }).run(host)
+        } finally {
+            host.close()
+        }
+        assertTrue(probe.finished)
+        assertTrue(probe.threadChecked.load())
+        assertEquals(2, probe.contentClosed)
+        assertEquals(1, probe.destroyed)
+        assertEquals(WindowState.Destroyed, probe.window!!.state)
+        val error = assertFailsWith<WindowException> { probe.window!!.backdropCapabilities() }
+        assertEquals(WindowErrorKind.InvalidState, error.kind)
+        assertEquals(probe.available, probe.savedCapabilities!!.blur)
+    }
+}
+
+private class BackdropProbe : ApplicationHandler {
+    var window: Window? = None
+    var host: SurfaceHost? = None
+    var surface: SurfaceWindow? = None
+    var savedCapabilities: WindowBackdropCapabilities? = None
+    val threadChecked = AtomicBoolean(false)
+    var available = false
+    var transparent = false
+    var enabled = false
+    var finished = false
+    var destroyed = 0
+    var contentClosed = 0
+    var acceptedFrames = 0
+    var requiredFrames = 1
+    var lastSize = Size(0.0, 0.0)
+    var stage = 0
+    var ticks = 0
+    var originalHost = 0L
+    var deadline: WindowDeadline? = None
+
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                val target = application
+                    .createWindow(
+                        windowAttributes {
+                            title = "Scoop system backdrop test"
+                            size = LogicalSize(320.0, 180.0)
+                            visible = false
+                            requestActivation = false
+                            blur = true
+                        }
+                    )
+                window = Some(target)
+                val capabilities = target.backdropCapabilities()
+                available = capabilities.blur
+                savedCapabilities = Some(capabilities)
+                enabled = available
+                originalHost = nativeBackdropQuery(target, 0)
+                assertTrue(originalHost != 0L)
+                verifyPlatformBackdrop(target, enabled, false, false)
+                val checked = threadChecked
+                Thread
+                    .start {
+                        assertFailsWith<IllegalStateException> { target.backdropCapabilities() }
+                        assertEquals(available, capabilities.blur)
+                        checked.store(true)
+                    }
+                    .join()
+                surface = Some(host!!.attach(target, BackdropContent(this)))
+                target.setVisible(true)
+                // Keep the test presented so compositors deliver frame callbacks.
+                target.requestFocus()
+                deadline = Some(target.createDeadline { tick() })
+                schedule()
+                println(f"System backdrop capability: ${available}")
+            }
+
+            case Window(_, WindowEvent.Closing) -> {
+                assertFailsWith<WindowException> { window!!.setBlur(true) }
+            }
+
+            case Window(_, WindowEvent.Destroyed) -> destroyed += 1
+            else -> Unit
+        }
+    }
+
+    private fun schedule() {
+        deadline!!.schedule(MonotonicTimeSource.now() + Duration.milliseconds(50L))
+    }
+
+    private fun tick() {
+        val target = window!!
+        ticks += 1
+        assertTrue(
+            ticks < 160,
+            Some(
+                f"backdrop stage ${stage} did not complete: frames=${acceptedFrames}/${
+                    requiredFrames
+                }, visible=${target.isVisible}, occluded=${target.isOccluded}"
+            )
+        )
+        if (acceptedFrames < requiredFrames || target.metrics == None) {
+            schedule()
+            return
+        }
+        assertEquals(originalHost, nativeBackdropQuery(target, 0))
+        assertEquals(available, target.backdropCapabilities().blur)
+        verifyPlatformBackdrop(target, enabled, transparent, stage != 7)
+        when (stage) {
+            0 -> {
+                assertEquals(RequestStatus.Applied, target.setBlur(false))
+                enabled = false
+            }
+
+            1 -> {
+                enable(target)
+                val result = target.setTransparent(true)
+                assertTrue(result == RequestStatus.Applied || result == RequestStatus.Unsupported)
+                transparent = result == RequestStatus.Applied
+            }
+
+            2 -> {
+                assertEquals(RequestStatus.Applied, target.setBlur(false))
+                enabled = false
+            }
+
+            3 -> {
+                assertEquals(RequestStatus.Applied, target.setTransparent(false))
+                transparent = false
+                enable(target)
+            }
+
+            4 -> {
+                assertEquals(RequestStatus.Applied, target.setFrame(WindowFrame.Client))
+            }
+
+            5 -> {
+                if (target.frameCapabilities.extendedContent)
+                    assertEquals(
+                        RequestStatus.Applied,
+                        target.setFrame(WindowFrame.System(WindowContentMode.Extended))
+                    )
+            }
+
+            6 -> {
+                surface!!.close()
+                stage = 7
+                schedule()
+                return
+            }
+
+            7 -> {
+                if (surface!!.state != SurfaceWindowState.Closed) {
+                    schedule()
+                    return
+                }
+                assertEquals(1, contentClosed)
+                surface = Some(host!!.attach(target, BackdropContent(this)))
+                target.requestSize(LogicalSize(360.0, 220.0))
+            }
+
+            8 -> {
+                if (lastSize != Size(360.0, 220.0)) {
+                    schedule()
+                    return
+                }
+                assertEquals(RequestStatus.Applied, target.setBlur(false))
+                enabled = false
+            }
+
+            9 -> {
+                assertEquals(RequestStatus.Applied, target.setBlur(false))
+                verifyPlatformBackdrop(target, false, false, true)
+                finished = true
+                surface!!.close()
+                target.requestDestroy()
+                return
+            }
+
+            else -> fail(Some("unexpected backdrop stage"))
+        }
+        stage += 1
+        requiredFrames = acceptedFrames + 1
+        surface!!.requestFrame()
+        schedule()
+    }
+
+    private fun enable(target: Window) {
+        assertEquals(
+            if (available) RequestStatus.Applied else RequestStatus.Unsupported,
+            target.setBlur(true)
+        )
+        enabled = available
+    }
+}
+
+private class BackdropContent(private val probe: BackdropProbe) : SurfaceContent {
+    public override fun paint(frame: FrameContext) {
+        frame.canvas.clear(Color.Transparent)
+        frame.canvas.drawRect(Rect(20.0, 20.0, 80.0, 60.0), Paint(Color(0.0, 0.3, 1.0, 0.5)))
+    }
+
+    public override fun onFrameComplete(frame: FrameCompletion) {
+        if (frame.submission == FrameSubmission.Accepted) {
+            probe.acceptedFrames += 1
+            probe.lastSize = frame.size
+        }
+    }
+
+    public override fun close() {
+        probe.contentClosed += 1
+    }
+}

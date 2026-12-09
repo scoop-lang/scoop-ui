@@ -1,0 +1,144 @@
+package scoop.graphics
+
+import scoop.compiler.includeBytes
+import scoop.test.*
+import scoop.time.Duration
+
+@Test
+private class FrameSequenceTests {
+    @Test
+    fun frameBoundariesAndIndependentOwnership() {
+        val source = RasterSurface(2, 1).use { target -> target.snapshot() }
+        val seq = source
+            .use { image ->
+                val r = image.region()
+                FrameSequence
+                    .of(
+                        [ImageFrame(r, ms(80)), ImageFrame(r, ms(160)), ImageFrame(r, ms(80))],
+                        Some(2L)
+                    )
+            }
+        seq
+            .use { clip ->
+                assertEquals(ms(320), clip.cycleDuration)
+                for ((time, index) in [(0, 0), (80, 1), (240, 2), (320, 0), (560, 2), (640, 2)])
+                    assertEquals(index.toLong(), clip.sample(ms(time)).index)
+                assertEquals(Some(ms(80)), clip.sample(ms(560)).nextBoundaryIn)
+                assertTrue(clip.sample(ms(640)).finished)
+                assertEquals(None, clip.sample(ms(640)).nextBoundaryIn)
+                val borrowed = clip[2L].region
+                assertEquals(2, borrowed.pixelWidth)
+                assertFailsWith<IllegalArgumentException> { clip.sample(ms(-1)) }
+                clip.close()
+                assertFailsWith<IllegalStateException> { borrowed.pixelWidth }
+            }
+    }
+    @Test
+    fun longDurationsSingleFramesAndInvalidInputs() {
+        RasterSurface(1, 1)
+            .use { target ->
+                target
+                    .snapshot()
+                    .use { image ->
+                        val r = image.region()
+                        val frame = ImageFrame(r, Duration.nanoseconds(1L))
+                        FrameSequence
+                            .of([frame], None)
+                            .use { seq ->
+                                assertEquals(
+                                    None,
+                                    seq.sample(Duration.seconds(Long.MAX_VALUE)).nextBoundaryIn
+                                )
+                                assertFalse(seq.sample(Duration.ZERO).finished)
+                            }
+                        FrameSequence
+                            .of([frame], Some(5L))
+                            .use { seq ->
+                                assertEquals(
+                                    Some(Duration.nanoseconds(5L)),
+                                    seq.sample(Duration.ZERO).nextBoundaryIn
+                                )
+                            }
+                        FrameSequence
+                            .of([frame, ImageFrame(r, Duration.nanoseconds(2L))], None)
+                            .use { seq ->
+                                val sample = seq.sample(Duration.seconds(Long.MAX_VALUE, 1L))
+                                assertEquals(1L, sample.index)
+                                assertEquals(Some(Duration.nanoseconds(1L)), sample.nextBoundaryIn)
+                            }
+                        assertFailsWith<ArithmeticException> {
+                            FrameSequence
+                                .of([ImageFrame(r, Duration.seconds(Long.MAX_VALUE))], Some(2L))
+                        }
+                        assertFailsWith<IllegalArgumentException> {
+                            FrameSequence.of([ImageFrame(r, Duration.ZERO)])
+                        }
+                        assertFailsWith<IllegalArgumentException> {
+                            FrameSequence.of([frame], Some(0L))
+                        }
+                    }
+            }
+    }
+    @Test
+    fun gifDisposalSeekingAndTiming() {
+        val bytes = includeBytes("data/gif/disposal.gif")
+        assertFailsWith<GraphicsException> { Image.decode(bytes) }
+        GifDecoder
+            .open(bytes)
+            .use { gif ->
+                assertEquals(4L, gif.frameCount)
+                assertEquals(Some(2L), gif.playCount)
+                assertEquals(ms(10), gif.frameDuration(0L))
+                assertEquals(ms(100), gif.frameDuration(1L))
+                for (i in [3L, 0L, 2L, 1L, 3L])
+                    gif.decodeFrame(i).use { image -> verifyGifFrame(image.region(), i) }
+                assertFailsWith<IndexOutOfBoundsException> { gif.decodeFrame(4L) }
+                gif
+                    .decodeFrame(2L)
+                    .use { last ->
+                        gif.close();
+                        verifyGifFrame(last.region(), 2L)
+                    }
+            }
+        FrameSequence
+            .decodeGif(bytes)
+            .use { seq ->
+                assertEquals(ms(220), seq.cycleDuration)
+                for (i in 0L..<seq.frameCount)
+                    verifyGifFrame(seq[i].region, i)
+            }
+        GifDecoder
+            .open(includeBytes("data/gif/infinite.gif"))
+            .use { gif -> assertEquals(None, gif.playCount) }
+        FrameSequence
+            .decodeGif(includeBytes("data/gif/single.gif"))
+            .use { seq ->
+                assertEquals(Some(1L), seq.playCount)
+                assertEquals(ms(100), seq.cycleDuration)
+            }
+        assertFailsWith<GraphicsException> {
+            FrameSequence.decodeGif(Array<Byte>(bytes.size - 4L) { i -> bytes[i] })
+        }
+    }
+}
+
+private fun ms(n: Int): Duration = Duration.milliseconds(n.toLong())
+
+private fun verifyGifFrame(region: ImageRegion, index: Long) {
+    RasterSurface(3, 1)
+        .use { target ->
+            target
+                .draw { c ->
+                    c.clear(Color.Transparent);
+                    c.drawImage(region, Rect(0.0, 0.0, 3.0, 1.0))
+                }
+            val pix = target.readPixels()
+            assertEquals(255, channel(pix, 3, 0, 0, 0))
+            val mid = if (index == 1L || index == 3L) 1 else 0
+            assertEquals(255, channel(pix, 3, 1, 0, mid))
+            if (index == 3L)
+                assertEquals(0, channel(pix, 3, 2, 0, 3))
+            else
+                assertEquals(255, channel(pix, 3, 2, 0, if (index == 2L) 2 else 0))
+        }
+}

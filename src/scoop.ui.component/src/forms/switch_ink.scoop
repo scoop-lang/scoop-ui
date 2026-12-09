@@ -1,0 +1,266 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.window.accessibility.*
+
+internal class SwitchInkProps(
+    val input: SwitchProps,
+    val theme: Theme,
+    val checked: Boolean,
+    val control: PressControl,
+    val visual: InteractionVisual,
+    val activate: () -> Unit,
+    val semantics: SemanticsHandle?,
+    val toggle: () -> SemanticActionResult
+)
+
+private class SwitchDrawing(
+    val thumb: Rect,
+    val thumbStyle: Style,
+    val hit: Rect
+)
+
+private class PreparedSwitch(
+    val input: SwitchInkProps,
+    val size: Size,
+    val visual: SurfaceVisual,
+    val progress: Double,
+    val direction: LayoutDirection,
+    val draw: (SceneContext) -> Unit
+)
+
+internal class SwitchInk(private val props: Props<SwitchInkProps>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private var previousDrawing: PreparedSwitch? = None
+    private var previousMetrics: SurfaceMetrics? = None
+    private var previousTheme: Theme? = None
+    private var motion: InteractionMotion? = None
+    private var selection: Animatable<Double>? = None
+    private var painters: ThemePainterCache? = None
+    private var thumb: StylePainter? = None
+    private var content: StylePainter? = None
+    private var field: FieldLink? = None
+    public override fun onMount() {
+        val control = props.value.control
+        field = Some(
+            scope
+                .resource {
+                    FieldLink(scope, control.area, control.focus, props.value.semantics) {
+                        updateSemantics()
+                    }
+                }
+        )
+        painters = Some(scope.resource { ThemePainterCache() })
+        thumb = Some(scope.resource { StylePainter() })
+        content = Some(scope.resource { StylePainter() })
+        motion = Some(InteractionMotion(scope, props.value.visual))
+        selection = Some(
+            scope
+                .animation(
+                    if (props.value.checked) 1.0 else 0.0
+                )
+        )
+    }
+    public override fun update(): UiInvalidation {
+        val value = props.value
+        val control = value.control
+        control.press.update(PressOptions(value.input.enabled, false), value.activate)
+        control.area.scope.enabled = value.input.enabled
+        control.focus.options = value.input.focus
+        field!!.update(value.input.labelTarget, value.input.enabled, value.activate)
+        updateSemantics()
+        val specs = value.theme.tokens.motion
+        motion!!
+            .update(
+                value.visual,
+                specs.resolve(value.input.style.transition.resolve(specs.hover)),
+                specs.resolve(value.input.style.transition.resolve(specs.press))
+            )
+        changeProgress(
+            selection!!,
+            if (value.checked) 1.0 else 0.0,
+            if (value.input.enabled)
+                specs.resolve(value.input.style.selectionTransition.resolve(specs.selection))
+            else
+                None
+        )
+        painters!!.get(value.theme)
+        val visual = SurfaceVisual(SurfaceKind.Plain, value.visual)
+        val metrics = value
+            .theme
+            .surfaceMetrics(
+                visual,
+                switchOptions(
+                    value.input,
+                    value.theme,
+                    value.visual,
+                    if (value.checked) 1.0 else 0.0
+                ),
+                scope.layoutDirection
+            )
+        val changed = previousMetrics != Some(metrics) || !sameTheme(previousTheme, value.theme)
+        previousMetrics = Some(metrics)
+        previousTheme = Some(value.theme)
+        return if (changed) UiInvalidation.Layout else UiInvalidation.Scene
+    }
+    private fun updateSemantics() {
+        val value = props.value
+        val handle = value.semantics ?: return
+        if (handle.isClosed) return
+        handle.bindReference(value.input.semantics.reference)
+        handle
+            .update(
+                value
+                    .input
+                    .semantics
+                    .properties(
+                        enabled = value.input.enabled,
+                        invalid = value.input.invalid,
+                        required = field!!.isRequired(handle),
+                        checked = Some(
+                            if (value.checked) SemanticChecked.On else SemanticChecked.Off
+                        )
+                    ),
+                SemanticActions(toggle = Some(value.toggle)),
+                field!!.relations(handle, value.input.semantics.relations)
+            )
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val value = props.value
+        val visual = SurfaceVisual(SurfaceKind.Plain, value.visual)
+        val progress = if (value.checked) 1.0 else 0.0
+        val options = switchOptions(value.input, value.theme, visual.interaction, progress)
+        val metrics = value.theme.surfaceMetrics(visual, options, context.layoutDirection)
+        val size = constraints
+            .constrain(
+                Size(
+                    lowerBound(metrics.suggestedSize.width, metrics.minimumSize.width),
+                    lowerBound(metrics.suggestedSize.height, metrics.minimumSize.height)
+                )
+            )
+        return LayoutResult(LayoutMetrics(size), Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        val input = props.value
+        val size = context.size
+        val bounds = Rect(0.0, 0.0, size.width, size.height)
+        val direction = context.layoutDirection
+        val visual = SurfaceVisual(SurfaceKind.Plain, motion!!.sample(input.visual))
+        val progress = selection!!.value
+        when (input.semantics) {
+            case Some(val handle) -> context.semantics(handle, bounds)
+            case None -> {}
+        }
+        when (previousDrawing) {
+            case Some(val last) ->
+                if (last.input ===
+                    input &&
+                    last.size ==
+                    size &&
+                    last.visual ==
+                    visual &&
+                    last.progress ==
+                    progress &&
+                    last.direction ==
+                    direction
+                ) {
+                    last.draw(context)
+                    return
+                }
+            case None -> {}
+        }
+        val render = prepare(input, bounds, direction, visual, progress)
+        previousDrawing = if (input.theme is ShapeTheme)
+            Some(PreparedSwitch(input, size, visual, progress, direction, render))
+        else
+            None
+        render(context)
+    }
+    private fun prepare(
+        input: SwitchInkProps,
+        bounds: Rect,
+        direction: LayoutDirection,
+        visual: SurfaceVisual,
+        progress: Double
+    ): (SceneContext) -> Unit {
+        val density = input.theme.tokens.typography.body.fontSize / 14.0
+        val options = switchOptions(input.input, input.theme, visual.interaction, progress)
+        val geometry = input.theme.surfaceGeometry(bounds, visual, options, direction)
+        val metrics = input.theme.tokens.controlMetrics
+        val thumbSize = if (input.input.size == SwitchSize.Sm)
+            metrics.switchSmallThumbSize
+        else
+            metrics.switchThumbSize
+        val scale = switchThumbScale(input.theme, visual.interaction)
+        val drawing = SwitchDrawing(
+            switchThumbBounds(
+                geometry.content,
+                Size(
+                    upperBound(thumbSize.width * density * scale.width, geometry.content.width),
+                    upperBound(thumbSize.height * density * scale.height, geometry.content.height)
+                ),
+                progress, direction, switchThumbAlignment(input.theme)
+            ),
+            switchThumbStyle(input.input, input.theme, progress, visual.interaction),
+            switchHitBounds(
+                bounds,
+                input.input.style.hitInsets ?:
+                    Insets(12.0 * density, 8.0 * density, 12.0 * density, 8.0 * density)
+            )
+        )
+
+        val painter = painters!!.get(input.theme)
+        val selected = input.checked
+        val settled = input.theme is
+            ShapeTheme &&
+            visual.interaction.isSettled() &&
+            progress ==
+            (if (selected) 1.0 else 0.0)
+        val other = if (settled) {
+            val alternate = switchOptions(
+                input.input, input.theme, visual.interaction,
+                if (selected) 0.0 else 1.0
+            )
+            input.theme.surfaceGeometry(bounds, visual, alternate, direction)
+        } else
+            geometry
+        val off = if (selected) other else geometry
+        val on = if (selected) geometry else other
+        val background: (PaintContext) -> Unit = if (settled)
+            painter.surfacePairDrawing(off, on, visual, selected, SurfaceLayer.Background)
+        else
+            (
+                { p: PaintContext ->
+                    painter.drawSurface(p.canvas, geometry, visual, SurfaceLayer.Background)
+                }
+            )
+        val foreground: (PaintContext) -> Unit = if (settled)
+            painter.surfacePairDrawing(off, on, visual, selected, SurfaceLayer.Foreground)
+        else
+            (
+                { p: PaintContext ->
+                    painter.drawSurface(p.canvas, geometry, visual, SurfaceLayer.Foreground)
+                }
+            )
+        val contentStyle = geometry.contentStyle
+        return { context ->
+            if (geometry.opacity < 1.0) context.saveBackdropLayer(geometry.opacity)
+            context.draw(background)
+            content!!
+                .scene(context, geometry.bounds, contentStyle) { children ->
+                    if (settled)
+                        thumb!!.sceneDecoration(children, drawing.thumb, drawing.thumbStyle)
+                    else
+                        thumb!!.scene(children, drawing.thumb, drawing.thumbStyle) { _ -> }
+                }
+            context.draw(foreground)
+            if (geometry.opacity < 1.0) context.restore()
+            context.place(input.control.area, drawing.hit)
+        }
+    }
+}

@@ -1,0 +1,344 @@
+package scoop.ui.text
+
+import scoop.graphics.text.*
+import scoop.ui.*
+import scoop.window.*
+
+internal struct EditorPendingPreedit(
+    val range: Utf8Range,
+    val text: String,
+    val selection: Utf8Selection
+)
+
+/** Raw native coordinates are consumed before any policy callback runs. */
+internal class EditorPreparedInput(
+    val previous: EditorValue,
+    val before: EditorValue,
+    val current: EditorValue,
+    val baseline: EditorValue?,
+    val spans: Array<EditorSpan>,
+    val committedSpans: Array<EditorSpan>,
+    val pending: Array<EditorPendingPreedit>,
+    val completed: Boolean,
+    val boundary: Boolean,
+    val hadComposition: Boolean,
+    val mapping: EditorOffsetMap
+)
+
+internal fun prepareEditorInput(
+    editor: TextEditorState,
+    batch: TextInputBatch
+): EditorPreparedInput? {
+    editor.storage.checkMutation()
+    val previous = editor.storage.value
+    when (batch.baseRevision) {
+        case Some(val value) -> if (value != previous.input.revision)
+            throw IllegalStateException(Some("stale text input revision"))
+        case None -> {}
+    }
+    if (batch.operations.size == 0L)
+        return None
+    var current = editorVersion(previous, 0L)
+    var baseline = editor.composition?.baseline
+    val before = baseline ?: current
+    var spans =
+        editor.composition?.spans ?: editorInitialSpans(current.input.surroundingText.byteLength)
+    var baselineSpans = editorInitialSpans(before.input.surroundingText.byteLength)
+    val pending = ArrayList<EditorPendingPreedit>()
+    var restored = false
+    var completed = false
+    var boundary = batch.operations.size != 1L || baseline != None
+    var mapping: EditorOffsetMap = EditorIdentityMap()
+    for (operation in batch.operations) {
+        val beforeOperation = current
+        if (restored && explicitEditorRange(operation))
+            throw IllegalStateException(Some("text range predates composition cancellation"))
+        val applied = current.input.apply(TextInputBatch(None, [operation]))
+        val next = EditorValue(applied)
+        when (operation) {
+            case Preedit(val text, val selection, val replacement) -> {
+                boundary = true
+                if (text.byteLength == 0L) {
+                    when (baseline) {
+                        case Some(val saved) -> {
+                            restored =
+                                restored || saved.input.surroundingText != applied.surroundingText
+                            current = editorVersion(saved, applied.revision)
+                            spans = baselineSpans
+                        }
+                        case None -> {
+                            spans =
+                                spliceEditorSpans(
+                                    spans,
+                                    editorReplacementRange(current, replacement),
+                                    0L
+                                )
+                            current = next
+                            completed = true
+                        }
+                    }
+                    baseline = None
+                    pending.clear()
+                } else {
+                    if (baseline == None) {
+                        baseline = Some(current)
+                        baselineSpans = spans
+                    }
+                    val range = editorReplacementRange(current, replacement)
+                    pending.add(
+                        EditorPendingPreedit(
+                            range,
+                            text,
+                            selection ?: Utf8Selection(text.byteLength, text.byteLength)
+                        )
+                    )
+                    spans = spliceEditorSpans(spans, range, text.byteLength)
+                    current = next
+                }
+            }
+            case Commit(val text, val replacement) -> {
+                spans =
+                    spliceEditorSpans(
+                        spans,
+                        editorReplacementRange(current, replacement),
+                        text.byteLength
+                    )
+                baseline = None
+                pending.clear()
+                current = next
+                completed = true
+            }
+            case ClearPreedit -> {
+                completed = completed || baseline != None
+                current = EditorValue(applied, current.anchorAffinity, current.cursorAffinity)
+                baseline = None
+                pending.clear()
+                boundary = true
+            }
+            case DeleteSurrounding(val beforeCount, val afterCount) -> {
+                val selected = current.input.selection.range
+                spans =
+                    spliceEditorSpans(spans, Utf8Range(selected.end, selected.end + afterCount), 0L)
+                spans =
+                    spliceEditorSpans(
+                        spans,
+                        Utf8Range(selected.start - beforeCount, selected.start),
+                        0L
+                    )
+                baseline = None
+                pending.clear()
+                current = next
+                completed = true
+                boundary = true
+            }
+            case SetSelection(val selection) -> {
+                current = next
+                boundary = true
+                when (applied.markedRange) {
+                    case Some(val marked) -> if (pending.size > 0L) {
+                        val index = pending.size - 1L
+                        val value = pending[index]
+                        pending[index] =
+                            EditorPendingPreedit(
+                                value.range,
+                                value.text,
+                                Utf8Selection(
+                                    selection.anchor - marked.start,
+                                    selection.cursor - marked.start
+                                )
+                            )
+                    }
+                    case None -> {}
+                }
+            }
+        }
+        mapping =
+            EditorComposedMap(mapping, editorOperationMap(beforeOperation, current, operation))
+    }
+    return Some(
+        EditorPreparedInput(
+            previous,
+            before,
+            current,
+            baseline,
+            spans,
+            if (baseline == None)
+                spans
+            else
+                baselineSpans,
+            pending.toArray(),
+            completed,
+            boundary,
+            editor.isComposing,
+            mapping
+        )
+    )
+}
+
+internal fun editorReplacementRange(current: EditorValue, replacement: TextReplacement): Utf8Range =
+    when (replacement) {
+        case CurrentSelection -> current.input.markedRange ?: current.input.selection.range
+        case Range(val value) -> value
+    }
+
+private fun explicitEditorRange(operation: TextInputOperation): Boolean =
+    when (operation) {
+        case Commit(_, TextReplacement.Range(_)) -> true
+        case Preedit(_, _, TextReplacement.Range(_)) -> true
+        case SetSelection(_) -> true
+        else -> false
+    }
+
+internal class EditorPreparedEdit(
+    val value: EditorValue,
+    val composition: EditorComposition?,
+    val history: EditorHistoryChange,
+    val accepted: Boolean,
+    val mapping: EditorOffsetMap? = None
+) {
+    fun publish(editor: TextEditorState, forceRevision: Boolean): Boolean =
+        editor.publish(value, composition, history, forceRevision, mapping)
+}
+
+internal fun finishEditorInput(
+    raw: EditorPreparedInput,
+    policy: TextEditPolicy,
+    source: TextEditSource,
+    singleLine: Boolean = false,
+    kind: EditorEditKind = EditorEditKind.Typing,
+    selection: EditorSelection? = None,
+    replacements: Array<TextEditReplacement> = []
+): EditorPreparedEdit {
+    if (!raw.completed) {
+        val composition =
+            when (raw.baseline) {
+                case Some(val saved) -> Some(EditorComposition(saved, raw.spans))
+                case None -> None
+            }
+        return EditorPreparedEdit(
+            raw.current,
+            composition,
+            EditorHistoryChange.Break,
+            true,
+            Some(raw.mapping)
+        )
+    }
+    var proposed = raw.baseline ?: raw.current
+    when (selection) {
+        case Some(val endpoints) -> proposed = editorSelect(proposed.input, endpoints)
+        case None -> {}
+    }
+    val filtered =
+        filterEditorCandidate(
+            raw.before,
+            proposed,
+            raw.committedSpans,
+            source,
+            policy,
+            singleLine,
+            replacements
+        )
+    val result =
+        when (filtered) {
+            case Some(val value) -> value
+            case None -> return EditorPreparedEdit(
+                if (raw.hadComposition)
+                    raw.before
+                else
+                    raw.previous,
+                None,
+                if (raw.hadComposition)
+                    EditorHistoryChange.Break
+                else
+                    EditorHistoryChange.Append([], false, false),
+                false
+            )
+        }
+    val edits = ArrayList<EditorDelta>()
+    val separate =
+        raw.boundary ||
+            result.transformed ||
+            kind ==
+            EditorEditKind.Separate ||
+            raw.before.input.selection.anchor !=
+            raw.before.input.selection.cursor
+    appendEditorDelta(
+        edits,
+        raw.before,
+        result.value,
+        if (separate)
+            EditorEditKind.Separate
+        else
+            kind
+    )
+    var value = result.value
+    var composition: EditorComposition? = None
+    var mapping = result.mapping
+    if (raw.baseline != None) {
+        var spans = editorInitialSpans(value.input.surroundingText.byteLength)
+        for (preedit in raw.pending) {
+            val first = mapping.forward(TextPosition(preedit.range.start, TextAffinity.Downstream))
+            val last = mapping.forward(TextPosition(preedit.range.end, TextAffinity.Upstream))
+            val range =
+                Utf8Range(
+                    first.byteOffset,
+                    if (last.byteOffset >= first.byteOffset)
+                        last.byteOffset
+                    else
+                        first.byteOffset
+                )
+            val applied =
+                value.input.apply(
+                    TextInputBatch(
+                        None,
+                        [
+                            TextInputOperation.Preedit(
+                                preedit.text,
+                                Some(preedit.selection),
+                                TextReplacement.Range(range)
+                            )
+                        ]
+                    )
+                )
+            value = EditorValue(applied)
+            spans = spliceEditorSpans(spans, range, preedit.text.byteLength)
+            mapping = EditorPreeditMap(mapping, preedit.range, range, preedit.text.byteLength)
+        }
+        composition = Some(EditorComposition(result.value, spans))
+    }
+    return EditorPreparedEdit(
+        value,
+        composition,
+        EditorHistoryChange.Append(edits.toArray(), separate, separate),
+        true,
+        Some(EditorComposedMap(raw.mapping, mapping))
+    )
+}
+
+internal fun applyEditorInput(
+    editor: TextEditorState,
+    batch: TextInputBatch,
+    singleLine: Boolean = false,
+    policy: TextEditPolicy = textEditPolicy(),
+    source: TextEditSource = TextEditSource.NativeInput
+): Boolean {
+    val raw = prepareEditorInput(editor, batch) ?: return false
+    return finishEditorInput(raw, policy, source, singleLine).publish(editor, true)
+}
+
+internal fun prepareEditorEdit(
+    editor: TextEditorState,
+    range: Utf8Range,
+    text: String,
+    policy: TextEditPolicy,
+    source: TextEditSource,
+    singleLine: Boolean = false,
+    kind: EditorEditKind = EditorEditKind.Separate
+): EditorPreparedEdit {
+    val raw =
+        prepareEditorInput(
+            editor,
+            TextInputBatch(None, [TextInputOperation.Commit(text, TextReplacement.Range(range))])
+        )!!
+    return finishEditorInput(raw, policy, source, singleLine, kind)
+}

@@ -1,0 +1,319 @@
+package scoop.tests.window.snapshot
+
+import scoop.window.*
+import scoop.platform.concurrent.Thread
+import scoop.platform.time.MonotonicTimeSource
+import scoop.test.*
+import scoop.tests.window.exerciseNativeSnapshot
+import scoop.time.Duration
+import scoop.window.native.*
+
+@Test
+private class WindowsTextSnapshotTest {
+    @Test(useProcess = true)
+    fun `TSF document queries wait for applied revisions and reject invalid batches atomically`() {
+        val handler = WindowsSnapshotHandler()
+        Application(applicationOptions { this.lastWindowPolicy = LastWindowPolicy.Exit }).run(
+            handler
+        )
+        assertTrue(handler.finished)
+        assertEquals(10, handler.edits)
+        assertEquals(2, handler.opens)
+        assertEquals(1, handler.closes)
+        assertFailsWith<WindowException> {
+            handler.window!!.publishTextInputState(handler.connection!!, handler.text)
+        }
+    }
+}
+
+private class WindowsSnapshotHandler: ApplicationHandler {
+    var window: Window? = None
+    var connection: TextInputConnection? = None
+    var text = TextInputState("A😀中BC\nD", Utf8Selection(10L, 5L), revision = 20L)
+    var finished = false
+    var edits = 0
+    var opens = 0
+    var closes = 0
+    private val rect = LogicalRect(LogicalPosition(12.0, 34.0), LogicalSize(2.0, 18.0))
+
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                val created =
+                    application.createWindow(
+                        windowAttributes {
+                            this.title = "Windows TSF snapshot"
+                            this.visible = false
+                            this.requestActivation = false
+                        }
+                    )
+                window = Some(created)
+                created.setImeAllowed(true)
+                application.setControlFlow(
+                    ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(30L))
+                )
+            }
+            case NewEvents(StartCause.Deadline) -> fail(Some("Windows TSF snapshot deadline"))
+            case Window(_, WindowEvent.TextInput(TextInputEvent.Enabled(val value))) -> opened(
+                value!!
+            )
+            case Window(_, WindowEvent.TextInput(TextInputEvent.Disabled(val value))) -> {
+                closes += 1
+                assertEquals(connection, value)
+                window!!.setImeAllowed(true)
+            }
+            case Window(_, WindowEvent.TextInput(TextInputEvent.Edit(val batch))) -> apply(batch)
+            case Window(_, WindowEvent.Closing) -> {}
+            case Window(_, WindowEvent.Destroyed) -> finished = true
+            else -> {}
+        }
+    }
+
+    private fun opened(value: TextInputConnection) {
+        opens += 1
+        val previous = connection
+        connection = Some(value)
+        if (opens == 1) {
+            assertTrue(window!!.publishTextInputState(value, text))
+            native(7)
+            window!!.setImeCursorArea(rect)
+            native(11)
+            assertTrue(window!!.publishTextInputCaret(value, text.revision, Some(rect)))
+            native(0)
+            native(1)
+        } else {
+            assertNotEquals(previous!!, value)
+            assertFalse(window!!.publishTextInputState(previous!!, text))
+            assertFalse(window!!.publishTextInputCaret(previous!!, text.revision, Some(rect)))
+            text = TextInputState("external😀", Utf8Selection(12L, 12L))
+            assertTrue(window!!.publishTextInputState(value, text))
+            native(7)
+            assertTrue(window!!.publishTextInputCaret(value, 0L, Some(rect)))
+            native(5)
+            assertFalse(window!!.publishTextInputCaret(value, 1L, Some(rect)))
+            native(5)
+            assertFailsWith<IllegalArgumentException> {
+                window!!.publishTextInputState(
+                    value,
+                    TextInputState("different", Utf8Selection(0L, 0L))
+                )
+            }
+            assertFailsWith<IllegalArgumentException> {
+                window!!.publishTextInputState(value, text, Some(TextInputOrigin(value, 20L)))
+            }
+            assertFailsWith<IllegalArgumentException> {
+                window!!.publishTextInputState(
+                    TextInputConnection(WindowId(value.window.value + 1L), value.generation),
+                    text
+                )
+            }
+            Thread.start {
+                assertFailsWith<IllegalStateException> {
+                    window!!.publishTextInputState(value, text)
+                }
+            }.join()
+            window!!.clearImeCursorArea()
+            native(7)
+            assertTrue(window!!.publishTextInputCaret(value, 0L, Some(rect)))
+            assertTrue(window!!.publishTextInputCaret(value, 0L, None))
+            native(7)
+            native(12)
+            native(7)
+        }
+    }
+
+    private fun apply(batch: TextInputBatch) {
+        edits += 1
+        val origin = batch.origin!!
+        assertEquals(connection!!, origin.connection)
+        if (opens == 2) {
+            assertEquals(10, edits)
+            assertEquals(1L, origin.sequence)
+            assertEquals(Some(0L), batch.baseRevision)
+            assertEquals(1L, batch.operations.size)
+            assertEquals(
+                TextInputOperation.SetSelection(Utf8Selection(12L, 8L)),
+                batch.operations[0L]
+            )
+            text = text.apply(batch)
+            assertEquals("external😀", text.surroundingText)
+            assertEquals(Utf8Selection(12L, 8L), text.selection)
+            assertTrue(window!!.publishTextInputState(connection!!, text, Some(origin)))
+            assertTrue(window!!.publishTextInputCaret(connection!!, text.revision, Some(rect)))
+            native(13)
+            window!!.requestDestroy()
+            return
+        }
+        assertEquals(edits.toLong(), origin.sequence)
+        if (edits == 9) {
+            assertEquals(Some(28L), batch.baseRevision)
+            assertFailsWith<IllegalStateException> { text.apply(batch) }
+            assertEquals("external😀", text.surroundingText)
+            assertTrue(window!!.publishTextInputState(connection!!, text, Some(origin)))
+            window!!.setImeAllowed(false)
+            assertFalse(window!!.publishTextInputState(connection!!, text))
+            return
+        }
+        val expectedBase =
+            when (edits) {
+                1 -> Some(20L)
+                3 -> Some(22L)
+                4 -> Some(23L)
+                6 -> Some(25L)
+                8 -> Some(27L)
+                else -> None
+            }
+        assertEquals(expectedBase, batch.baseRevision)
+        if (edits == 1) {
+            assertEquals(3L, batch.operations.size)
+            when (val operation = batch.operations[0L]) {
+                case TextInputOperation.Preedit(val value, val selection, val replacement) -> {
+                    assertEquals("仮", value)
+                    assertEquals(Some(Utf8Selection(3L, 3L)), selection)
+                    assertEquals(TextReplacement.Range(Utf8Range(5L, 10L)), replacement)
+                }
+                else -> fail(Some("expected the first TSF projection"))
+            }
+            when (val operation = batch.operations[1L]) {
+                case TextInputOperation.Preedit(val value, val selection, val replacement) -> {
+                    assertEquals("仮😀", value)
+                    assertEquals(Some(Utf8Selection(7L, 7L)), selection)
+                    assertEquals(TextReplacement.Range(Utf8Range(5L, 8L)), replacement)
+                }
+                else -> fail(Some("expected the second TSF projection"))
+            }
+            assertEquals(
+                TextInputOperation.SetSelection(Utf8Selection(8L, 12L)),
+                batch.operations[2L]
+            )
+        } else {
+            assertEquals(1L, batch.operations.size)
+        }
+        text = text.apply(batch)
+        assertEquals(20L + edits.toLong(), text.revision)
+        assertTrue(window!!.publishTextInputState(connection!!, text, Some(origin)))
+        when (edits) {
+            1, 4 -> {
+                assertFalse(window!!.publishTextInputCaret(connection!!, text.revision, Some(rect)))
+                native(6)
+            }
+            2 -> native(3)
+            3 -> native(4)
+            5 -> {
+                assertEquals(TextInputOperation.ClearPreedit, batch.operations[0L])
+                assertEquals("A😀文日本語\nD", text.surroundingText)
+                assertEquals(None, text.markedRange)
+                assertTrue(window!!.publishTextInputCaret(connection!!, text.revision, Some(rect)))
+                native(2)
+                native(8)
+            }
+            6 -> native(9)
+            7 -> native(10)
+            8 -> {
+                text = TextInputState("external😀", Utf8Selection(12L, 12L), revision = 29L)
+                native(10)
+            }
+            else -> {}
+        }
+    }
+
+    private fun native(phase: Int) {
+        runNativeSnapshot(window!!, phase)
+    }
+}
+
+@Test
+private class WindowsTextQueriesTest {
+    @Test(useProcess = true)
+    fun `TSF pages Unicode text and queries insertion without editing the document`() {
+        val handler = WindowsTextQueriesHandler()
+        Application(applicationOptions { this.lastWindowPolicy = LastWindowPolicy.Exit }).run(
+            handler
+        )
+        assertTrue(handler.finished)
+        assertEquals(1, handler.edits)
+    }
+}
+
+private class WindowsTextQueriesHandler: ApplicationHandler {
+    var window: Window? = None
+    var connection: TextInputConnection? = None
+    var text = TextInputState(longQueryText(), Utf8Selection(0L, 4L))
+    var finished = false
+    var edits = 0
+
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                window =
+                    Some(
+                        application.createWindow(
+                            windowAttributes {
+                                this.title = "Windows TSF text queries"
+                                this.visible = false
+                                this.requestActivation = false
+                            }
+                        )
+                    )
+                application.setControlFlow(
+                    ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(30L))
+                )
+                window!!.setImeAllowed(true)
+            }
+            case NewEvents(StartCause.Deadline) -> fail(Some("Windows TSF text query deadline"))
+            case Window(_, WindowEvent.TextInput(TextInputEvent.Enabled(val value))) -> {
+                connection = value
+                assertTrue(window!!.publishTextInputState(value!!, text))
+                runNativeSnapshot(window!!, 14)
+                runNativeSnapshot(window!!, 15)
+            }
+            case Window(_, WindowEvent.TextInput(TextInputEvent.Edit(val batch))) -> {
+                edits += 1
+                assertEquals(1, edits)
+                assertEquals(1L, batch.origin!!.sequence)
+                assertEquals(1L, batch.operations.size)
+                val expected =
+                    "换😀" +
+                        text.surroundingText.utf8Slice(
+                            Utf8Range(4L, text.surroundingText.byteLength)
+                        )
+                text = text.apply(batch)
+                assertEquals(expected, text.surroundingText)
+                assertEquals(Utf8Selection(7L, 7L), text.selection)
+                assertTrue(window!!.publishTextInputState(connection!!, text, batch.origin))
+                runNativeSnapshot(window!!, 14)
+                window!!.requestDestroy()
+            }
+            case Window(_, WindowEvent.Destroyed) -> finished = true
+            else -> {}
+        }
+    }
+}
+
+private fun longQueryText(): String {
+    var text = "line😀中"
+    var count = 0
+    while (count < 7) {
+        text += text
+        count += 1
+    }
+    return text
+}
+
+private fun runNativeSnapshot(window: Window, phase: Int) {
+    @Unsafe
+    {
+        window.acquireNativeWindow().use {
+            lease -> @Unsafe
+            {
+                when (lease.handle) {
+                    case Win32(val hwnd, _) -> assertEquals(
+                        0,
+                        exerciseNativeSnapshot(hwnd, phase),
+                        Some("native TSF snapshot phase " + phase.toString())
+                    )
+                }
+            }
+        }
+    }
+}

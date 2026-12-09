@@ -1,0 +1,160 @@
+package scoop.surface
+
+import scoop.window.ContactId
+
+/** Ownership that keeps a logical subtree involved in an input session. */
+public struct InputActivity(
+    /** Keyboard focus options for the has. */
+    val hasFocus: Boolean = false,
+    /** Whether this scope contains an active press. */
+    val hasPress: Boolean = false,
+    /** Whether this scope contains an active scroll route. */
+    val hasScrollRoute: Boolean = false,
+    /** Whether this scope contains active text input. */
+    val hasTextInput: Boolean = false,
+    /** Whether this scope contains an active input boundary. */
+    val hasBoundary: Boolean = false,
+    /** Whether this scope contains an active contact route. */
+    val hasContact: Boolean = false
+) {
+    /** Whether this scope has no active input activity. */
+    public val isEmpty: Boolean
+        get() = !hasFocus &&
+            !hasPress &&
+            !hasScrollRoute &&
+            !hasTextInput &&
+            !hasBoundary &&
+            !hasContact
+}
+
+internal struct InputContactActivity(val id: ContactId, val scope: InputScope)
+
+internal class InputActivitySnapshot(
+    val focus: InputScope? = None,
+    val press: InputScope? = None,
+    val scroll: InputScope? = None,
+    val text: InputScope? = None,
+    val boundaries: Array<InputBoundary> = [],
+    val contacts: Array<InputContactActivity> = []
+) {
+    val value: InputActivity
+        get() = InputActivity(
+            present(focus),
+            present(press),
+            present(scroll),
+            present(text),
+            boundaries.size > 0L,
+            contacts.size > 0L
+        )
+    fun same(other: InputActivitySnapshot): Boolean {
+        if (boundaries.size != other.boundaries.size || contacts.size != other.contacts.size)
+            return false
+        var index = 0L
+        while (index < boundaries.size) {
+            if (boundaries[index] !== other.boundaries[index]) return false
+            index += 1L
+        }
+        index = 0L
+        while (index < contacts.size) {
+            val contact = contacts[index]
+            val otherContact = other.contacts[index]
+            if (contact.id != otherContact.id || contact.scope !== otherContact.scope) return false
+            index += 1L
+        }
+        return sameScope(focus, other.focus) &&
+            sameScope(press, other.press) &&
+            sameScope(scroll, other.scroll) &&
+            sameScope(text, other.text)
+    }
+}
+
+private fun present(scope: InputScope?): Boolean = when (scope) {
+    case Some(_) -> true
+    case None -> false
+}
+
+private fun insideActivity(scope: InputScope?, boundary: InputScope): InputScope? {
+    var cursor = scope
+    while (true) {
+        val current = cursor ?: return None
+        if (current === boundary) return scope
+        cursor = current.ancestor
+    }
+}
+
+private fun firstActivity(path: Array<InputScope>?): InputScope? = when (path) {
+    case Some(val value) -> if (value.size > 0L) Some(value[0L]) else None
+    case None -> None
+}
+
+internal fun InputRouter.activityFor(scope: InputScope): InputActivitySnapshot {
+    checkThread()
+    if (closed || scope.closed) return InputActivitySnapshot()
+    val scroll = when (scrollRoute) {
+        case Some(val route) -> if (!route.cancelled) firstActivity(Some(route.scopes)) else None
+        case None -> None
+    }
+    val text = when (ime) {
+        case Off -> None
+        case Opening(val area) -> Some(area.scope)
+        case On(val area) -> Some(area.scope)
+        case Closing(val area) -> Some(area.scope)
+    }
+    val ownedBoundaries = ArrayList<InputBoundary>()
+    for (boundary in boundaries)
+        if (boundary.accepts && present(insideActivity(Some(boundary.input), scope)))
+            ownedBoundaries.add(boundary)
+    val ownedContacts = ArrayList<InputContactActivity>()
+    for (route in contactRoutes)
+        if (!route.cancelled &&
+            route.scopes.size >
+            0L &&
+            present(insideActivity(Some(route.scopes[0L]), scope))
+        )
+            ownedContacts.add(InputContactActivity(route.latest.id, route.scopes[0L]))
+    return InputActivitySnapshot(
+        insideActivity(logicalFocus?.scope, scope),
+        insideActivity(firstActivity(pressed), scope),
+        insideActivity(scroll, scope),
+        insideActivity(text, scope),
+        ownedBoundaries.toArray(),
+        ownedContacts.toArray()
+    )
+}
+
+internal class InputActivityObserver(val scope: InputScope, val handler: () -> Unit) : Closeable {
+    var closed = false
+    var snapshot = scope.owner.activityFor(scope)
+    public override fun close() {
+        val owner = scope.owner
+        owner.checkThread()
+        if (closed) return
+        closed = true
+        var index = 0L
+        while (index < owner.activityObservers.size) {
+            if (owner.activityObservers[index] === this) {
+                owner.activityObservers.removeAt(index)
+                return
+            }
+            index += 1L
+        }
+    }
+}
+
+internal fun InputRouter.notifyActivity() {
+    for (observer in activityObservers.toArray()) {
+        if (observer.closed) continue
+        val next = activityFor(observer.scope)
+        if (!observer.snapshot.same(next)) {
+            observer.snapshot = next
+            observer.handler()
+        }
+        // A callback may have changed another observer's route. Reconcile before delivery.
+        if (pending || closed) return
+    }
+}
+
+internal fun InputRouter.retireActivity(scope: InputScope) {
+    for (observer in activityObservers.toArray())
+        if (observer.scope === scope) observer.close()
+}

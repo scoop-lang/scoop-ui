@@ -1,0 +1,440 @@
+package scoop.window
+
+/** Optional content-size limits; each present size is finite and nonnegative. */
+public struct WindowSizeConstraints(
+    /** Lower bound of the allowed value range. */
+    val min: LogicalSize? = None,
+    /** Upper bound of the allowed value range. */
+    val max: LogicalSize? = None
+) {
+    internal fun validate() {
+        when (min) {
+            case Some(val value) -> checkSize(value);
+            case None -> {}
+        }
+        when (max) {
+            case Some(val value) -> checkSize(value);
+            case None -> {}
+        }
+        when ((min, max)) {
+            case(Some(val low), Some(val high)) ->
+                requireWindow(
+                    low.width <= high.width && low.height <= high.height,
+                    "inconsistent size constraints"
+                )
+            else -> {}
+        }
+    }
+    internal fun check(size: LogicalSize) {
+        when (min) {
+            case Some(val value) ->
+                requireWindow(
+                    size.width >= value.width && size.height >= value.height,
+                    "size is below its minimum"
+                );
+            case None -> {}
+        }
+        when (max) {
+            case Some(val value) ->
+                requireWindow(
+                    size.width <= value.width && size.height <= value.height,
+                    "size exceeds its maximum"
+                );
+            case None -> {}
+        }
+    }
+}
+
+/**
+ * Requests desktop placement in global display-system coordinates.
+ *
+ * @throws IllegalArgumentException If desktop position is not finite.
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.requestPosition(position: DesktopPosition): RequestStatus {
+    owner.requireOpen()
+    requireWindow(position.x.isFinite() && position.y.isFinite(), "non-finite desktop position")
+    @Unsafe
+    {
+        return nativeRequestStatus(
+            nativeWindowPosition(owner.pointer!!, position.x, position.y),
+            "position",
+            RequestStatus.Requested
+        )
+    }
+}
+
+/**
+ * Updates native limits and requests a clamped content size when necessary.
+ *
+ * @throws IllegalArgumentException If text revision is negative.
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.setSizeConstraints(constraints: WindowSizeConstraints): RequestStatus {
+    owner.requireOpen();
+    constraints.validate()
+    val minimum = constraints.min ?: LogicalSize(0.0, 0.0)
+    val maximum = constraints.max ?: LogicalSize(-1.0, -1.0)
+    @Unsafe
+    {
+        val status = nativeRequestStatus(
+            nativeWindowConstraints(
+                owner.pointer!!,
+                minimum.width,
+                minimum.height,
+                maximum.width,
+                maximum.height
+            ),
+            "constraints",
+            RequestStatus.Requested
+        )
+        if (status == RequestStatus.Unsupported) return status
+    }
+    owner.constraints = constraints
+    return RequestStatus.Requested
+}
+
+/**
+ * Sets positive interactive resize steps, or restores the native default.
+ *
+ * @throws IllegalArgumentException If resize increments is not positive.
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.setResizeIncrements(increments: LogicalSize?): RequestStatus {
+    owner.requireOpen()
+    val value = increments ?: LogicalSize(1.0, 1.0)
+    checkIncrements(value)
+    @Unsafe
+    {
+        return nativeRequestStatus(
+            nativeWindowResizeIncrements(owner.pointer!!, value.width, value.height),
+            "resize_increments"
+        )
+    }
+}
+
+/**
+ * Enables or disables interactive window resizing.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.setResizable(value: Boolean): RequestStatus {
+    owner.requireOpen()
+    @Unsafe
+    {
+        return nativeRequestStatus(nativeWindowResizable(owner.pointer!!, flag(value)), "resizable")
+    }
+}
+
+/**
+ * Sets the native close, minimize, and zoom button availability.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.setEnabledButtons(buttons: WindowButtons): RequestStatus {
+    owner.requireOpen()
+    @Unsafe
+    {
+        val status = nativeRequestStatus(
+            nativeWindowButtons(
+                owner.pointer!!,
+                flag(buttons.close),
+                flag(buttons.minimize),
+                flag(buttons.maximize)
+            ),
+            "buttons"
+        )
+        if (status == RequestStatus.Unsupported) return status
+    }
+    owner.buttons = buttons
+    return RequestStatus.Applied
+}
+
+/**
+ * Selects a native ordering level without claiming keyboard focus.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.setWindowLevel(level: WindowLevel): RequestStatus {
+    owner.requireOpen()
+    if (level ==
+        WindowLevel.AlwaysOnBottom &&
+        (owner.hasOwner || owner.application.hasOwnedWindow(owner))
+    )
+        return RequestStatus.Unsupported
+    val value = when (level) {
+        case Normal -> 0;
+        case AlwaysOnTop -> 1;
+        case AlwaysOnBottom -> -1
+    }
+    @Unsafe
+    {
+        return nativeRequestStatus(nativeWindowLevel(owner.pointer!!, value), "level")
+    }
+}
+
+/**
+ * Requests native miniaturization or restoration.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.requestMinimized(value: Boolean): RequestStatus {
+    owner.requireOpen()
+    if (value) {
+        owner.application.cancelOwnedFileDialogs(owner, FileDialogCancelReason.OwnerHidden)
+        owner.application.cancelOwnedModals(owner, ModalCancelReason.OwnerHidden)
+        when (owner.modalSession) {
+            case Some(val session) ->
+                session
+                    .end(
+                        ModalResult.Cancelled(ModalCancelReason.WindowHidden)
+                    )
+            case None -> {}
+        }
+    }
+    @Unsafe
+    {
+        return nativeRequestStatus(
+            nativeWindowMinimized(owner.pointer!!, flag(value)),
+            "minimized",
+            RequestStatus.Requested
+        )
+    }
+}
+
+/**
+ * Requests native maximization or restoration; the OS determines the actual frame.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.requestMaximized(value: Boolean): RequestStatus {
+    owner.requireOpen()
+    @Unsafe
+    {
+        return nativeRequestStatus(
+            nativeWindowMaximized(owner.pointer!!, flag(value)),
+            "maximized",
+            RequestStatus.Requested
+        )
+    }
+}
+
+/**
+ * Requests entry into or exit from fullscreen on the window's current display.
+ *
+ * @throws scoop.window.WindowException If the native window or desktop operation is unsupported,
+ *   unavailable, or fails.
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ */
+public fun Window.requestFullscreen(value: Boolean): RequestStatus {
+    owner.requireOpen()
+    if (owner.hasOwner || owner.role != WindowRole.Normal) return RequestStatus.Unsupported
+    if (owner.inputBlocked || owner.hasModal)
+        throw WindowException("fullscreen", WindowErrorKind.InvalidState)
+    @Unsafe
+    {
+        return nativeRequestStatus(
+            nativeWindowFullscreen(owner.pointer!!, flag(value)),
+            "fullscreen",
+            RequestStatus.Requested
+        )
+    }
+}
+
+/** Observes the actual fullscreen mode. Read again after a FrameChanged event. */
+public val Window.isFullscreen: Boolean get() = owner.snapshot().fullscreen != 0
+
+/** Observes native miniaturization. */
+public val Window.isMinimized: Boolean?
+    get() {
+        val value = owner.snapshot().minimized
+        return if (value < 0) None else Some(value != 0)
+    }
+
+/** Observes native zoom state. */
+public val Window.isMaximized: Boolean?
+    get() {
+        val value = owner.snapshot().maximized
+        return if (value < 0) None else Some(value != 0)
+    }
+
+/**
+ * Requests a preferred appearance; None follows the application/system.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.requestTheme(theme: Theme?): RequestStatus {
+    owner.requireOpen()
+    val value = when (theme) {
+        case Some(Theme.Light) -> 0;
+        case Some(Theme.Dark) -> 1;
+        case None -> -1
+    }
+    @Unsafe
+    {
+        return nativeRequestStatus(
+            nativeWindowTheme(owner.pointer!!, value),
+            "theme",
+            RequestStatus.Requested
+        )
+    }
+}
+
+/**
+ * Controls the window background opacity independently of a blur request.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.setTransparent(value: Boolean): RequestStatus {
+    owner.requireOpen()
+    @Unsafe
+    {
+        return nativeRequestStatus(
+            nativeWindowTransparent(owner.pointer!!, flag(value)),
+            "transparent"
+        )
+    }
+}
+
+/**
+ * Requests a system blur background; missing support returns Unsupported.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.setBlur(value: Boolean): RequestStatus {
+    owner.requireOpen()
+    @Unsafe
+    {
+        return nativeRequestStatus(nativeWindowBlur(owner.pointer!!, flag(value)), "blur")
+    }
+}
+
+/**
+ * Requests the system's content-sharing hint, without promising capture prevention.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.setContentProtected(value: Boolean): RequestStatus {
+    owner.requireOpen()
+    @Unsafe
+    {
+        return nativeRequestStatus(
+            nativeWindowContentProtection(owner.pointer!!, flag(value)),
+            "content_protection"
+            ,
+            RequestStatus.Requested
+        )
+    }
+}
+
+/**
+ * Requests or cancels native user attention independently of activation.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+public fun Window.requestAttention(kind: AttentionKind): RequestStatus {
+    owner.requireOpen()
+    val value = when (kind) {
+        case Informational -> 0;
+        case Critical -> 1;
+        case Cancel -> -1
+    }
+    @Unsafe
+    {
+        return nativeRequestStatus(
+            nativeWindowAttention(owner.pointer!!, value),
+            "attention",
+            RequestStatus.Requested
+        )
+    }
+}
+
+internal fun checkIncrements(value: LogicalSize) {
+    checkSize(value)
+    requireWindow(value.width > 0.0 && value.height > 0.0, "resize increments must be positive")
+}
+
+internal fun validateAttributes(attributes: WindowAttributes) {
+    checkSize(attributes.size)
+    attributes.constraints.validate()
+    attributes.constraints.check(attributes.size)
+    when (attributes.position) {
+        case Some(val value) ->
+            requireWindow(
+                value.x.isFinite() && value.y.isFinite(),
+                "non-finite desktop position"
+            );
+        case None -> {}
+    }
+    when (attributes.resizeIncrements) {
+        case Some(val value) -> checkIncrements(value);
+        case None -> {}
+    }
+}
+
+internal fun applyCreationProperties(owner: WindowOwner, attributes: WindowAttributes) {
+    val window = Window(owner)
+    @Unsafe
+    {
+        platformCreationProperties(owner.pointer!!, attributes.titlebarFlags)
+    }
+    requireCreationStatus(window.setFrame(attributes.frame), "frame")
+    requireCreationStatus(window.setShadow(attributes.shadow), "shadow")
+    requireCreationStatus(window.setSizeConstraints(attributes.constraints), "constraints")
+    requireCreationStatus(
+        window.setResizeIncrements(attributes.resizeIncrements),
+        "resize_increments"
+    )
+    requireCreationStatus(window.setEnabledButtons(attributes.buttons), "buttons")
+    requireCreationStatus(window.setWindowLevel(attributes.level), "level")
+    requireCreationStatus(window.requestTheme(attributes.theme), "theme")
+    window.setBlur(attributes.blur)
+    requireCreationStatus(
+        window.setContentProtected(attributes.contentProtected),
+        "content_protection"
+    )
+    when (attributes.position) {
+        case Some(val value) -> requireCreationStatus(window.requestPosition(value), "position");
+        case None -> {}
+    }
+}

@@ -1,0 +1,187 @@
+package scoop.desktop
+
+import scoop.window.*
+import scoop.window.native.*
+
+/** Native application state; closing it does not close business windows. */
+public class DesktopApplication internal constructor(internal val owner: DesktopOwner) : Closeable {
+    /** Whether the desktop resource or controller has been released. */
+    public val isClosed: Boolean
+        get() {
+            owner.checkThread();
+            return owner.closed
+        }
+    /**
+     * Returns the desktop or tray operations supported by this backend.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun capabilities(): DesktopApplicationCapabilities {
+        owner.requireOpen()
+        @Unsafe
+        {
+            val flags = nativeApplicationCapabilities(owner.pointer!!)
+            return DesktopApplicationCapabilities(
+                flags.and(1) != 0,
+                flags.and(2) != 0,
+                flags.and(4) != 0,
+                flags.and(8) != 0
+            )
+        }
+    }
+    /**
+     * Sets or clears the native application or window icon.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun setIcon(image: DesktopImage?): RequestStatus {
+        owner.requireOpen()
+        if (!capabilities().applicationIcon) return RequestStatus.Unsupported
+        if (sameDesktopImage(owner.icon, image) && owner.iconStatus != None)
+            return owner.iconStatus!!
+        val result = withDesktopImage(image) { native ->
+            @Unsafe
+            {
+                return@withDesktopImage desktopStatus(
+                    nativeApplicationIcon(owner.pointer!!, native),
+                    "application icon"
+                )
+            }
+        }
+        owner.icon = image
+        owner.iconStatus = Some(result)
+        return result
+    }
+    /**
+     * Sets or clears the native application badge text.
+     *
+     * @throws IllegalArgumentException If a supplied badge contains NUL.
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun setBadgeText(value: String?): RequestStatus {
+        owner.requireOpen()
+        checkDesktopText(value ?: "")
+        if (!capabilities().badgeText) return RequestStatus.Unsupported
+        if (owner.badge == value && owner.badgeStatus != None) return owner.badgeStatus!!
+        @Unsafe
+        {
+            val result = (value ?: "")
+                .withUtf8Bytes { text, length ->
+                    @Unsafe
+                    {
+                        return@withUtf8Bytes desktopStatus(
+                            nativeApplicationBadge(owner.pointer!!, text, length),
+                            "Dock badge"
+                        )
+                    }
+                }
+            owner.badge = value
+            owner.badgeStatus = Some(result)
+            return result
+        }
+    }
+    /**
+     * Binds or clears the application's native Dock menu.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun setDockMenu(menu: Menu?): RequestStatus {
+        owner.requireOpen()
+        if (!capabilities().dockMenu) return RequestStatus.Unsupported
+        return owner.setMenu(menu)
+    }
+    /**
+     * Identity of the current native menu binding, or None when no menu is bound.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public val menuUseId: NativeMenuUseId?
+        get() {
+            owner.requireOpen();
+            return owner.menuLease?.id
+        }
+    /**
+     * Registers an observer for native menu binding changes.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun observeMenuBinding(callback: (NativeMenuUseId?) -> Unit): Closeable {
+        owner.requireOpen()
+        val observer = DesktopMenuObserver(owner, Some(callback))
+        owner.menuObservers.add(observer)
+        return observer
+    }
+    /**
+     * Replaces the application's desktop Jump List tasks.
+     *
+     * @throws scoop.window.WindowException If the native window or desktop operation is unsupported,
+     *   unavailable, or fails.
+     */
+    public fun setJumpListTasks(tasks: Array<JumpListTask>): RequestStatus {
+        owner.requireOpen()
+        if (!capabilities().jumpListTasks) return RequestStatus.Unsupported
+        if (owner.application.applicationId == None)
+            throw WindowException(
+                "Jump List requires an application id",
+                WindowErrorKind.InvalidState
+            )
+        return publishJumpList(owner, tasks)
+    }
+    /**
+     * Creates desktop integration owned by the supplied native window.
+     *
+     * @throws scoop.window.WindowException If desktop window is already attached.
+     */
+    public fun attachWindow(window: Window): DesktopWindow {
+        owner.requireOpen()
+        for (binding in owner.windows)
+            if (binding.window === window)
+                throw WindowException(
+                    "desktop window is already attached",
+                    WindowErrorKind.ResourceBusy
+                )
+        val binding = DesktopWindowOwner(owner, window)
+        binding.initialize()
+        owner.windows.add(binding)
+        return DesktopWindow(binding)
+    }
+    /** Releases this desktop resource and its native registrations. */
+    public override fun close() {
+        owner.close()
+    }
+}
+
+private object DesktopSlot {
+    var owner: DesktopOwner? = None
+}
+
+/**
+ * Opens the one live native desktop resource for this application.
+ *
+ * @throws scoop.window.WindowException If desktop application is already open.
+ */
+public fun ActiveApplication.openDesktop(): DesktopApplication {
+    val previous = DesktopSlot.owner
+    when (previous) {
+        case Some(val value) -> {
+            value.checkThread()
+            if (!value.closed)
+                throw WindowException(
+                    "desktop application is already open",
+                    WindowErrorKind.ResourceBusy
+                )
+        }
+
+        case None -> {}
+    }
+    val owner = DesktopOwner(this)
+    owner.initialize()
+    DesktopSlot.owner = Some(owner)
+    return DesktopApplication(owner)
+}

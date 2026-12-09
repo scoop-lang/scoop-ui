@@ -1,0 +1,343 @@
+package scoop.ui
+
+import scoop.graphics.text.FontCollection
+import scoop.surface.AnimationReadObserver
+import scoop.surface.AnimationSource
+import scoop.platform.time.MonotonicInstant
+
+internal class AnimationRead(val source: AnimationSource, val revision: Long)
+
+internal class DefaultFontRead(val source: RootFonts, val revision: Long)
+
+internal class PreferenceRead(val source: RootPreferences, val revision: Long)
+
+internal class FontRead(val watch: FontWatch, val revision: Long)
+
+/** Inputs of one completed layout or scene callback. */
+internal class FrameInputs(
+    val animations: Array<AnimationRead> = [],
+    val fonts: Array<FontRead> = [],
+    val time: MonotonicInstant? = None,
+    val scrolls: Array<ScrollViewport> = [],
+    val defaults: Array<DefaultFontRead> = [],
+    val preferences: Array<PreferenceRead> = []
+) {
+    val dynamic: Boolean
+        get() = animations.size > 0L || time != None || defaults.size > 0L || preferences.size > 0L
+    fun changed(mark: MonotonicInstant): Boolean {
+        if (frameChanged(mark)) return true
+        for (read in fonts)
+            if (read.watch.revision != read.revision) return true
+        return false
+    }
+    fun frameChanged(mark: MonotonicInstant): Boolean {
+        if (time != None && time != Some(mark)) return true
+        var index = 0L
+        while (index < animations.size) {
+            val read = animations[index]
+            if (read.source.revision != read.revision) return true
+            index += 1L
+        }
+        index = 0L
+        while (index < defaults.size) {
+            val read = defaults[index]
+            if (read.source.revision != read.revision) return true
+            index += 1L
+        }
+        index = 0L
+        while (index < preferences.size) {
+            val read = preferences[index]
+            if (read.source.revision != read.revision) return true
+            index += 1L
+        }
+        return false
+    }
+    fun uses(watch: FontWatch): Boolean {
+        for (font in fonts)
+            if (font.watch === watch) return true
+        return false
+    }
+}
+
+// Completed snapshots are immutable; readers with no dependencies can share this value.
+internal val emptyFrameInputs = FrameInputs()
+
+private fun <T> appendFrameRead(list: ArrayList<T>?, entry: T): ArrayList<T> {
+    val result = list ?: ArrayList<T>()
+    result.add(entry)
+    return result
+}
+
+internal class FrameReads(
+    private val node: MountedNode,
+    private val mark: MonotonicInstant,
+    private val scene: ScenePass? = None
+) : AnimationReadObserver {
+    private var animations: ArrayList<AnimationRead>? = None
+    private var fonts: ArrayList<FontRead>? = None
+    private var scrolls: ArrayList<ScrollViewport>? = None
+    private var defaults: ArrayList<DefaultFontRead>? = None
+    private var preferences: ArrayList<PreferenceRead>? = None
+    private var time = false
+    // Time is frame-specific; animation revisions are checked before scene replay.
+    private fun markPerFrame() {
+        when (scene) {
+            case Some(val pass) -> pass.cacheable = false
+            case None -> {}
+        }
+    }
+    public override fun read(source: AnimationSource) {
+        when (animations) {
+            case Some(val list) ->
+                for (previous in list)
+                    if (previous.source === source) return
+            case None -> {}
+        }
+        animations = Some(appendFrameRead(animations, AnimationRead(source, source.revision)))
+    }
+    fun readDefaults(source: RootFonts) {
+        when (defaults) {
+            case Some(val list) ->
+                for (previous in list)
+                    if (previous.source === source) return
+            case None -> {}
+        }
+        defaults = Some(appendFrameRead(defaults, DefaultFontRead(source, source.revision)))
+    }
+    fun readTime() {
+        markPerFrame()
+        time = true
+    }
+    fun readPreferences(source: RootPreferences) {
+        when (preferences) {
+            case Some(val list) ->
+                for (previous in list)
+                    if (previous.source === source) return
+            case None -> {}
+        }
+        preferences = Some(appendFrameRead(preferences, PreferenceRead(source, source.revision)))
+    }
+    fun readScroll(value: ScrollViewport) {
+        when (scrolls) {
+            case Some(val list) ->
+                for (previous in list)
+                    if (previous === value) return
+            case None -> {}
+        }
+        scrolls = Some(appendFrameRead(scrolls, value))
+    }
+    fun readFonts(value: FontCollection) {
+        val watch = node.root.frameDependencies.fonts(value)
+        when (fonts) {
+            case Some(val list) ->
+                for (previous in list)
+                    if (previous.watch === watch) return
+            case None -> {}
+        }
+        fonts = Some(appendFrameRead(fonts, FontRead(watch, watch.revision)))
+    }
+    /** A reused drawing keeps the reads collected when its commands were recorded. */
+    fun include(value: FrameInputs) {
+        if (value === emptyFrameInputs) return
+        for (read in value.animations)
+            this.read(read.source)
+        for (read in value.defaults)
+            readDefaults(read.source)
+        for (read in value.preferences)
+            readPreferences(read.source)
+        for (read in value.fonts) {
+            var found = false
+            when (fonts) {
+                case Some(val list) ->
+                    for (previous in list)
+                        if (previous.watch === read.watch) found = true
+                case None -> {}
+            }
+            if (!found) fonts = Some(appendFrameRead(fonts, read))
+        }
+        for (scroll in value.scrolls)
+            readScroll(scroll)
+        if (value.time != None) readTime()
+    }
+    fun finish(): FrameInputs {
+        when ((time, animations, fonts, scrolls, defaults, preferences)) {
+            case(false, None, None, None, None, None) -> return emptyFrameInputs
+            else -> {}
+        }
+        return FrameInputs(
+            animations?.toArray() ?: emptyFrameInputs.animations,
+            fonts?.toArray() ?: emptyFrameInputs.fonts,
+            if (time) Some(mark) else None,
+            scrolls?.toArray() ?: emptyFrameInputs.scrolls,
+            defaults?.toArray() ?: emptyFrameInputs.defaults,
+            preferences?.toArray() ?: emptyFrameInputs.preferences
+        )
+    }
+}
+
+internal object IgnoreAnimationReads : AnimationReadObserver {
+    public override fun read(source: AnimationSource) {}
+}
+
+internal fun observeFrameTime() {
+    val evaluation = currentEvaluation() ?: return
+    evaluation.frameReads?.readTime()
+}
+
+internal fun observeFonts(fonts: FontCollection) {
+    val evaluation = currentEvaluation() ?: return
+    evaluation.frameReads?.readFonts(fonts)
+}
+
+internal fun observeScroll(viewport: ScrollViewport) {
+    val evaluation = currentEvaluation() ?: return
+    evaluation.frameReads?.readScroll(viewport)
+}
+
+/** One registration per node and shared font, removed without searching other readers. */
+internal class FontBinding(val owner: NodeFrameInputs, val watch: FontWatch, var layout: Boolean) {
+    var index = -1L
+    fun close() {
+        if (index < 0L) return
+        val last = watch.readers.removeAt(watch.readers.size - 1L)
+        if (last !== this) {
+            watch.readers[index] = last
+            last.index = index
+        }
+        index = -1L
+        if (watch.readers.size == 0L) watch.close()
+    }
+}
+
+internal class FontWatch(val fonts: FontCollection) {
+    val revision: Long get() = fonts.revision
+    val readers = ArrayList<FontBinding>()
+    private var subscription: Closeable? = None
+    fun bind(owner: NodeFrameInputs, layout: Boolean): FontBinding {
+        if (readers.size == 0L) subscription = Some(fonts.observeChanges { _ -> changed() })
+        val value = FontBinding(owner, this, layout)
+        value.index = readers.size
+        readers.add(value)
+        return value
+    }
+    private fun changed() {
+        for (reader in readers) {
+            reader
+                .owner
+                .node
+                .request(
+                    if (reader.layout) UiInvalidation.Layout else UiInvalidation.Scene
+                )
+        }
+    }
+    fun close() {
+        subscription?.close()
+        subscription = None
+    }
+}
+
+internal class NodeFrameInputs(val node: MountedNode) {
+    var dynamicIndex = -1L
+    private var layout = emptyFrameInputs
+    private var scene = emptyFrameInputs
+    private val fonts = ArrayList<FontBinding>()
+    fun setLayout(value: FrameInputs) {
+        if (layout === value) return
+        layout = value
+        refresh()
+    }
+    fun setScene(value: FrameInputs) {
+        if (scene === value) return
+        scene = value
+        refresh()
+    }
+    fun usesLayout(viewport: ScrollViewport): Boolean {
+        for (scroll in layout.scrolls)
+            if (scroll === viewport) return true
+        return false
+    }
+    private fun refresh() {
+        node.root.frameDependencies.dynamic(this, layout.dynamic || scene.dynamic)
+        var index = 0L
+        while (index < fonts.size) {
+            val binding = fonts[index]
+            if (!layout.uses(binding.watch) && !scene.uses(binding.watch)) {
+                binding.close()
+                fonts.removeAt(index)
+            } else {
+                binding.layout = layout.uses(binding.watch)
+                index += 1L
+            }
+        }
+        if (layout.fonts.size == 0L && scene.fonts.size == 0L) return
+        for (read in layout.fonts)
+            bind(read.watch, true)
+        for (read in scene.fonts)
+            bind(read.watch, layout.uses(read.watch))
+    }
+    private fun bind(watch: FontWatch, affectsLayout: Boolean) {
+        for (binding in fonts)
+            if (binding.watch === watch) return
+        fonts.add(watch.bind(this, affectsLayout))
+    }
+    fun check(time: MonotonicInstant, batch: FrameInvalidationBatch) {
+        if (!node.active) return
+        if (layout.frameChanged(time))
+            node.invalidateLayout(Some(batch))
+        else if (scene.frameChanged(time)) node.invalidateScene(Some(batch))
+    }
+    fun close() {
+        node.root.frameDependencies.dynamic(this, false)
+        for (binding in fonts)
+            binding.close()
+        fonts.clear()
+        layout = emptyFrameInputs
+        scene = emptyFrameInputs
+    }
+}
+
+/** Fonts notify their readers; only time-based inputs are checked at requested frames. */
+internal class FrameDependencies {
+    private val animated = ArrayList<NodeFrameInputs>()
+    private val collections = ArrayList<FontWatch>()
+    fun fonts(value: FontCollection): FontWatch {
+        for (watch in collections)
+            if (watch.fonts === value) return watch
+        val watch = FontWatch(value)
+        collections.add(watch)
+        return watch
+    }
+    fun dynamic(value: NodeFrameInputs, enabled: Boolean) {
+        if (enabled) {
+            if (value.dynamicIndex < 0L) {
+                value.dynamicIndex = animated.size
+                animated.add(value)
+            }
+        } else if (value.dynamicIndex >= 0L) {
+            val last = animated.removeAt(animated.size - 1L)
+            if (last !== value) {
+                animated[value.dynamicIndex] = last
+                last.dynamicIndex = value.dynamicIndex
+            }
+            value.dynamicIndex = -1L
+        }
+    }
+    fun check(time: MonotonicInstant) {
+        var index = collections.size
+        while (index > 0L) {
+            index -= 1L
+            if (collections[index].readers.size == 0L) collections.removeAt(index)
+        }
+        if (animated.size > 0L) {
+            val batch = FrameInvalidationBatch()
+            for (value in animated)
+                value.check(time, batch)
+        }
+    }
+    fun close() {
+        animated.clear()
+        for (watch in collections)
+            watch.close()
+        collections.clear()
+    }
+}

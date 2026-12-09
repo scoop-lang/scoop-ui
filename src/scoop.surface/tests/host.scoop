@@ -1,0 +1,347 @@
+package scoop.surface
+
+import scoop.graphics.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.platform.time.MonotonicTimeSource
+import scoop.test.*
+import scoop.tests.surface.*
+import scoop.time.Duration
+import scoop.platform.time.MonotonicInstant
+import scoop.window.*
+
+@Test
+private class SurfaceHostTest {
+    @Test(useProcess = true)
+    fun `native frame opportunities preserve input views and retire windows safely`() {
+        val application = Application(
+            applicationOptions { this.lastWindowPolicy = LastWindowPolicy.Exit }
+        )
+        val probe = HostProbe()
+        val host = SurfaceHost { owner, active, event -> probe.event(owner, active, event) }
+        try {
+            application.run(host)
+            assertTrue(probe.finished)
+            assertTrue(probe.firstFrames >= 2)
+            assertTrue(probe.secondFrames >= 2)
+            assertTrue(probe.repainted)
+            assertTrue(probe.rejectedGeometry)
+            assertTrue(probe.batchedInput)
+            assertTrue(probe.firstAccepted >= 2)
+            assertTrue(probe.firstDiscarded >= 1)
+            assertEquals(probe.firstFrames - 1, probe.firstAccepted + probe.firstDiscarded)
+            assertTrue(host.isClosed)
+            assertEquals(WindowState.Destroyed, probe.first!!.state)
+            assertEquals(WindowState.Destroyed, probe.second!!.state)
+        } catch (error: Throwable) {
+            printFailure(error)
+            throw error
+        } finally {
+            host.close()
+            probe.release()
+        }
+    }
+}
+
+private fun printFailure(error: Throwable) {
+    if (error is Exception) println(error.message ?: "Surface exception")
+    if (error is AssertionFailure) println(error.message ?: "Surface assertion")
+    if (error is ResourceUseException) {
+        printFailure(error.primaryFailure)
+        printFailure(error.cleanupFailure)
+    }
+}
+
+private enum HostPhase {
+    Start, Settle, Idle, Hidden, Minimized, Resize, PaintingResize, Closing, Reattach, Done
+}
+
+private class HostProbe {
+    val thread = currentThreadId()
+    var phase = HostPhase.Start
+    var first: Window? = None
+    var second: Window? = None
+    var firstSurface: SurfaceWindow? = None
+    var secondSurface: SurfaceWindow? = None
+    var firstView: ViewProbe? = None
+    var secondView: ViewProbe? = None
+    var firstFrames = 0
+    var secondFrames = 0
+    var idleFirst = 0
+    var idleSecond = 0
+    var secondAfterClose = false
+    var repainted = false
+    var resizedArea: InputArea? = None
+    var acceptedArea: InputArea? = None
+    var firstAccepted = 0
+    var firstDiscarded = 0
+    var rejectedGeometry = false
+    var batchedInput = false
+    private var batchArea: InputArea? = None
+    private var activityCalls = 0
+    private var paintingInput = false
+    var finished = false
+
+    fun event(host: SurfaceHost, application: ActiveApplication, event: ApplicationEvent) {
+        assertEquals(thread, currentThreadId())
+        when (event) {
+            case Resumed -> start(host, application)
+            case NewEvents(StartCause.Deadline) -> deadline(application)
+
+            case AboutToWait -> {
+                if (phase == HostPhase.PaintingResize) {
+                    assertTrue(rejectedGeometry)
+                }
+                if (phase == HostPhase.Start && firstFrames >= 2 && secondFrames >= 1) {
+                    phase = HostPhase.Settle
+                    waitFor(application, 200L)
+                }
+                if (phase == HostPhase.Closing && secondAfterClose) {
+                    assertEquals(SurfaceWindowState.Closed, firstSurface!!.state)
+                    assertTrue(firstView!!.restored())
+                    secondSurface!!.close()
+                    assertEquals(SurfaceWindowState.Closing, secondSurface!!.state)
+                    phase = HostPhase.Reattach
+                    firstSurface = Some(
+                        host
+                            .attach(first!!) { frame ->
+                                frame.canvas.clear(Color(0.0, 0.5, 0.0))
+                                repainted = true
+                                // Destroying the native window during a borrowed frame must abort it.
+                                first!!.requestDestroy()
+                            }
+                    )
+                    waitFor(application, 5000L)
+                }
+            }
+
+            case Window(val id, WindowEvent.Destroyed) -> {
+                if (id == first!!.id && phase == HostPhase.Reattach) {
+                    assertTrue(repainted)
+                    assertEquals(SurfaceWindowState.Closed, firstSurface!!.state)
+                    assertTrue(firstView!!.restored())
+                    assertTrue(secondView!!.restored())
+                    phase = HostPhase.Done
+                    second!!.requestDestroy()
+                }
+            }
+
+            case Exiting -> {
+                finished = phase == HostPhase.Done
+            }
+
+            else -> {}
+        }
+    }
+
+    private fun start(host: SurfaceHost, application: ActiveApplication) {
+        val a = application
+            .createWindow(
+                windowAttributes {
+                    this.title = "Scoop Surface first"
+                    this.size = LogicalSize(320.0, 180.0)
+                    this.position = Some(DesktopPosition(100.0, 150.0))
+                }
+            )
+        val b = application
+            .createWindow(
+                windowAttributes {
+                    this.title = "Scoop Surface second"
+                    this.size = LogicalSize(260.0, 160.0)
+                    this.position = Some(DesktopPosition(460.0, 150.0))
+                }
+            )
+        first = Some(a)
+        second = Some(b)
+        a.setWindowLevel(WindowLevel.AlwaysOnTop)
+        b.setWindowLevel(WindowLevel.AlwaysOnTop)
+        a.requestFocus()
+        firstView = Some(observeWindow(a))
+        secondView = Some(observeWindow(b, true))
+        firstSurface = Some(
+            host
+                .attach(
+                    a,
+                    ObservedFrameContent(
+                        { frame -> paintFirst(frame) },
+                        { frame -> completeFirst(frame) }
+                    )
+                )
+        )
+        resizedArea = Some(firstSurface!!.createArea(focusable = true) { _, _ -> Unit })
+        acceptedArea = Some(firstSurface!!.createArea(focusable = true) { _, _ -> Unit })
+        batchArea = Some(firstSurface!!.createArea(focusable = true) { _, _ -> Unit })
+        firstSurface!!
+            .input
+            .observeActivity {
+                assertFalse(paintingInput, Some("input activity delivered during paint"))
+                activityCalls += 1
+            }
+        secondSurface = Some(host.attach(b) { frame -> paintSecond(frame) })
+        assertFailsWith<IllegalStateException> { host.attach(a) { _ -> fail() } }
+        waitFor(application, 5000L)
+    }
+    private fun paintFirst(frame: FrameContext) {
+        assertEquals(thread, currentThreadId())
+        firstFrames += 1
+        checkView(firstView!!, first!!)
+        frame.canvas.clear(Color.White)
+        frame.canvas.drawRect(Rect(8.0, 8.0, 40.0, 30.0), Paint(Color(1.0, 0.0, 0.0)))
+        frame.place(acceptedArea!!, Rect(90.0, 0.0, 80.0, 80.0))
+        frame.place(batchArea!!, Rect(180.0, 0.0, 80.0, 80.0))
+        if (firstFrames == 2) {
+            assertTrue(acceptedArea!!.hasFocus)
+            activityCalls = 0
+            paintingInput = true
+            try {
+                assertTrue(batchArea!!.requestFocus())
+                assertTrue(acceptedArea!!.requestFocus())
+                assertTrue(batchArea!!.requestFocus())
+                assertEquals(0, activityCalls)
+            } finally {
+                paintingInput = false
+            }
+        }
+        if (phase == HostPhase.Resize && frame.size == Size(360.0, 200.0)) {
+            frame.place(resizedArea!!, Rect(0.0, 0.0, 80.0, 80.0))
+            phase = HostPhase.PaintingResize
+            first!!.requestSize(LogicalSize(380.0, 220.0))
+            frame.window.requestFrame()
+        } else if (phase == HostPhase.PaintingResize && frame.size == Size(380.0, 220.0)) {
+            phase = HostPhase.Closing
+            frame.window.close()
+            assertEquals(SurfaceWindowState.Closing, frame.window.state)
+            secondSurface!!.requestFrame()
+        }
+    }
+    private fun completeFirst(frame: FrameCompletion) {
+        assertEquals(thread, currentThreadId())
+        when (frame.submission) {
+            case Accepted -> {
+                firstAccepted += 1
+                if (firstAccepted == 2) {
+                    assertTrue(batchArea!!.hasFocus)
+                    assertEquals(1, activityCalls)
+                    batchedInput = true
+                }
+                assertTrue(acceptedArea!!.requestFocus())
+                if (firstAccepted == 1) {
+                    firstSurface!!.requestFrame()
+                    firstSurface!!.requestFrame()
+                }
+            }
+
+            case Discarded -> {
+                firstDiscarded += 1
+                if (frame.size == Size(360.0, 200.0) && phase == HostPhase.PaintingResize) {
+                    assertFalse(resizedArea!!.requestFocus())
+                    rejectedGeometry = true
+                }
+            }
+        }
+    }
+    private fun paintSecond(frame: FrameContext) {
+        secondFrames += 1
+        checkView(secondView!!, second!!)
+        frame.canvas.clear(Color(0.0, 0.0, 1.0))
+        if (phase == HostPhase.Closing) secondAfterClose = true
+    }
+    private fun checkView(probe: ViewProbe, window: Window) {
+        val metrics = window.metrics!!
+        assertTrue(
+            probe
+                .matches(
+                    metrics.physicalSize.width,
+                    metrics.physicalSize.height,
+                    metrics.scaleFactor
+                )
+        )
+    }
+    private fun deadline(application: ActiveApplication) {
+        when (phase) {
+            case Settle -> {
+                idleFirst = firstFrames
+                idleSecond = secondFrames
+                phase = HostPhase.Idle
+                waitFor(application, 150L)
+            }
+
+            case Idle -> {
+                assertEquals(idleFirst, firstFrames)
+                assertEquals(idleSecond, secondFrames)
+                first!!.setVisible(false)
+                firstSurface!!.requestFrame()
+                phase = HostPhase.Hidden
+                waitFor(application, 100L)
+            }
+
+            case Hidden -> {
+                assertEquals(idleFirst, firstFrames)
+                first!!.setVisible(true)
+                first!!.requestMinimized(true)
+                firstSurface!!.requestFrame()
+                phase = HostPhase.Minimized
+                waitFor(application, 300L)
+            }
+
+            case Minimized -> {
+                assertEquals(Some(true), first!!.isMinimized)
+                assertEquals(idleFirst, firstFrames)
+                phase = HostPhase.Resize
+                first!!.requestMinimized(false)
+                first!!.requestSize(LogicalSize(360.0, 200.0))
+                first!!.requestFocus()
+                waitFor(application, 5000L)
+            }
+
+            else ->
+                fail(
+                    Some(
+                        "Surface native frame deadline expired: first=" +
+                            firstFrames.toString() +
+                            ", second=" +
+                            secondFrames.toString()
+                    )
+                )
+        }
+    }
+    private fun waitFor(application: ActiveApplication, milliseconds: Long) {
+        application
+            .setControlFlow(
+                ControlFlow
+                    .WaitUntil(MonotonicTimeSource.now() + Duration.milliseconds(milliseconds))
+            )
+    }
+    fun release() {
+        firstView?.close()
+        secondView?.close()
+    }
+}
+
+private class ObservedFrameContent(
+    private val painter: (FrameContext) -> Unit,
+    private val completed: (FrameCompletion) -> Unit
+) : SurfaceContent {
+    private var insidePaint = false
+    private var time: MonotonicInstant? = None
+    private var size = Size(0.0, 0.0)
+    private var canvas: Canvas? = None
+    public override fun paint(frame: FrameContext) {
+        insidePaint = true
+        time = Some(frame.time)
+        size = frame.size
+        canvas = Some(frame.canvas)
+        try {
+            painter(frame)
+        } finally {
+            insidePaint = false
+        }
+    }
+    public override fun onFrameComplete(frame: FrameCompletion) {
+        assertFalse(insidePaint)
+        assertEquals(time!!, frame.time)
+        assertEquals(size, frame.size)
+        assertFailsWith<IllegalStateException> { canvas!!.save() }
+        completed(frame)
+    }
+    public override fun close() {}
+}

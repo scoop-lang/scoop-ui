@@ -1,0 +1,336 @@
+package scoop.surface
+
+import scoop.platform.time.MonotonicInstant
+import scoop.time.*
+
+/** Current animation lifecycle state. */
+public enum AnimationState {
+    /** No operation is currently active. */
+    Idle,
+    /** Trace operation is still running. */
+    Running,
+    /** Playback is paused at its current value. */
+    Paused,
+    /** Playback reached its target and completed. */
+    Finished,
+    /** The requested operation was cancelled. */
+    Cancelled,
+    /** The component or resource has closed. */
+    Closed
+}
+
+private enum AnimationPlayback {
+    Idle, Running(AnimationSegment), Paused(AnimationSegment, MonotonicInstant),
+    Finished(MotionRun), Cancelled, Closed
+}
+
+/** Persistent value state. Active runs are owned and sampled by one timeline. */
+public class Animatable<T> internal constructor(
+    private val timeline: AnimationTimeline,
+    initial: T,
+    private val converter: AnimationConverter<T>,
+    private val group: AnimationGroup?
+) : Closeable, AnimationSource {
+    private var serial = 0L
+    /**
+     * Change counter used to detect a new animation value.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public override val revision: Long
+        get() {
+            timeline.checkThread()
+            return serial
+        }
+    private var frameEnabled = true
+    /**
+     * Whether this animation requests frames while active.
+     *
+     * @throws IllegalStateException If the animation or timeline is closed, or the caller is not its
+     *   owning thread.
+     */
+    public var isFrameEnabled: Boolean
+        get() {
+            timeline.checkThread()
+            return frameEnabled
+        }
+        set(value) {
+            checkOpen()
+            if (frameEnabled == value) return
+            frameEnabled = value
+            if (value) sample(timeline.now())
+            timeline.changed(requestsFrames)
+        }
+    internal val requestsFrames: Boolean get() = frameEnabled && (group?.isFrameEnabled ?: true)
+    internal val deadline: MonotonicInstant?
+        get() = when (playback) {
+            case Running(val segment) -> segment.deadline
+            else -> None
+        }
+    private var current: T = initial
+    private var goal: T = initial
+    private var vector: AnimationVector = converter.toVector(initial)
+    private var speed = AnimationVector()
+    private var playback = AnimationPlayback.Idle
+    private var callback: ((T) -> Unit)? = None
+    init {
+        vector.check()
+    }
+    /**
+     * Current value displayed or edited by the control.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val value: T
+        get() {
+            timeline.checkThread();
+            observeAnimation(this)
+            return current
+        }
+    /**
+     * Target item, field, or view for this operation.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val target: T
+        get() {
+            timeline.checkThread();
+            observeAnimation(this)
+            return goal
+        }
+    /**
+     * Current rate of change of the animation vector's components.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val velocity: AnimationVector
+        get() {
+            timeline.checkThread();
+            observeAnimation(this)
+            return speed
+        }
+    /**
+     * Shared state used to observe or control this component across renders.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val state: AnimationState
+        get() {
+            timeline.checkThread()
+            observeAnimation(this)
+            return when (playback) {
+                case Idle -> AnimationState.Idle
+                case Running(_) -> AnimationState.Running
+                case Paused(_, _) -> AnimationState.Paused
+                case Finished(_) -> AnimationState.Finished
+                case Cancelled -> AnimationState.Cancelled
+                case Closed -> AnimationState.Closed
+            }
+        }
+    /**
+     * Retargets from the current time and retains the current vector velocity for a spring.
+     *
+     * @throws IllegalStateException If the animation or timeline is closed, or the caller is not its
+     *   owning thread.
+     * @throws IllegalArgumentException If target or velocity contains invalid values, animation
+     *   parameters are invalid, or an explicit velocity is supplied for a non-spring animation.
+     */
+    public fun animateTo(
+        target: T,
+        spec: AnimationSpec = AnimationSpec.Tween(Duration.milliseconds(300L)),
+        repeat: Repeat? = None,
+        initialVelocity: AnimationVector? = None,
+        onFinished: ((T) -> Unit)? = None
+    ) {
+        checkOpen()
+        val destination = converter.toVector(target)
+        destination.check()
+        when (initialVelocity) {
+            case Some(val value) -> {
+                value.check()
+                when (spec) {
+                    case Spring(_, _, _, _) -> {}
+                    else ->
+                        throw IllegalArgumentException(
+                            Some("an explicit initial velocity requires a spring")
+                        )
+                }
+            }
+
+            case None -> {}
+        }
+        val now = timeline.now()
+        sample(now)
+        val run = MotionRun(vector, destination, initialVelocity ?: speed, spec, repeat)
+        playback = AnimationPlayback.Running(AnimationSegment(run, now))
+        goal = target
+        serial += 1L
+        callback = onFinished
+        timeline.schedule(this)
+        sample(now)
+        timeline.changed(requestsFrames)
+    }
+    /**
+     * Moves directly to the requested snap point or value.
+     *
+     * @throws IllegalStateException If the animation or timeline is closed, or the caller is not its
+     *   owning thread.
+     */
+    public fun snapTo(value: T) {
+        checkOpen()
+        val next = converter.toVector(value)
+        next.check()
+        playback = AnimationPlayback.Idle
+        callback = None
+        current = value
+        goal = value
+        vector = next
+        speed = AnimationVector()
+        serial += 1L
+        timeline.unschedule(this)
+        timeline.changed(requestsFrames)
+    }
+    /**
+     * Cancels the current pending request, edit, or drag.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public fun cancel() {
+        timeline.checkThread()
+        if (state == AnimationState.Closed) return
+        sample(timeline.now())
+        playback = AnimationPlayback.Cancelled
+        serial += 1L
+        callback = None
+        speed = AnimationVector()
+        timeline.unschedule(this)
+        timeline.changed(requestsFrames)
+    }
+    /**
+     * Pauses playback at its current value or frame.
+     *
+     * @throws IllegalStateException If the animation or timeline is closed, or the caller is not its
+     *   owning thread.
+     */
+    public fun pause() {
+        checkOpen()
+        val now = timeline.now()
+        sample(now)
+        when (playback) {
+            case Running(val segment) -> {
+                playback = AnimationPlayback.Paused(segment, now)
+                serial += 1L
+                timeline.unschedule(this)
+                timeline.changed(requestsFrames)
+            }
+
+            else -> {}
+        }
+    }
+    /**
+     * Continues the paused animation from its retained value and velocity.
+     *
+     * @throws IllegalStateException If the animation or timeline is closed, or the caller is not its
+     *   owning thread.
+     */
+    public fun resume() {
+        checkOpen()
+        when (playback) {
+            case Paused(val segment, val paused) -> {
+                val now = timeline.now()
+                playback = AnimationPlayback
+                    .Running(
+                        AnimationSegment(segment.run, segment.start + (now - paused))
+                    )
+                timeline.schedule(this)
+                serial += 1L
+                timeline.changed(requestsFrames)
+            }
+
+            else -> {}
+        }
+    }
+    /**
+     * Starts a new full segment toward the previous segment's origin.
+     *
+     * @throws IllegalStateException If the animation or timeline is closed, or the caller is not its
+     *   owning thread.
+     */
+    public fun reverse() {
+        checkOpen()
+        val run = when (playback) {
+            case Running(val segment) -> segment.run
+            case Paused(val segment, _) -> segment.run
+            case Finished(val value) -> value
+            else -> throw IllegalStateException(Some("no animation segment to reverse"))
+        }
+        animateTo(converter.fromVector(run.origin), run.spec, run.repeat, onFinished = callback)
+    }
+    internal fun sample(time: MonotonicInstant) {
+        when (playback) {
+            case Running(val segment) -> {
+                val run = segment.run
+                val sampled = run.sample(durationSeconds(time - segment.start))
+                sampled.value.check()
+                sampled.velocity.check()
+                val next = converter.fromVector(sampled.value)
+                val nextVector = converter.toVector(next)
+                if (nextVector !=
+                    vector ||
+                    sampled.velocity !=
+                    speed ||
+                    sampled.target !=
+                    converter.toVector(goal) ||
+                    sampled.finished
+                )
+                    serial += 1L
+                current = next
+                vector = nextVector
+                speed = sampled.velocity
+                goal = converter.fromVector(sampled.target)
+                if (sampled.finished) {
+                    playback = AnimationPlayback.Finished(run)
+                    timeline.unschedule(this)
+                    when (callback) {
+                        case Some(val handler) ->
+                            timeline
+                                .finished(time, { requestsFrames }) {
+                                    when (playback) {
+                                        case Finished(val currentRun) -> {
+                                            if (currentRun === run) handler(current)
+                                        }
+
+                                        else -> {}
+                                    }
+                                }
+                        case None -> {}
+                    }
+                }
+            }
+
+            else -> {}
+        }
+    }
+    private fun checkOpen() {
+        timeline.checkOpen()
+        if (state == AnimationState.Closed) throw IllegalStateException(Some("animation is closed"))
+    }
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public override fun close() {
+        timeline.checkThread()
+        if (state == AnimationState.Closed) return
+        val repaint = requestsFrames
+        frameEnabled = false
+        playback = AnimationPlayback.Closed
+        serial += 1L
+        callback = None
+        speed = AnimationVector()
+        timeline.detached(this)
+        group?.remove(this)
+        timeline.changed(repaint)
+    }
+}

@@ -1,0 +1,245 @@
+package scoop.ui
+
+import scoop.collections.HashMap
+import scoop.graphics.*
+import scoop.graphics.native.*
+import scoop.window.LogicalRect
+import scoop.window.LogicalPosition
+import scoop.window.LogicalSize
+import scoop.window.accessibility.*
+import scoop.window.accessibility.native.NativeSemanticHitTest
+import scoop.window.accessibility.native.NativeSemanticTextGeometry
+import scoop.ui.text.NativeTextSource
+
+/** Shares a captured shape and its expensive visible bounds between candidate and accepted scenes. */
+internal class SemanticHitGeometry(val shape: CanvasGeometry) {
+    val rect = shape.bounds
+    val geometry = SemanticGeometry(
+        semanticRect(rect),
+        when (shape.visibleBounds) {
+            case Some(val value) -> Some(semanticRect(value))
+            case None -> None
+        }
+    )
+    val visible = when (geometry.visibleBounds) {
+        case Some(val value) -> value.size.width > 0.0 && value.size.height > 0.0
+        case None -> false
+    }
+    private var owners = 1
+    fun retain(): SemanticHitGeometry {
+        owners += 1
+        return this
+    }
+    fun release() {
+        owners -= 1
+        if (owners == 0) shape.close()
+    }
+}
+
+private class SemanticPlacement(
+    val generation: ULong,
+    private val order: Long,
+    private val hit: SemanticHitGeometry,
+    val reveal: SemanticRevealPlacement
+) : Closeable {
+    fun apply(handle: SemanticsHandle) {
+        val previous = handle.acceptedShape
+        val geometry = hit.geometry
+        if (handle.acceptedOrder ==
+            order &&
+            handle.resource.geometry ==
+            Some(geometry) &&
+            (
+                when (previous) {
+                    case Some(val old) -> old === hit || old.shape.hasSameHitGeometry(hit.shape)
+                    case None -> false
+                }
+            )
+        )
+            return
+        @Unsafe
+        {
+            hit
+                .shape
+                .withNativeGeometry { hit ->
+                    @Unsafe
+                    {
+                        handle
+                            .resource
+                            .setGeometry(
+                                geometry,
+                                NativeSemanticHitTest(
+                                    hit.context,
+                                    hit.retain,
+                                    hit.release,
+                                    hit.contains
+                                ),
+                                order
+                            )
+                    }
+                }
+        }
+        handle.acceptedShape = Some(hit.retain())
+        handle.acceptedOrder = order
+        handle.invalidateActivation()
+        previous?.release()
+    }
+    public override fun close() {
+        hit.release()
+    }
+}
+
+/** A candidate owns immutable native snapshots until matching accepted geometry is installed. */
+internal class SemanticScene: Closeable {
+    private val placements = HashMap<SemanticNodeId, SemanticPlacement>()
+    private val text = HashMap<SemanticNodeId, SemanticTextPlacement>()
+
+    fun captureText(
+        binding: SemanticTextBinding,
+        canvas: Canvas,
+        bounds: Rect,
+        source: NativeTextSource,
+        path: Array<ScrollReveal>
+    ) {
+        val handle = binding.handle
+        requireUi(!text.containsKey(handle.id), "semantic text was already placed this frame")
+        @Unsafe
+        {
+            captureGeometry(canvas, bounds).use {
+                geometry -> @Unsafe
+                {
+                    geometry.withNativeGeometry {
+                        scene -> @Unsafe
+                        {
+                            source.withGeometry(scene) {
+                                native ->
+                                val placement =
+                                    SemanticTextPlacement(binding, handle.generation, native, path)
+                                try {
+                                    text[handle.id] = placement
+                                } catch (error: Throwable) {
+                                    placement.close()
+                                    throw error
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun capture(handle: SemanticsHandle, canvas: Canvas, rect: Rect, path: Array<ScrollReveal>) {
+        check(handle)
+        when (handle.acceptedShape) {
+            case Some(val previous) ->
+                if (previous.shape.matchesRectangle(canvas, rect)) {
+                    append(handle, previous.retain(), path)
+                    return
+                }
+            case None -> {}
+        }
+        @Unsafe {
+            append(handle, captured(captureGeometry(canvas, rect)), path)
+        }
+    }
+
+    fun capture(handle: SemanticsHandle, canvas: Canvas, shape: Path, path: Array<ScrollReveal>) {
+        check(handle)
+        @Unsafe {
+            append(handle, captured(captureGeometry(canvas, shape)), path)
+        }
+    }
+
+    private fun check(handle: SemanticsHandle) {
+        requireUi(!placements.containsKey(handle.id), "semantic node was already placed this frame")
+    }
+    private fun captured(shape: CanvasGeometry): SemanticHitGeometry {
+        try {
+            return SemanticHitGeometry(shape)
+        } catch (error: Throwable) {
+            shape.close()
+            throw error
+        }
+    }
+    private fun append(
+        handle: SemanticsHandle,
+        hit: SemanticHitGeometry,
+        path: Array<ScrollReveal>
+    ) {
+        try {
+            val generation = handle.generation
+            placements[handle.id] = SemanticPlacement(
+                generation, placements.size, hit,
+                SemanticRevealPlacement(generation, path, hit.rect, hit.visible)
+            )
+        } catch (error: Throwable) {
+            hit.release()
+            throw error
+        }
+    }
+
+    fun apply(handle: SemanticsHandle) {
+        when (handle.textBinding) {
+            case Some(val binding) -> binding.path = None;
+            case None -> {}
+        }
+        when (placements[handle.id]) {
+            case Some(val value) -> if (value.generation == handle.generation) {
+                value.apply(handle)
+                handle.revealPlacement = Some(value.reveal)
+                if (!(text[handle.id]?.apply(handle) ?: false))
+                    @Unsafe { handle.resource.setTextGeometry(None) }
+                return
+            }
+            case None -> {}
+        }
+        handle.clearAcceptedGeometry()
+        handle.revealPlacement = None
+    }
+
+    public override fun close() {
+        for (placement in placements.values)
+            placement.close()
+        placements.clear()
+        for (placement in text.values)
+            placement.close()
+        text.clear()
+    }
+}
+
+private class SemanticTextPlacement(
+    private val binding: SemanticTextBinding,
+    private val generation: ULong,
+    private val native: NativeSemanticTextGeometry,
+    private val path: Array<ScrollReveal>
+): Closeable {
+    private var closed = false
+    init {
+        @Unsafe
+        {
+            native.retain(native.context)
+        }
+    }
+    fun apply(handle: SemanticsHandle): Boolean {
+        if (!binding.active || generation != handle.generation) return false
+        @Unsafe
+        {
+            handle.resource.setTextGeometry(Some(native))
+            binding.path = Some(path)
+        }
+        return true
+    }
+    public override fun close() {
+        if (closed)
+            return
+        closed = true
+        @Unsafe
+        {
+            native.release(native.context)
+        }
+    }
+}
+
+private fun semanticRect(rect: Rect): LogicalRect =
+    LogicalRect(LogicalPosition(rect.x, rect.y), LogicalSize(rect.width, rect.height))

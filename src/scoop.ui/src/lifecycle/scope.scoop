@@ -1,0 +1,650 @@
+package scoop.ui
+
+import scoop.graphics.*
+import scoop.graphics.text.FontCollection
+import scoop.surface.*
+import scoop.window.*
+import scoop.window.accessibility.*
+
+/** Owns the resources of one mount; applications do not close individual components. */
+public class ComponentScope internal constructor(private val node: MountedNode) {
+    internal val root: UiRoot get() = node.root
+    private var active = true
+    internal var displayReads: DependencyCollector? = None
+    private val resources = ScopeResources()
+    internal val managed = resources.managed
+    private val cleanup = resources.cleanup
+    internal val events = ScopedNativeEvents(
+        root.host,
+        resources,
+        { checkMounted() },
+        { action -> dispatch(action) }
+    )
+    private var route: InputScope? = None
+    private var childRoute: InputScope? = None
+    private var layoutRoute: InputScope? = None
+    private var animationGroup: AnimationGroup? = None
+
+    internal fun createDragSource(
+        area: InputArea,
+        options: DragSourceOptions,
+        prepare: (DragSourceStart) -> DragSourceData?,
+        begin: (DragSourceData, (DragResult) -> Unit) -> DragSession
+    ): DragSource {
+        checkMounted()
+        checkDropMutation()
+        requireBehaviorArea(area)
+        val value = DragSource(root, this, area, options, prepare, begin)
+        managed.add(value)
+        return value
+    }
+
+    internal fun createDropArea(
+        area: InputArea,
+        handlers: DropAreaHandlers,
+        enabled: Boolean,
+        createTarget: (DropHandlers) -> DropTarget
+    ): DropArea {
+        checkMounted()
+        checkDropMutation()
+        requireBehaviorArea(area)
+        val controller = when (root.drops) {
+            case Some(val value) -> value
+
+            case None -> {
+                val value = RootDrops(root, createTarget)
+                root.drops = Some(value)
+                value
+            }
+        }
+        val value = controller.create(this, area, handlers, enabled)
+        managed.add(value)
+        return value
+    }
+
+    internal fun createSemantics(
+        role: SemanticRole,
+        parent: SemanticsHandle?,
+        createProvider: () -> AccessibilityProvider
+    ): SemanticsHandle {
+        checkMounted()
+        checkSemanticsMutation()
+        checkSemanticParent(node, parent)
+        val controller = when (root.semantics) {
+            case Some(val value) -> value
+
+            case None -> {
+                val provider = createProvider()
+                try {
+                    val value = RootSemantics(root, provider)
+                    root.semantics = Some(value)
+                    value
+                } catch (error: Throwable) {
+                    throw cleanupUi(Some(error)) { provider.close() }!!
+                }
+            }
+        }
+        val handle = controller.create(node, role, parent)
+        managed.add(handle)
+        return handle
+    }
+    internal fun semanticAncestor(): SemanticsHandle? = inheritedSemantics(node)
+
+    internal fun forgetSemantics(handle: SemanticsHandle) {
+        resources.forget(handle)
+    }
+    /**
+     * Selects the semantic parent for child mounts without changing this mount's siblings.
+     *
+     * @throws IllegalArgumentException If parent belongs to another mounted node.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun routeSemanticsChildren(parent: SemanticsHandle?) {
+        checkMounted()
+        checkSemanticsMutation()
+        when (parent) {
+            case Some(val handle) -> {
+                handle.checkOpen()
+                requireUi(handle.owner === node, "semantic child route belongs to another mount")
+            }
+
+            case None -> {}
+        }
+        if (sameSemantics(node.semanticRoute, parent)) return
+        node.semanticRoute = parent
+        root.semantics?.structureChanged()
+    }
+
+    /**
+     * The root owns its fallback collection; explicit application collections remain borrowed.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val defaultFonts: FontCollection
+        get() {
+            checkMounted()
+            displayReads?.read(root.fonts.signal)
+            when (currentEvaluation()) {
+                case Some(val evaluation) -> {
+                    evaluation.collector?.read(root.fonts.signal)
+                    evaluation.frameReads?.readDefaults(root.fonts)
+                }
+
+                case None -> {}
+            }
+            return root.fonts.value
+        }
+
+    /**
+     * Effective root preferences, tracked by render, update and cached frame readers.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val interactionPreferences: InteractionPreferences
+        get() {
+            checkMounted()
+            displayReads?.read(root.preferences.signal)
+            when (currentEvaluation()) {
+                case Some(val evaluation) -> {
+                    evaluation.collector?.read(root.preferences.signal)
+                    evaluation.frameReads?.readPreferences(root.preferences)
+                }
+
+                case None -> {}
+            }
+            return root.preferences.value
+        }
+
+    /**
+     * Observes later effective changes and retires the registration with this mount.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun observeInteractionPreferences(action: (InteractionPreferences) -> Unit): Closeable {
+        checkMounted()
+        val observer = root.preferences.observe { value -> if (isMounted) action(value) }
+        managed.add(observer)
+        return observer
+    }
+
+    /**
+     * The borrowed native owner; the mount does not acquire or transfer its lifetime.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val layoutDirection: LayoutDirection
+        get() {
+            checkMounted();
+            return node.layoutDirection
+        }
+
+    /**
+     * Native window to which this UI is attached.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val nativeWindow: Window
+        get() {
+            checkMounted()
+            return root.window
+        }
+
+    /**
+     * Active native application associated with this UI scope.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val application: ActiveApplication
+        get() {
+            checkMounted();
+            return root.host.activeApplication
+        }
+    /**
+     * UI host that owns this scope and its mounted view tree.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val uiHost: UiHost
+        get() {
+            checkMounted();
+            return root.host
+        }
+    /** Dispatches the requested event or action. */
+    public fun dispatch(action: () -> Unit): Boolean {
+        if (!isMounted) return false
+        return root.host.dispatchRoot(root) { if (isMounted) action() } && isMounted
+    }
+    /** Registers an observer for the associated window session. */
+    public fun observeWindow(window: Window, action: (WindowEvent) -> Unit): Closeable = events
+        .window(window, action)
+    /**
+     * Input field content or its behavior settings.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val input: InputScope
+        get() {
+            checkMounted()
+            when (route) {
+                case Some(val value) -> return value
+                case None -> {}
+            }
+            val value = when (node.parent) {
+                case Some(val parent) -> root.surface.createScope(Some(parent.scope.forChildren()))
+                case None -> root.surface.input
+            }
+            route = Some(value)
+            managed.add(value)
+            return value
+        }
+    internal fun forChildren(): InputScope = childRoute ?: input
+    internal val hasInputActivity: Boolean
+        get() = when (route) {
+            case Some(val value) -> !value.activity.isEmpty
+            case None -> false
+        }
+    /**
+     * Routes logical descendants through an area owned by this mount.
+     *
+     * @throws IllegalArgumentException If the interaction area is closed or does not belong to this
+     *   mount.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun routeChildren(area: InputArea) {
+        checkMounted()
+        requireBehaviorArea(area)
+        for (child in node.children)
+            child.scope.reparentInput(area.scope)
+        childRoute = Some(area.scope)
+    }
+    /** Keep the component's own enabled setting independent of layout visibility. */
+    internal fun setLayoutInputHidden(hidden: Boolean) {
+        val gate = when (layoutRoute) {
+            case Some(val existing) -> existing
+
+            case None -> {
+                if (!hidden) return
+                val own = input
+                val created = root.surface.createScope(own.parent)
+                own.parent = Some(created)
+                managed.add(created)
+                layoutRoute = Some(created)
+                created
+            }
+        }
+        gate.enabled = !hidden
+    }
+    private fun reparentInput(parent: InputScope) {
+        val top = layoutRoute ?: (route ?: return)
+        if (!top.isClosed) top.parent = Some(parent)
+    }
+
+    /**
+     * Whether the component is mounted in a UI host.
+     *
+     * @throws IllegalStateException If the caller is not the resource's owning thread.
+     */
+    public val isMounted: Boolean
+        get() {
+            root.checkThread()
+            return active && root.isOpen && root.surface.state == SurfaceWindowState.Open
+        }
+    /**
+     * Continues ordinary Tab navigation through parent groups from the current focus within this
+     * owner.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun moveFocus(reverse: Boolean = false): Boolean {
+        checkMounted()
+        checkFocusMutation()
+        return root.focus.moveFrom(node, reverse)
+    }
+    internal fun checkMounted() {
+        if (!isMounted) throw IllegalStateException(Some("component is no longer mounted"))
+    }
+    /**
+     * Retains a resource for this component's lifetime and releases it during disposal.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun <R : Closeable> resource(create: () -> R): R {
+        checkMounted()
+        val value = create()
+        cleanup.add { value.close() }
+        return value
+    }
+    /**
+     * Registers cleanup to run when this scope is disposed.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun onDispose(action: () -> Unit) {
+        checkMounted()
+        cleanup.add(action)
+    }
+    /**
+     * Uses the native deadline while keeping callbacks inside this root's failure boundary.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun createDeadline(action: () -> Unit): WindowDeadline {
+        checkMounted()
+        val value = root.window.createDeadline { if (isMounted) root.surface.dispatch(action) }
+        managed.add(value)
+        return value
+    }
+    /**
+     * Observes the native window while preserving this root's callback ownership.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun observeWindowActivity(action: (WindowActivity) -> Unit): Closeable {
+        checkMounted()
+        val value = root
+            .window
+            .observeActivity { activity ->
+                if (isMounted) root.surface.dispatch { action(activity) }
+            }
+        managed.add(value)
+        return value
+    }
+    /**
+     * Local frame-request eligibility; ancestor and submitted placement gates still apply.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public var isFrameEnabled: Boolean
+        get() {
+            checkMounted()
+            return node.localFrameEnabled
+        }
+        set(value) {
+            checkMounted()
+            checkOverlayMutation()
+            node.setFrameEnabled(value)
+        }
+    /**
+     * Requests a future frame from the associated host.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun requestFrame() {
+        checkMounted()
+        node.request(UiInvalidation.Scene)
+    }
+    /**
+     * Requests layout of the current view tree.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun requestLayout() {
+        checkMounted()
+        node.request(UiInvalidation.Layout)
+    }
+    /**
+     * Creates an input area owned by this component scope.
+     *
+     * @throws IllegalArgumentException If the interaction area is closed or does not belong to this
+     *   mount.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun createArea(
+        focusable: Boolean = false,
+        textInput: Boolean = false,
+        parent: InputArea? = None,
+        handler: (RoutedEventContext, InputEvent) -> Unit = { _, _ -> Unit }
+    ): InputArea {
+        checkMounted()
+        val route = when (parent) {
+            case Some(val value) -> {
+                requireBehaviorArea(value);
+                value.scope
+            }
+
+            case None -> input
+        }
+        val area = root.surface.createArea(focusable, textInput, Some(route), handler)
+        managed.add(area)
+        return area
+    }
+    /**
+     * Creates a keyboard focus target owned by this component scope.
+     *
+     * @throws IllegalArgumentException If the interaction area is closed or does not belong to this
+     *   mount.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun focusTarget(area: InputArea, options: FocusOptions = FocusOptions()): FocusTarget {
+        checkMounted()
+        checkFocusMutation()
+        requireUi(!area.isClosed && area.focusable, "focus target requires an open focusable area")
+        requireBehaviorArea(area)
+        for (target in node.focusTargets)
+            requireUi(target.area !== area, "area already has a focus target")
+        val value = FocusTarget(node, area, options)
+        node.focusTargets.add(value)
+        managed.add(value)
+        return value
+    }
+    /**
+     * Creates a focus scope owned by this component scope.
+     *
+     * @throws IllegalStateException If mount already has a focus scope.
+     */
+    public fun focusScope(options: FocusScopeOptions = FocusScopeOptions()): FocusScope {
+        checkMounted()
+        checkFocusMutation()
+        when (node.focusScope) {
+            case Some(_) -> throw IllegalStateException(Some("mount already has a focus scope"))
+            case None -> {}
+        }
+        val value = FocusScope(node, options)
+        node.focusScope = Some(value)
+        managed.add(value)
+        return value
+    }
+    /**
+     * Registers keyboard navigation for the supplied item source.
+     *
+     * @throws IllegalStateException If mount already has key navigation.
+     */
+    public fun keyNavigation(options: NavigationOptions): KeyNavigation {
+        checkMounted()
+        checkFocusMutation()
+        when (node.navigation) {
+            case Some(_) -> throw IllegalStateException(Some("mount already has key navigation"))
+            case None -> {}
+        }
+        val value = KeyNavigation(node, options)
+        node.navigation = Some(value)
+        managed.add(value)
+        return value
+    }
+    /**
+     * Returns the current layout anchor for this element.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun layoutAnchor(handle: LayoutAnchor): Closeable {
+        checkMounted()
+        checkOverlayMutation()
+        val value = handle.bind(node)
+        managed.add(value)
+        return value
+    }
+    /**
+     * Creates a scroll viewport owned by this component scope.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun scrollViewport(state: ScrollState): ScrollViewport {
+        checkMounted()
+        state.checkBinding()
+        val value = ScrollViewport(
+            node,
+            state,
+            animations().value(Point(0.0, 0.0)),
+            animations().value(Point(0.0, 0.0))
+        )
+        scrollViewports.add(value)
+        managed.add(value)
+        return value
+    }
+    /**
+     * Registers contact-driven scrolling owned by this component scope.
+     *
+     * @throws IllegalArgumentException If the interaction area is closed or does not belong to this
+     *   mount.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun scrollPan(
+        area: InputArea,
+        viewport: ScrollViewport,
+        axes: ScrollAxes = ScrollAxes.Both,
+        chain: ScrollChain = ScrollChain.Chain,
+        options: TouchScrollOptions = TouchScrollOptions()
+    ): ScrollPan {
+        checkMounted()
+        requireBehaviorArea(area)
+        requireUi(viewport.belongsTo(node), "scroll pan viewport must belong to this mount")
+        return resource { ScrollPan(area, viewport, axes, chain, options) }
+    }
+    /**
+     * Registers a focus provider for lazily realized collection items.
+     *
+     * @throws IllegalStateException If mount already has item focus.
+     * @throws IllegalArgumentException If the mount is not a lazy element, the viewport does not
+     *   contain it, or options request grid navigation.
+     */
+    public fun lazyFocus(
+        viewport: ScrollViewport,
+        options: LazyFocusOptions = LazyFocusOptions()
+    ): LazyFocus {
+        checkMounted()
+        checkFocusMutation()
+        requireUi(
+            viewport.contains(node),
+            "item focus viewport must belong to this mount or an ancestor"
+        )
+        when (node.lazyFocus) {
+            case Some(_) -> throw IllegalStateException(Some("mount already has item focus"))
+            case None -> {}
+        }
+        val items = node.lazyItems ?:
+            throw IllegalArgumentException(Some("item focus requires a lazy element"))
+        val value = LazyFocus(node, viewport, items, options)
+        node.lazyFocus = Some(value)
+        managed.add(value)
+        return value
+    }
+    /**
+     * Binds this row's actual lazy column container to its ancestor table collection.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun bindGridColumns(table: SemanticsHandle, row: ViewKey) {
+        checkMounted()
+        checkSemanticsMutation()
+        managed.add(SemanticGridColumns(table, row, node))
+    }
+    /**
+     * Owns the player in this mount's animation group. The caller owns the frames.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun framePlayer(sequence: scoop.graphics.FrameSequence): FramePlayer {
+        checkMounted()
+        return animations().framePlayer(sequence)
+    }
+    /** Creates animated value state owned by the component scope. */
+    public fun animation(initial: Double): Animatable<Double> = animation(
+        initial,
+        AnimationConverters.DoubleValue
+    )
+    /** Creates animated value state owned by the component scope. */
+    public fun animation(initial: Point): Animatable<Point> = animation(
+        initial,
+        AnimationConverters.PointValue
+    )
+    /** Creates animated value state owned by the component scope. */
+    public fun animation(initial: Size): Animatable<Size> = animation(
+        initial,
+        AnimationConverters.SizeValue
+    )
+    /** Creates animated value state owned by the component scope. */
+    public fun animation(initial: Color): Animatable<Color> = animation(
+        initial,
+        AnimationConverters.ColorValue
+    )
+    /**
+     * Creates animated value state owned by the component scope.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun <T> animation(initial: T, converter: AnimationConverter<T>): Animatable<T> {
+        checkMounted()
+        return animations().value(initial, converter)
+    }
+    private fun animations(): AnimationGroup {
+        when (animationGroup) {
+            case Some(val value) -> return value
+            case None -> {}
+        }
+        val value = root.surface.animations.group(node.frameEnabled)
+        animationGroup = Some(value)
+        managed.add(value)
+        return value
+    }
+    private val scrollViewports = ArrayList<ScrollViewport>()
+    internal fun updateFrameParticipation() {
+        if (!node.frameEnabled)
+            for (viewport in scrollViewports)
+                if (!viewport.isClosed) viewport.cancelAnimation()
+        when (animationGroup) {
+            case Some(val value) -> if (!value.isClosed) value.isFrameEnabled = node.frameEnabled
+            case None -> {}
+        }
+    }
+    internal fun deactivate() {
+        active = false
+        when (route) {
+            case Some(val value) -> if (!value.isClosed) value.enabled = false
+            case None -> {}
+        }
+        for (handle in node.semanticHandles.toArray())
+            handle.close()
+    }
+    internal fun retireInteraction(): Throwable? {
+        return resources.retireManaged()
+    }
+    internal fun release(): Throwable? {
+        return resources.release()
+    }
+}

@@ -1,0 +1,330 @@
+package scoop.tests.ui.focus
+
+import scoop.graphics.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.test.*
+import scoop.tests.surface.sendSurfaceKey
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.window.*
+
+@Test
+private class UiFocusTest {
+    @Test(useProcess = true)
+    fun `logical tab order scopes pending focus and handle lifetime use real routed input`() {
+        val probe = FocusProbe()
+        UiHost { host, active, event -> probe.event(host, active, event) }.use {
+            host ->
+            Application(applicationOptions { this.lastWindowPolicy = LastWindowPolicy.Exit }).run(
+                host
+            )
+            assertTrue(probe.finished)
+            assertTrue(probe.initialCommit)
+            for (index in 0L ..< probe.handles.size) {
+                assertFalse(probe.handles[index].isAttached)
+                assertFalse(probe.handles[index].isPending)
+                assertEquals(1, probe.mounts[index])
+                assertEquals(1, probe.unmounts[index])
+            }
+            assertFalse(probe.replacement.isAttached)
+        }
+    }
+}
+
+internal class FocusProbe {
+    val handles = Array<FocusHandle>(8L) { _ -> FocusHandle() }
+    val replacement = FocusHandle()
+    val targets = MutableArray<FocusTarget?>(8L) { _ -> None }
+    val areas = MutableArray<InputArea?>(8L) { _ -> None }
+    val scopes = MutableArray<ComponentScope?>(8L) { _ -> None }
+    val mounts = MutableArray<Int>(8L) { _ -> 0 }
+    val unmounts = MutableArray<Int>(8L) { _ -> 0 }
+    val revision = state(0)
+    var prioritize = true
+    var reversed = false
+    var showHidden = false
+    var removeHidden = false
+    var replaceHandle = false
+    var stopAll = false
+    var preventTab = false
+    var localTab = false
+    var frames = 0
+    var committed = -1
+    var initialCommit = false
+    var finished = false
+    var rootScope: FocusScope? = None
+    var group: FocusScope? = None
+    var panelScope: ComponentScope? = None
+    private var window: Window? = None
+    private var ui: UiWindow? = None
+    private var phase = 0
+    private var waiting = false
+    private var requestedAfterPaint = false
+
+    fun event(host: UiHost, active: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                assertFalse(handles[0L].requestFocus())
+                val native =
+                    active.createWindow(
+                        windowAttributes {
+                            this.title = "Scoop focus navigation"
+                            this.size = LogicalSize(440.0, 140.0)
+                        }
+                    )
+                window = Some(native)
+                native.setWindowLevel(WindowLevel.AlwaysOnTop)
+                native.requestFocus()
+                ui = host.attach(native, { mount -> FocusScene(this, scope = mount) })
+                active.setControlFlow(
+                    ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(30L))
+                )
+            }
+            case AboutToWait -> {
+                if (!finished && frames > 0 && !window!!.isFocused && !requestedAfterPaint) {
+                    requestedAfterPaint = true
+                    window!!.requestFocus()
+                }
+                if (!waiting && initialCommit && window!!.isFocused && committed == revision.value)
+                    advance(active)
+            }
+            case NewEvents(StartCause.Deadline) -> fail(
+                Some(
+                    f"focus timeout phase=${this @FocusProbe.phase}, frames=${
+                        this @FocusProbe.frames
+                    }, focused=${this @FocusProbe.window!!.isFocused}"
+                )
+            )
+            case Window(_, WindowEvent.Destroyed) -> active.requestExit()
+            else -> {}
+        }
+    }
+
+    private fun assertFocus(index: Long) {
+        for (position in 0L ..< handles.size) {
+            if (position == 0L && replaceHandle)
+                assertEquals(position == index, replacement.hasFocus)
+            else
+                assertEquals(position == index, handles[position].hasFocus)
+        }
+    }
+    private fun next(
+        active: ActiveApplication,
+        index: Long,
+        shift: Boolean = false,
+        command: Boolean = false,
+        repeat: Boolean = false
+    ) {
+        waiting = true
+        assertTrue(
+            sendSurfaceKey(window!!, 48, true, repeat = repeat, command = command, shift = shift)
+        )
+        assertTrue(sendSurfaceKey(window!!, 48, false, command = command, shift = shift))
+        assertTrue(
+            active.proxy().post {
+                _ ->
+                assertFocus(index)
+                assertTrue(
+                    handles[index].isFocusVisible || (index == 0L && replacement.isFocusVisible)
+                )
+                assertEquals(FocusOrigin.Keyboard, areas[index]!!.focusOrigin)
+                phase += 1
+                waiting = false
+            }
+        )
+    }
+    private fun changed() {
+        phase += 1
+        revision.value += 1
+    }
+    private fun checkProgrammaticNavigation() {
+        group!!.options = FocusScopeOptions(loop = false)
+        assertTrue(handles[3L].requestFocus())
+        assertFalse(scopes[0L]!!.moveFocus())
+        assertTrue(panelScope!!.moveFocus())
+        assertFocus(1L)
+        assertEquals(FocusOrigin.Keyboard, areas[1L]!!.focusOrigin)
+        assertTrue(handles[2L].requestFocus())
+        assertTrue(panelScope!!.moveFocus(reverse = true))
+        assertFocus(0L)
+        assertEquals(FocusOrigin.Keyboard, areas[0L]!!.focusOrigin)
+
+        group!!.options = FocusScopeOptions(loop = true)
+        assertTrue(handles[3L].requestFocus())
+        assertTrue(panelScope!!.moveFocus())
+        assertFocus(2L)
+        assertTrue(panelScope!!.moveFocus(reverse = true))
+        assertFocus(3L)
+    }
+    private fun advance(active: ActiveApplication) {
+        when (phase) {
+            case 0 -> {
+                assertFocus(0L)
+                assertTrue(handles[0L].isFocusVisible)
+                assertTrue(handles[0L].requestFocus(FocusOrigin.Pointer))
+                assertFalse(handles[0L].isFocusVisible)
+                targets[0L]!!.options =
+                    targets[0L]!!.options.copy { this.visibility = FocusVisibility.Always }
+                assertTrue(handles[0L].isFocusVisible)
+                targets[0L]!!.options =
+                    targets[0L]!!.options.copy { this.visibility = FocusVisibility.Never }
+                assertTrue(handles[0L].requestFocus())
+                assertFalse(handles[0L].isFocusVisible)
+                targets[0L]!!.options =
+                    targets[0L]!!.options.copy { this.visibility = FocusVisibility.Automatic }
+                assertFailsWith<IllegalArgumentException> {
+                    targets[1L]!!.options = FocusOptions(Some(handles[0L]))
+                }
+                assertTrue(handles[1L].isAttached)
+                assertFailsWith<IllegalArgumentException> { scopes[0L]!!.focusTarget(areas[0L]!!) }
+                assertFailsWith<IllegalArgumentException> { panelScope!!.focusTarget(areas[0L]!!) }
+                next(active, 2L)
+            }
+            case 1 -> next(active, 0L, shift = true)
+            case 2 -> next(active, 1L, shift = true)
+            case 3 -> next(active, 3L, shift = true)
+            case 4 -> {
+                prioritize = false
+                assertTrue(handles[0L].requestFocus())
+                changed()
+            }
+            case 5 -> next(active, 1L)
+            case 6 -> {
+                reversed = true
+                changed()
+            }
+            case 7 -> {
+                assertTrue(handles[0L].requestFocus())
+                next(active, 2L)
+            }
+            case 8 -> next(active, 0L, shift = true)
+            case 9 -> next(active, 1L, shift = true)
+            case 10 -> {
+                assertTrue(handles[3L].requestFocus())
+                next(active, 1L)
+            }
+            case 11 -> {
+                group!!.options = FocusScopeOptions(loop = true)
+                assertTrue(handles[3L].requestFocus())
+                next(active, 2L)
+            }
+            case 12 -> next(active, 3L, shift = true)
+            case 13 -> {
+                assertTrue(handles[2L].requestFocus())
+                localTab = true
+                next(active, 2L)
+            }
+            case 14 -> {
+                localTab = false
+                preventTab = true
+                next(active, 2L)
+            }
+            case 15 -> {
+                preventTab = false
+                next(active, 2L, command = true)
+            }
+            case 16 -> next(active, 3L, repeat = true)
+            case 17 -> {
+                checkProgrammaticNavigation()
+                InputBoundary(scopes[2L]!!.input).use {
+                    boundary ->
+                    assertTrue(boundary.isCurrent)
+                    assertFalse(handles[0L].requestFocus())
+                    assertFalse(handles[6L].requestFocus())
+                    assertFalse(handles[6L].isPending)
+                    assertFalse(rootScope!!.requestFocus())
+                    assertFalse(group!!.requestFocus())
+                    assertTrue(handles[2L].requestFocus())
+                    assertFocus(2L)
+                    panelScope!!.moveFocus()
+                    assertFocus(2L)
+                    panelScope!!.moveFocus(reverse = true)
+                    assertFocus(2L)
+                }
+                assertFalse(handles[4L].requestFocus())
+                assertTrue(handles[0L].requestFocus())
+                assertTrue(handles[6L].requestFocus())
+                assertTrue(handles[6L].isPending)
+                assertTrue(areas[0L]!!.requestFocus())
+                assertFalse(handles[6L].isPending)
+                assertFocus(0L)
+                assertTrue(handles[6L].requestFocus(FocusOrigin.Pointer))
+                assertTrue(handles[6L].isPending)
+                showHidden = true
+                changed()
+            }
+            case 18 -> {
+                assertFocus(6L)
+                assertFalse(handles[6L].isFocusVisible)
+                assertEquals(FocusOrigin.Pointer, areas[6L]!!.focusOrigin)
+                assertTrue(handles[6L].requestFocus())
+                assertFocus(6L)
+                assertTrue(handles[6L].isFocusVisible)
+                assertTrue(handles[5L].requestFocus())
+                next(active, 6L)
+            }
+            case 19 -> {
+                assertTrue(handles[0L].requestFocus())
+                replaceHandle = true
+                changed()
+            }
+            case 20 -> {
+                assertFalse(handles[0L].isAttached)
+                assertFalse(handles[0L].requestFocus())
+                assertTrue(replacement.hasFocus)
+                assertEquals(1, mounts[0L])
+                showHidden = false
+                changed()
+            }
+            case 21 -> {
+                assertTrue(handles[6L].requestFocus())
+                assertTrue(handles[6L].isPending)
+                removeHidden = true
+                changed()
+            }
+            case 22 -> {
+                assertFalse(handles[6L].isAttached)
+                assertFalse(handles[6L].isPending)
+                assertEquals(1, unmounts[6L])
+                stopAll = true
+                changed()
+            }
+            case 23 -> {
+                rootScope!!.options =
+                    FocusScopeOptions(
+                        defaultFocus = Some(replacement),
+                        fallback = Some(handles[5L])
+                    )
+                assertTrue(rootScope!!.requestFocus())
+                assertTrue(replacement.hasFocus)
+                rootScope!!.options =
+                    FocusScopeOptions(
+                        defaultFocus = Some(handles[0L]),
+                        fallback = Some(handles[5L])
+                    )
+                assertTrue(rootScope!!.requestFocus())
+                assertFocus(5L)
+                next(active, 5L)
+            }
+            case 24 -> {
+                assertFalse(handles[7L].hasFocus)
+                areas[7L]!!.close()
+                assertFalse(handles[7L].isAttached)
+                assertTrue(targets[7L]!!.isClosed)
+                assertFalse(handles[7L].requestFocus())
+                val next = scopes[7L]!!.createArea(focusable = true)
+                scopes[7L]!!.focusTarget(next, FocusOptions(Some(handles[7L])))
+                targets[7L]!!.close()
+                assertTrue(handles[7L].isAttached)
+                assertTrue(handles[7L].requestFocus())
+                assertTrue(handles[7L].isPending)
+                finished = true
+                waiting = true
+                ui!!.close()
+                window!!.requestDestroy()
+            }
+            else -> fail(Some("unexpected focus phase"))
+        }
+    }
+}

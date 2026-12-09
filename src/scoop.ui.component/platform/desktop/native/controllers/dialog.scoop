@@ -1,0 +1,183 @@
+package scoop.ui.component
+
+import scoop.graphics.text.FontCollection
+import scoop.ui.*
+import scoop.window.*
+import scoop.window.ModalOptions as WindowModalOptions
+import scoop.window.copy as copyWindowAttributes
+
+/** Result of a native dialog, including cancellation. */
+public enum NativeDialogResult<T> {
+    /** The dialog accepted a value. */
+    Accepted(/** Value accepted by the native dialog. */ T),
+    /** The requested operation was cancelled. */
+    Cancelled(/** Reason the native dialog was cancelled. */ ModalCancelReason),
+    /** The requested operation failed. */
+    Failed(/** Failure reported by the native dialog. */ WindowException)
+}
+
+/** Refers to one presentation; retained replies never target a later dialog. */
+public class NativeDialogResponse<T> internal constructor(
+    private val presentation: NativeDialogPresentation<T>
+) {
+    /** Window associated with this component. */
+    public val window: Window get() = presentation.owned.window
+    /** Accepts the current pending value. */
+    public fun accept(value: T): Boolean = presentation.accept(value)
+    /** Cancels the current pending request, edit, or drag. */
+    public fun cancel() {
+        presentation.cancel()
+    }
+}
+
+/** Reusable controller for presenting and observing native dialogs. */
+public class NativeDialogController<T> internal constructor(
+    private val scope: NativeControllerScope,
+    private val target: DialogTarget
+) : Closeable {
+    private var current: NativeDialogPresentation<T>? = None
+    private val pending = state(false)
+    private var closed = false
+    /** Whether an asynchronous request is still in progress. */
+    public val isPending: Boolean get() = pending.value
+    /** Window associated with this component. */
+    public val window: Window?
+        get() {
+            pending.value;
+            return current?.owned?.window
+        }
+
+    /**
+     * Native creation or presentation failures return Failed without retiring the caller.
+     *
+     * @throws ResourceUseException If both the operation and its cleanup fail.
+     */
+    public fun <C : Component> open(
+        create: (NativeDialogResponse<T>, ComponentScope) -> C,
+        onResult: (NativeDialogResult<T>) -> Unit,
+        attributes: WindowAttributes = windowAttributes(),
+        options: WindowModalOptions? = None,
+        fonts: FontCollection? = None
+    ): Boolean = scope
+        .request {
+            if (closed || pending.value) return@request false
+            val relation = when (target) {
+                case Owner(val window) -> WindowRelation.Owned(window)
+                case Application -> WindowRelation.Independent
+            }
+            val modal = options ?:
+                WindowModalOptions(
+                    scope = when (target) {
+                        case Owner(_) -> ModalScope.Owner;
+                        case Application -> ModalScope.Application
+                    }
+                )
+            val window = try {
+                scope
+                    .application
+                    .createWindow(
+                        attributes
+                            .copyWindowAttributes {
+                                this.relation = relation
+                                this.visible = false
+                                this.requestActivation = false
+                            }
+                    )
+            } catch (error: WindowException) {
+                onResult(NativeDialogResult.Failed<T>(error))
+                return@request true
+            }
+            val owned = NativeOwnedWindow(window)
+            val presentation = NativeDialogPresentation<T>(scope, owned) { result ->
+                current = None
+                pending.value = false
+                if (!closed) onResult(result)
+            }
+            current = Some(presentation)
+            pending.value = true
+            var nativeFailure: WindowException? = None
+            try {
+                val response = NativeDialogResponse(presentation)
+                owned.events = Some(
+                    scope
+                        .observeWindow(window) { event ->
+                            when (event) {
+                                case CloseRequested -> presentation.cancel();
+                                else -> {}
+                            }
+                        }
+                )
+                owned.ui = scope.host.attach(window, { mount -> create(response, mount) }, fonts)
+                when (owned.ui) {
+                    case None -> {
+                        current = None
+                        pending.value = false
+                        presentation.close()
+                        return@request false
+                    }
+
+                    case Some(_) -> {}
+                }
+                if (closed || !scope.mounted) {
+                    presentation.close()
+                    return@request false
+                }
+                val session = try {
+                    Some(window.showModal(modal))
+                } catch (error: WindowException) {
+                    nativeFailure = Some(error)
+                    None
+                }
+                when (session) {
+                    case Some(val active) -> presentation.start(active)
+                    case None -> Unit
+                }
+            } catch (error: Throwable) {
+                current = None
+                pending.value = false
+                throwNative(cleanupNative(Some(error)) { presentation.close() })
+                return@request false
+            }
+            when (nativeFailure) {
+                case Some(val error) -> {
+                    current = None
+                    pending.value = false
+                    try {
+                        presentation.close()
+                    } catch (cleanup: Throwable) {
+                        throw ResourceUseException(error, cleanup)
+                    }
+                    if (!closed) onResult(NativeDialogResult.Failed<T>(error))
+                }
+
+                case None -> Unit
+            }
+            true
+        }
+    /** Cancels the current pending request, edit, or drag. */
+    public fun cancel() {
+        if (!closed) current?.cancel()
+    }
+    /** Releases this resource. Repeated calls after release have no effect. */
+    public override fun close() {
+        scope.mounted
+        if (closed) return
+        closed = true
+        val presentation = current
+        current = None
+        pending.value = false
+        presentation?.close()
+    }
+}
+
+/** Creates a controller for the native dialog target, owned by this component scope. */
+public fun <T> ComponentScope.nativeDialogController(target: DialogTarget): NativeDialogController<
+    T
+> = resource { NativeDialogController<T>(NativeControllerScope.Window(this), target) }
+
+/** Creates a controller for the native dialog target, owned by this component scope. */
+public fun <T> ApplicationScope.nativeDialogController(
+    target: DialogTarget
+): NativeDialogController<T> = resource {
+    NativeDialogController<T>(NativeControllerScope.Application(this), target)
+}

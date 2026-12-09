@@ -1,0 +1,361 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.surface.FocusOrigin
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.window.accessibility.*
+
+/** Ordered action bar with optional overflow content. */
+public class CommandBar public constructor(
+    private val props: Props<CommandBarProps>,
+    scope: ComponentScope
+) : Component(scope) {
+    private val themes = ThemeAccess(scope)
+    private val control = CommandBarControl(props, scope)
+    /** Starts the component's work when it is mounted. */
+    public override fun onMount() {
+        themes.mount(props.value.theme)
+    }
+    /**
+     * Describes the component's current view.
+     *
+     * @throws IllegalArgumentException If the resulting values do not meet the construction
+     *   requirements of [scoop.ui.component.DropdownMenuProps], [scoop.ui.component.MenuOptions].
+     */
+    public override fun render(): View {
+        val input = props.value
+        val theme = themes.read(input.theme)
+        val density = theme.tokens.typography.body.fontSize / 14.0
+        val handles = control.resolve()
+        val hasOverflow = control.hasOverflow()
+        val slots = Array<View>(input.primary.size) { index ->
+            val entry = input.primary[index]
+            val key = commandBarKey(entry)
+            when (entry) {
+                case Action(val action) ->
+                    component(
+                        CommandBarButtonProps(
+                            action,
+                            input,
+                            control,
+                            handles[index],
+                            theme,
+                            density
+                        ),
+                        { current, mount -> CommandBarButton(current, scope = mount) }, key
+                    )
+                case Separator(_) ->
+                    element(
+                        CommandBarSeparatorProps(theme.tokens.palette.border, density),
+                        { current, mount -> CommandBarSeparator(current, scope = mount) }, [], key
+                    )
+            }
+        }
+        val measurement = CommandBarStripMeasurement()
+        val group = element(
+            CommandBarGroupProps(input, control, handles, density, measurement),
+            { current, mount -> CommandBarGroup(current, scope = mount) },
+            [
+                element(
+                    CommandBarStripProps(input, density, measurement),
+                    { current, mount -> CommandBarStrip(current, scope = mount) }, slots
+                ),
+                component(
+                    DropdownMenuProps(
+                        control.open, control.menu(),
+                        MenuOptions(
+                            width = input.overflowWidth, enabled = input.enabled && hasOverflow,
+                            fonts = input.fonts, theme = input.theme
+                        ),
+                        trigger = Some(
+                            PopupTriggerSpec(
+                                ButtonContent
+                                    .Label(LabelProps(LabelText.Plain("…", None), input.fonts)),
+                                enabled = input.enabled && hasOverflow, variant = ButtonVariant
+                                    .Ghost,
+                                size = ButtonSize.IconSm, style = commandBarButtonStyle(
+                                    theme,
+                                    density
+                                ),
+                                focus = FocusOptions(handle = Some(control.moreFocus)),
+                                fonts = input.fonts,
+                                semantics = ComponentSemantics(
+                                    name = Some("More commands"), hidden = !hasOverflow
+                                )
+                            )
+                        ),
+                        alignment = OverlayAlignment.End,
+                        focus = OverlayFocusOptions(restoreTarget = Some(control.moreFocus)),
+                        onOpenChange = { value -> props.value.onOpenChange(value) },
+                        onCloseRequest = { reason -> props.value.onCloseRequest(reason) },
+                        onClosed = { reason -> props.value.onClosed(reason) }
+                    ),
+                    { current, mount -> DropdownMenu(current, scope = mount) }
+                )
+            ]
+        )
+        val visual = styleOverride {
+            glassSurface(
+                theme, SurfaceRole.Toolbar, theme.tokens.palette.background.background,
+                input.style
+            )
+        }
+            .then(input.style)
+        return semanticContent(
+            panelFrame(
+                element(
+                    CommandBarRootProps(input, density, measurement),
+                    { current, mount -> CommandBarRoot(current, scope = mount) },
+                    [input.content ?: row {}, group]
+                ), input.padding, visual
+            ),
+            SemanticRole.Toolbar, input.semantics.properties(enabled = input.enabled),
+            relations = input.semantics.relations, mergeLabels = false,
+            reference = input.semantics.reference
+        )
+    }
+}
+
+internal class CommandBarControl(
+    val props: Props<CommandBarProps>,
+    private val scope: ComponentScope
+) {
+    private val storage = ChoiceHandles()
+    private val localOpen = state(false)
+    private val shown = state<Array<ViewKey>?>(None)
+    private val overflow = state<Array<ViewKey>?>(None)
+    private var notified: Array<ViewKey> = []
+    val moreFocus = FocusHandle()
+    val open = binding(
+        { props.value.open?.value ?: localOpen.value },
+        { value ->
+            if (scope.isMounted && (!value || props.value.enabled))
+                when (props.value.open) {
+                    case Some(val target) -> target.value = value
+                    case None -> localOpen.value = value
+                }
+        }
+    )
+    fun resolve(): Array<FocusHandle> {
+        val primary = props.value.primary
+        return storage
+            .resolve(
+                Array<ViewKey>(primary.size) { index -> commandBarKey(primary[index]) },
+                Array<FocusOptions>(primary.size) { _ -> FocusOptions() }
+            )
+    }
+    fun visible(key: ViewKey): Boolean = when (shown.value) {
+        case None -> true
+
+        case Some(val keys) -> {
+            var found = false
+            for (entry in keys)
+                if (entry == key) found = true
+            found
+        }
+    }
+    fun hasOverflow(): Boolean = when (overflow.value) {
+        case Some(val keys) -> keys.size > 0L
+
+        case None -> {
+            var found = false
+            for (entry in props.value.primary)
+                when (entry) {
+                    case Action(val action) -> if (action.alwaysOverflow) found = true
+                    case Separator(_) -> {}
+                }
+            for (entry in props.value.secondary)
+                when (entry) {
+                    case Action(_) -> found = true
+                    case Separator(_) -> {}
+                }
+            found
+        }
+    }
+    fun invoke(key: ViewKey) {
+        if (scope.isMounted) invokeCommandBar(props.value, key)
+    }
+    fun checked(key: ViewKey): Binding<Boolean> = binding(
+        {
+            when (commandBarAction(props.value, key)) {
+                case Some(val action) -> action.checked?.value ?: false
+                case None -> false
+            }
+        },
+        { value -> if (scope.isMounted) invokeCommandBar(props.value, key, Some(value)) }
+    )
+    fun accept(input: CommandBarProps, plan: CommandBarPlan, handles: Array<FocusHandle>) {
+        if (!scope.isMounted || props.value !== input) return
+        val keys = plan.visibleKeys
+        for (index in 0L..<handles.size) {
+            var remains = false
+            for (key in keys)
+                if (key == commandBarKey(input.primary[index])) remains = true
+            if (!remains && handles[index].hasFocus && plan.overflow.size > 0L)
+                moreFocus.requestFocus(FocusOrigin.Programmatic)
+        }
+        when (shown.value) {
+            case Some(val previous) ->
+                if (!commandKeysEqual(previous, keys)) shown.value = Some(keys)
+            case None -> shown.value = Some(keys)
+        }
+        when (overflow.value) {
+            case Some(val previous) ->
+                if (!commandKeysEqual(previous, plan.overflowKeys))
+                    overflow.value = Some(plan.overflowKeys)
+            case None -> overflow.value = Some(plan.overflowKeys)
+        }
+        val changed = plan.actionKeys
+        if (!commandKeysEqual(notified, changed)) {
+            notified = changed
+            props.value.onOverflowChange(changed)
+        }
+    }
+    fun menu(): MenuContent {
+        val input = props.value
+        val entries = ArrayList<CommandBarEntry>()
+        when (overflow.value) {
+            case None -> {
+                for (entry in input.primary)
+                    when (entry) {
+                        case Action(val action) -> if (action.alwaysOverflow) entries.add(entry)
+                        case Separator(_) -> entries.add(entry)
+                    }
+                for (entry in input.secondary)
+                    entries.add(entry)
+            }
+
+            case Some(val keys) ->
+                for (key in keys)
+                    for (source in [input.primary, input.secondary])
+                        for (entry in source)
+                            if (commandBarKey(entry) == key) entries.add(entry)
+        }
+        val current = normalizeCommandEntries(entries.toArray())
+        return MenuContent(
+            Array<MenuEntry>(current.size) { index ->
+                when (current[index]) {
+                    case Separator(val key) -> MenuEntry.Separator(key)
+
+                    case Action(val action) -> {
+                        val key = action.key
+                        val item = MenuItemSpec(
+                            key, action.label, enabled = input.enabled && action.enabled,
+                            icon = action.icon
+                        )
+                        if (panelPresent(action.checked))
+                            MenuEntry.Checkbox(item, checked(key))
+                        else
+                            MenuEntry.Action(item, { invoke(key) })
+                    }
+                }
+            }
+        )
+    }
+}
+
+private class CommandBarButtonProps(
+    val action: CommandAction,
+    val input: CommandBarProps,
+    val control: CommandBarControl,
+    val focus: FocusHandle,
+    val theme: Theme,
+    val density: Double
+)
+
+private class CommandBarButton(
+    private val props: Props<CommandBarButtonProps>,
+    scope: ComponentScope
+) : Component(scope) {
+    public override fun render(): View {
+        val value = props.value
+        val action = value.action
+        val key = action.key
+        val content = ButtonContent
+            .Resolved { appearance ->
+                row {
+                    this.spacing = 6.0 * value.density
+                    this.alignment = CrossAlignment.Center
+                    when (action.icon) {
+                        case Some(val icon) -> this.add(icon)
+                        case None -> {}
+                    }
+                    if (value.input.showLabels || !panelPresent(action.icon))
+                        this
+                            .add(
+                                component(
+                                    LabelProps(
+                                        LabelText.Plain(action.label, None), value.input.fonts,
+                                        baseStyle = Some(appearance.text)
+                                    ),
+                                    { current, mount -> Label(current, scope = mount) }
+                                )
+                            )
+                }
+            }
+        val visible = value.control.visible(key)
+        val enabled = value.input.enabled && action.enabled && visible
+        val focus = FocusOptions(handle = Some(value.focus))
+        val semantics = ComponentSemantics(name = Some(action.label), hidden = !visible)
+        return if (panelPresent(action.checked))
+            component(
+                ToggleProps(
+                    content, value.control.checked(key), enabled = enabled,
+                    size = ToggleSize.Sm, style = commandBarButtonStyle(value.theme, value.density),
+                    theme = value.input.theme, focus = focus, semantics = semantics
+                ),
+                { current, mount -> Toggle(current, scope = mount) }
+            )
+        else
+            component(
+                ButtonProps(
+                    content, { props.value.control.invoke(key) }, enabled = enabled,
+                    style = commandBarButtonStyle(value.theme, value.density), theme = value
+                        .input
+                        .theme,
+                    focus = focus, variant = ButtonVariant.Ghost, size = ButtonSize.Sm,
+                    semantics = semantics
+                ),
+                { current, mount -> Button(current, scope = mount) }
+            )
+    }
+}
+
+internal fun commandBarButtonStyle(theme: Theme, density: Double): ButtonStyle = buttonStyle {
+    if (!theme.preferences.highContrast) {
+        val colors = theme.tokens.palette
+        states {
+            hovered {
+                background(Some(Paint(componentBackground(theme, colors.accent.background))))
+            }
+            pressed {
+                background(
+                    Some(
+                        Paint(
+                            componentBackground(
+                                theme,
+                                mixThemeColor(
+                                    colors.accent.background,
+                                    colors.background.foreground,
+                                    0.08
+                                )
+                            )
+                        )
+                    )
+                )
+            }
+        }
+    }
+    surface {
+        suggestedSize = Some(Size(0.0, 32.0 * density))
+        minimumSize = Some(Size(32.0 * density, 32.0 * density))
+        padding = Some(Insets(8.0 * density, 4.0 * density, 8.0 * density, 4.0 * density))
+        style = styleOverride {
+            border(None)
+            corners(Corners.all(4.0 * density))
+            boxShadows([])
+        }
+    }
+}

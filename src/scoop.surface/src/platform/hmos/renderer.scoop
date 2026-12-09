@@ -1,0 +1,309 @@
+package scoop.surface
+
+import scoop.graphics.*
+import scoop.graphics.native.RenderTarget
+import scoop.graphics.native.hmos.GLESContext
+import scoop.window.*
+import scoop.window.native.*
+
+internal fun createRendererHost(): RendererHost = HarmonyRendererHost()
+
+private class HarmonyRendererHost : RendererHost {
+    private var closed = false
+    private var context: GLESContext? = None
+    /** Creates a renderer bound to the window's native surface and lease. */
+    public override fun create(window: Window, proxy: ApplicationProxy): WindowRenderer {
+        if (closed) throw IllegalStateException(Some("renderer host is closed"))
+        @Unsafe
+        {
+            val lease = window.acquireNativeWindow()
+            try {
+                val view = when (lease.handle) {
+                    case HarmonyOS(val view) -> view
+                }
+                val device = context ?: GLESContext.create()
+                context = Some(device)
+                val renderer = HarmonyWindowRenderer(window, proxy, lease, device)
+                renderer.install(view)
+                return renderer
+            } catch (error: Throwable) {
+                lease.close()
+                throw error
+            }
+        }
+    }
+    /** Releases this attachment or native resource once; repeated calls have no effect. */
+    public override fun close() {
+        if (closed) return
+        closed = true
+        val failure = cleanupFailure(None) { context?.abandon() }
+        val closedFailure = cleanupFailure(failure) { context?.close() }
+        context = None
+        throwFailure(closedFailure)
+    }
+}
+
+private class HarmonyWindowRenderer(
+    private val window: Window,
+    private val proxy: ApplicationProxy,
+    private val lease: NativeWindowLease,
+    private val context: GLESContext
+) : WindowRenderer {
+    private var native: Ptr<Unit>? = None
+    private var callback: ForeignCallback<(Ptr<Unit>, Int) -> Int>? = None
+    private var metrics: WindowMetrics? = None
+    private var wanted = false
+
+    @Unsafe
+    fun install(view: Ptr<Unit>) {
+        val registration = foreignCallback<(Ptr<Unit>, Int) -> Int>(
+            { reason: Int -> notify(reason) },
+            0,
+            ForeignCallbackMode.Reusable
+        )
+        try {
+            native = Some(
+                hmosSurfaceCreate(
+                    view,
+                    context.display,
+                    context.configuration,
+                    registration.function,
+                    registration.context
+                ) ?:
+                    throw GraphicsException("create Harmony GLES window target")
+            )
+            callback = Some(registration)
+        } catch (error: Throwable) {
+            releaseForeignCallback(registration);
+            throw error
+        }
+    }
+    private fun notify(reason: Int): Int {
+        if (native == None) return 0
+        val accepted = proxy
+            .post { _ ->
+                if (native != None && (reason == 2 || wanted) && window.state == WindowState.Open)
+                    window.requestRedraw()
+            }
+        return if (accepted) 1 else 0
+    }
+    private fun checkCallback() {
+        @Unsafe
+        {
+            when (callback) {
+                case Some(val value) -> throwFailure(foreignCallbackFailure(value))
+                case None -> throw IllegalStateException(Some("window renderer is closed"))
+            }
+        }
+    }
+    private fun pointer(): Ptr<Unit> {
+        checkCallback()
+        return native ?: throw IllegalStateException(Some("window renderer is closed"))
+    }
+    /** Updates the renderer's backing dimensions and scale from the complete window metrics. */
+    public override fun configure(value: WindowMetrics) {
+        when (metrics) {
+            case Some(val previous) ->
+                if (previous.physicalSize != value.physicalSize) context.drain()
+            case None -> {}
+        }
+        @Unsafe
+        {
+            hmosResult(
+                hmosSurfaceConfigure(
+                    pointer(),
+                    value.physicalSize.width,
+                    value.physicalSize.height,
+                    value.scaleFactor
+                ),
+                "configure Harmony GLES window target"
+            )
+        }
+        metrics = Some(value)
+    }
+    /** Starts or stops native frame notifications according to required. */
+    public override fun setFrameDemand(required: Boolean) {
+        wanted = required
+        when (native) {
+            case Some(val value) ->
+                @Unsafe
+                {
+                    val drawable = window.state ==
+                        WindowState.Open &&
+                        window.isVisible &&
+                        !window.isOccluded
+                    hmosResult(
+                        hmosSurfaceDemand(value, required, drawable),
+                        "set Harmony frame demand"
+                    )
+                }
+
+            case None -> {
+                if (required) throw IllegalStateException(Some("window renderer is closed"))
+            }
+        }
+        if (required) checkCallback()
+    }
+    /** Acquires a drawable frame, or reports that no native frame is ready. */
+    public override fun acquire(): FrameAcquisition {
+        val configuration = metrics ?: return FrameAcquisition.Deferred
+        @Unsafe
+        {
+            if (hmosSurfaceNeedsDrain(pointer())) context.drain()
+            val result = hmosSurfaceAcquire(pointer())
+            if (result.status < 0) throw GraphicsException("acquire Harmony frame")
+            if (result.pointer == None) return FrameAcquisition.Deferred
+            val frame = result.pointer!!
+            try {
+                val target = context
+                    .target(
+                        hmosFrameSurface(frame),
+                        configuration.physicalSize.width,
+                        configuration.physicalSize.height,
+                        configuration.scaleFactor
+                    )
+                return FrameAcquisition.Ready(HarmonyFrame(window, frame, target, configuration))
+            } catch (error: Throwable) {
+                hmosFrameClose(frame);
+                throw error
+            }
+        }
+    }
+    /** Releases this attachment or native resource once; repeated calls have no effect. */
+    public override fun close() {
+        val previous = native
+        native = None
+        wanted = false
+        var failure: Throwable? = None
+        when (previous) {
+            case Some(val value) -> {
+                failure = cleanupFailure(failure) { context.drain() }
+                failure = cleanupFailure(failure) {
+                    @Unsafe
+                    {
+                        hmosResult(hmosSurfaceClose(value), "close Harmony surface")
+                    }
+                }
+            }
+
+            case None -> {}
+        }
+        @Unsafe
+        {
+            when (callback) {
+                case Some(val value) -> {
+                    callback = None
+                    failure = cleanupFailure(failure) {
+                        @Unsafe
+                        {
+                            throwFailure(foreignCallbackFailure(value))
+                        }
+                    }
+                    releaseForeignCallback(value)
+                }
+
+                case None -> {}
+            }
+        }
+        lease.close()
+        throwFailure(failure)
+    }
+}
+
+private class HarmonyFrame(
+    private val window: Window,
+    private val native: Ptr<Unit>,
+    private val target: RenderTarget,
+    private val configuration: WindowMetrics
+) : RenderFrame {
+    private var submitted = false
+    private var closed = false
+    private fun checkOpen() {
+        if (closed || submitted) throw IllegalStateException(Some("frame has ended"))
+    }
+    /**
+     * Runs block with the canvas for this acquired frame.
+     *
+     * @throws Throwable If block throws.
+     */
+    public override fun draw(block: (Canvas) -> Unit) {
+        checkOpen();
+        target.draw(block)
+    }
+    /** Submits the acquired frame to the native presentation surface. */
+    public override fun submit(): Boolean {
+        checkOpen()
+        if (window.state != WindowState.Open || window.metrics != Some(configuration)) return false
+        @Unsafe
+        {
+            val current = hmosFrameCurrent(native)
+            if (current < 0) throw GraphicsException("check Harmony frame configuration")
+            if (current == 0) return false
+        }
+        target.submit()
+        window.prePresentNotify()
+        @Unsafe
+        {
+            val result = hmosFramePresent(native)
+            if (result < 0) throw GraphicsException("present Harmony frame")
+            submitted = true
+            return result == 1
+        }
+    }
+    /** Releases this attachment or native resource once; repeated calls have no effect. */
+    public override fun close() {
+        if (closed) return
+        closed = true
+        var failure: Throwable? = None
+        if (!submitted) failure = cleanupFailure(failure) { target.abort() }
+        failure = cleanupFailure(failure) { target.close() }
+        @Unsafe
+        {
+            hmosFrameClose(native)
+        }
+        throwFailure(failure)
+    }
+}
+
+private fun hmosResult(result: Int, operation: String) {
+    if (result != 1) throw GraphicsException(operation)
+}
+
+@CLayout
+private struct HarmonyAcquiredFrame(val pointer: Ptr<Unit>?, val status: Int)
+
+@Extern(name = "scoop_surface_hmos_create")
+private fun hmosSurfaceCreate(
+    view: Ptr<Unit>,
+    display: Ptr<Unit>,
+    config: Ptr<Unit>,
+    callback: FunPtr<(Ptr<Unit>, Int) -> Int>,
+    data: Ptr<Unit>
+): Ptr<Unit>?
+
+@Extern(name = "scoop_surface_hmos_configure")
+private fun hmosSurfaceConfigure(surface: Ptr<Unit>, width: Int, height: Int, scale: Double): Int
+
+@Extern(name = "scoop_surface_hmos_demand")
+private fun hmosSurfaceDemand(surface: Ptr<Unit>, required: Boolean, drawable: Boolean): Int
+
+@Extern(name = "scoop_surface_hmos_acquire")
+private fun hmosSurfaceAcquire(surface: Ptr<Unit>): HarmonyAcquiredFrame
+
+@Extern(name = "scoop_surface_hmos_close")
+private fun hmosSurfaceClose(surface: Ptr<Unit>): Int
+
+@Extern(name = "scoop_surface_hmos_frame_surface")
+private fun hmosFrameSurface(frame: Ptr<Unit>): Ptr<Unit>
+
+@Extern(name = "scoop_surface_hmos_frame_current")
+private fun hmosFrameCurrent(frame: Ptr<Unit>): Int
+
+@Extern(name = "scoop_surface_hmos_present")
+private fun hmosFramePresent(frame: Ptr<Unit>): Int
+
+@Extern(name = "scoop_surface_hmos_frame_close")
+private fun hmosFrameClose(frame: Ptr<Unit>)
+
+@Extern(name = "scoop_surface_hmos_needs_drain")
+private fun hmosSurfaceNeedsDrain(surface: Ptr<Unit>): Boolean

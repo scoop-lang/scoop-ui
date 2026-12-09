@@ -1,0 +1,296 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.window.*
+import scoop.window.accessibility.*
+
+internal class ResizableHandle(
+    private val props: Props<ResizablePanelInput>,
+    scope: ComponentScope
+) : Element<Unit>(scope) {
+    private var area: InputArea? = None
+    private var focus: FocusTarget? = None
+    private var drag: Drag? = None
+    private var painters: ThemePainterCache? = None
+    private var grip: StylePainter? = None
+    private var ownsCursor = false
+    private val semantics = createComponentSemantics(scope, SemanticRole.Separator)
+    private fun enabled(): Boolean = props.value.hasHandle &&
+        props.value.root.props.enabled &&
+        resizableHandle(props.value.root.props, props.value.index).enabled
+    private fun options(): DragOptions = DragOptions(
+        if (props.value.root.props.orientation == Orientation.Horizontal)
+            DragAxis.Horizontal
+        else
+            DragAxis.Vertical,
+        threshold = props.value.root.props.dragThreshold,
+        enabled = enabled()
+    )
+    public override fun onMount() {
+        area = Some(scope.createArea(focusable = true) { context, event -> notify(context, event) })
+        focus = Some(
+            scope
+                .focusTarget(
+                    area!!,
+                    resizableHandle(props.value.root.props, props.value.index).focus
+                )
+        )
+        semantics?.bindFocus(focus)
+        painters = Some(scope.resource { ThemePainterCache() })
+        grip = Some(scope.resource { StylePainter() })
+        drag = Some(
+            scope
+                .drag(
+                    area!!,
+                    options(),
+                    { _ -> props.value.root.owner.control!!.available(props.value.index) },
+                    { event -> receiveDrag(event) }
+                )
+        )
+        scope
+            .resource {
+                area!!
+                    .scope
+                    .addDefaultAction { context, event ->
+                        when (event) {
+                            case Keyboard(val key) -> {
+                                if (area!!.isFocusActive)
+                                    props
+                                        .value
+                                        .root
+                                        .owner
+                                        .control!!
+                                        .key(props.value.index, context, key)
+                            }
+
+                            case Pointer(
+                                InputPointerEvent.Button(
+                                    _,
+                                    MouseButton.Left,
+                                    ElementState.Pressed,
+                                    _
+                                )
+                            ) -> {
+                                if (enabled()) focus!!.handle.requestFocus(FocusOrigin.Pointer)
+                            }
+
+                            else -> {}
+                        }
+                    }
+            }
+    }
+    private fun receiveDrag(event: DragEvent) {
+        props.value.root.owner.control!!.handle(props.value.index, drag!!, focus!!, event)
+        if (scope.isMounted) {
+            refreshCursor()
+            scope.requestFrame()
+        }
+    }
+    private fun notify(context: RoutedEventContext, event: InputEvent) {
+        if (context.phase != RoutedPhase.Notification || !scope.isMounted) return
+        when (event) {
+            case FocusChanged(false) -> props.value.root.owner.control!!.lostFocus(props.value.key)
+            else -> {}
+        }
+        if (!scope.isMounted) return
+        refreshCursor()
+        scope.requestFrame()
+    }
+    private fun refreshCursor() {
+        val active = enabled() && (area!!.scope.isHovered || (drag?.isDragging ?: false))
+        if (active) {
+            resizeCursor?.invoke(scope.nativeWindow, Some(props.value.root.props.orientation))
+            ownsCursor = true
+        } else if (ownsCursor) {
+            resizeCursor?.invoke(scope.nativeWindow, None)
+            ownsCursor = false
+        }
+    }
+    public override fun update(): UiInvalidation {
+        val input = props.value
+        focus!!.options = resizableHandle(input.root.props, input.index).focus
+        if (!scope.isMounted) return UiInvalidation.Layout
+        area!!.scope.enabled = enabled()
+        if (!scope.isMounted) return UiInvalidation.Layout
+        drag!!
+            .update(
+                options(),
+                { _ -> props.value.root.owner.control!!.available(props.value.index) },
+                { event -> receiveDrag(event) }
+            )
+        if (!scope.isMounted) return UiInvalidation.Layout
+        painters!!.get(input.root.theme)
+        val options = resizableHandle(input.root.props, input.index).semantics
+        val control = input.root.owner.control!!
+        semantics?.bindReference(options.reference)
+        semantics
+            ?.update(
+                options
+                    .properties(enabled = enabled(), range = control.range(input.index))
+                    .copy {
+                        orientation = Some(
+                            if (input.root.props.orientation == Orientation.Horizontal)
+                                SemanticOrientation.Horizontal
+                            else
+                                SemanticOrientation.Vertical
+                        )
+                        if (name == None && options.relations.labelledBy.size == 0L)
+                            name = Some("Resize panels")
+                    },
+                SemanticActions(
+                    setNumber = Some { value ->
+                        props
+                            .value
+                            .root
+                            .owner
+                            .control!!
+                            .setNumber(
+                                props.value.index,
+                                value
+                            )
+                    },
+                    increment = Some {
+                        props
+                            .value
+                            .root
+                            .owner
+                            .control!!
+                            .adjust(
+                                props.value.index,
+                                ResizableKey.Step(1.0)
+                            )
+                    },
+                    decrement = Some {
+                        props
+                            .value
+                            .root
+                            .owner
+                            .control!!
+                            .adjust(
+                                props.value.index,
+                                ResizableKey.Step(-1.0)
+                            )
+                    },
+                    invoke = if (input.root.props.panels[input.index].collapsible ||
+                        input.root.props.panels[input.index + 1L].collapsible
+                    )
+                        Some {
+                            props
+                                .value
+                                .root
+                                .owner
+                                .control!!
+                                .adjust(
+                                    props.value.index,
+                                    ResizableKey.Toggle
+                                )
+                        }
+                    else
+                        None
+                ),
+                options.relations
+            )
+        refreshCursor()
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val input = props.value
+        val theme = input.root.theme
+        val density = theme.tokens.typography.body.fontSize / 14.0
+        val size = constraints.constrain(Size(density, density))
+        return LayoutResult(LayoutMetrics(size), Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        when (semantics) {
+            case Some(val handle) ->
+                context
+                    .semantics(
+                        handle,
+                        Rect(0.0, 0.0, context.size.width, context.size.height)
+                    );
+            case None -> {}
+        }
+        val input = props.value
+        val theme = input.root.theme
+        val density = theme.tokens.typography.body.fontSize / 14.0
+        val size = context.size
+        val visual = SurfaceVisual(
+            SurfaceKind.Plain,
+            InteractionVisual(
+                enabled(),
+                area!!.scope.isHovered,
+                drag!!.isDragging,
+                area!!.isFocusVisible,
+                focused = area!!.isFocusActive
+            )
+        )
+        val local = styleOverride {
+            background(Some(Paint(theme.tokens.palette.border)))
+            border(None);
+            corners(Corners.all(0.0))
+        }
+            .then(resizableHandle(input.root.props, input.index).style)
+        val geometry = theme
+            .surfaceGeometry(
+                Rect(0.0, 0.0, size.width, size.height),
+                visual,
+                surfaceOptions {
+                    style = local;
+                    padding = Some(Insets());
+                    focus = Some(OutlineStyle(theme.tokens.palette.ring, density, density))
+                },
+                context.layoutDirection
+            )
+
+        val horizontal = input.root.props.orientation == Orientation.Horizontal
+        val shape = geometry
+        context.draw { paint -> painters!!.get(theme).drawSurface(paint.canvas, shape, visual) }
+        if (resizableHandle(input.root.props, input.index).withHandle ?: input.root.props.withHandle
+        ) {
+            val size = resizableSize(4.0 * density, 24.0 * density, horizontal)
+            grip!!
+                .scene(
+                    context,
+                    Rect(
+                        (context.size.width - size.width) / 2.0,
+                        (context.size.height - size.height) / 2.0,
+                        size.width,
+                        size.height
+                    ),
+                    style {
+                        background = Some(Paint(theme.tokens.palette.border));
+                        corners = Corners.all(8.0 * density)
+                    }
+                ) { _ -> }
+        }
+        val hitWidth = resizableHandle(input.root.props, input.index).hitWidth * density
+        if (context.size.width > 0.0 && context.size.height > 0.0)
+            context
+                .place(
+                    area!!,
+                    if (horizontal)
+                        Rect(
+                            (context.size.width - hitWidth) / 2.0,
+                            0.0,
+                            hitWidth,
+                            context.size.height
+                        )
+                    else
+                        Rect(
+                            0.0,
+                            (context.size.height - hitWidth) / 2.0,
+                            context.size.width,
+                            hitWidth
+                        )
+                )
+    }
+    public override fun onUnmount() {
+        props.value.root.owner.control!!.lostFocus(props.value.key)
+        if (ownsCursor && scope.isMounted) resizeCursor?.invoke(scope.nativeWindow, None)
+    }
+}

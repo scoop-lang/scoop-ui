@@ -1,0 +1,368 @@
+package scoop.ui.component
+
+import scoop.datetime.LocalTime
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.math.round
+import scoop.math.abs
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.FrameSubmission
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.style.*
+
+internal fun timeWheelValues(
+    options: TimePickerOptions,
+    part: TimePickerPart,
+    initial: LocalTime
+): Array<Int> {
+    if (part == TimePickerPart.Period) return [0, 1]
+    val original = when (part) {
+        case Hour -> timeHour(initial, options.clock)
+        case Minute -> initial.minute
+        case Second -> initial.second
+        case Period -> 0
+    }
+    val start = if (part == TimePickerPart.Hour && options.clock == TimePickerClock.Hour12) 1 else 0
+    val end = if (part == TimePickerPart.Hour) {
+        if (options.clock == TimePickerClock.Hour12) 13 else 24
+    } else
+        60
+    val increment = when (part) {
+        case Minute -> options.minuteIncrement
+        case Second -> options.secondIncrement
+        else -> 1
+    }
+    val values = ArrayList<Int>()
+    for (value in start..<end)
+        if (value % increment == 0 || value == original) values.add(value)
+    return values.toArray()
+}
+
+internal fun timeWheelData(
+    choices: Array<Int>,
+    looping: Boolean,
+    label: (Int) -> String
+): CollectionData<Int> = CollectionData(
+    Array<CollectionItem<Int>>(choices.size * (if (looping) 3L else 1L) + 8L) { index ->
+        val enabled = looping || (index >= 4L && index < choices.size + 4L)
+        val raw = (index - 4L) % choices.size
+        val position = if (raw < 0L) raw + choices.size else raw
+        val value = choices[position]
+        CollectionItem(ViewKey.Number(index), if (enabled) label(value) else "", value, enabled)
+    }
+)
+
+internal fun timeWheelSlot(count: Long, current: Long, position: Double?): Long {
+    val copy = when (position) {
+        case Some(val value) -> round((value - current.toDouble()) / count.toDouble()).toLong()
+        case None -> 1L
+    }
+    return current + count * if (copy < 0L) 0L else if (copy > 2L) 2L else copy
+}
+
+private class TimeWheelProps(
+    val control: TimePickerControl,
+    val part: TimePickerPart,
+    val name: String,
+    val choices: Array<Int>,
+    val width: Double
+)
+
+internal fun timePartWheel(
+    control: TimePickerControl,
+    part: TimePickerPart,
+    name: String,
+    width: Double
+): View = component(
+    TimeWheelProps(
+        control,
+        part,
+        name,
+        timeWheelValues(control.props.value.state.options, part, control.opening.value),
+        width
+    ),
+    { current, mount -> TimeWheel(current, mount) }, ViewKey
+        .Number(
+            control.wheelSession.value *
+                4L +
+                when (part) {
+                    case Hour -> 0L;
+                    case Minute -> 1L;
+                    case Second -> 2L;
+                    case Period -> 3L
+                }
+        )
+)
+
+private class TimeWheel(private val props: Props<TimeWheelProps>, scope: ComponentScope) :
+    Component(scope) {
+    private val themes = ThemeAccess(scope)
+    private val scroll = ScrollState()
+    private val handle = VirtualListHandle()
+    private var focusQueued = false
+    private var presentedHeight = 40.0
+    private val presentation = scope.createDeadline { presented(presentedHeight) }
+    private var cell = 40.0
+    private var alignment: Double? = None
+    private var alignmentRevision = 0UL
+    private var cachedChoices: Array<Int> = []
+    private var cached: CollectionData<Int>? = None
+    private var cachedModel: TimePickerState? = None
+    private val snap = scope.createDeadline { align(true) }
+    private val selection = CollectionState(
+        CollectionValue(data()),
+        Some(
+            binding<CollectionValue<Int>>(
+                { currentValue() }, { next ->
+                    if (next.selected.size == 1L) {
+                        val item = next.data.item(next.selected[0L])
+                        when (item) {
+                            case Some(val value) -> choose(value.value, true);
+                            case None -> {}
+                        }
+                    }
+                }
+            )
+        )
+    )
+    init {
+        scope
+            .resource {
+                scroll
+                    .observeIntent { event ->
+                        when (event) {
+                            case User(_) -> alignment = None
+                            else -> {}
+                        }
+                    }
+            }
+    }
+    private fun data(): CollectionData<Int> {
+        val choices = props.value.choices
+        var same = cachedChoices.size ==
+            choices.size &&
+            when (cachedModel) {
+                case Some(val value) -> value === props.value.control.props.value.state
+                case None -> false
+            }
+        if (same)
+            for (index in 0L..<choices.size)
+                if (cachedChoices[index] != choices[index]) same = false
+        if (same)
+            when (cached) {
+                case Some(val value) -> return value;
+                case None -> {}
+            }
+        val value = timeWheelData(choices, props.value.part != TimePickerPart.Period) { label(it) }
+        cachedChoices = choices
+        cached = Some(value)
+        cachedModel = Some(props.value.control.props.value.state)
+        return value
+    }
+    private fun label(value: Int): String {
+        val input = props.value
+        val options = input.control.props.value.state.options
+        return if (input.part == TimePickerPart.Period) {
+            if (value == 0) options.am else options.pm
+        } else
+            timeDigits(value)
+    }
+    private fun index(): Long {
+        val current = timePartValue(props.value.control, props.value.part)
+        val choices = props.value.choices
+        for (index in 0L..<choices.size)
+            if (choices[index] == current) return index
+        return 0L
+    }
+    private fun currentValue(): CollectionValue<Int> = CollectionValue(
+        data(),
+        [ViewKey.Number(slot() + 4L)]
+    )
+    private fun slot(): Long = if (props.value.part == TimePickerPart.Period)
+        index()
+    else
+        timeWheelSlot(
+            props.value.choices.size, index(),
+            if (scroll.hasSnapshot) Some(scroll.offset.y / cell) else None
+        )
+    public override fun onMount() {
+        themes.mount(props.value.control.props.value.theme)
+        cell = 40.0 *
+            themes.read(props.value.control.props.value.theme).tokens.typography.body.fontSize /
+            14.0
+        align()
+    }
+    private fun choose(value: Int, center: Boolean) {
+        val input = props.value
+        setTimePart(input.control, input.part, Some(value.toLong()))
+        if (center) align()
+    }
+    private fun align(waitForMotion: Boolean = false) {
+        snap.cancel()
+        val input = props.value.control
+        if (!scope.isMounted || !input.open.value || !input.props.value.mutable) return
+        val activity = scope.input.activity
+        if (waitForMotion && (scroll.isAnimating || activity.hasScrollRoute || activity.hasContact)
+        ) {
+            snap.schedule(MonotonicTimeSource.now() + Duration.milliseconds(120L))
+            return
+        }
+        val current = slot()
+        val centered = if (waitForMotion && props.value.part != TimePickerPart.Period)
+            props.value.choices.size + index()
+        else
+            current
+        if (centered != current && scope.input.activity.hasFocus)
+            handle.focusItem(ViewKey.Number(centered + 4L))
+        val target = centered.toDouble() * cell
+        if (!scroll.hasSnapshot || abs(scroll.offset.y - target) > 0.001 || scroll.isAnimating) {
+            alignment = Some(target)
+            scroll.scrollTo(Point(0.0, target))
+            alignmentRevision = scroll.requestRevision
+        } else
+            alignment = None
+    }
+    private fun queuePresented(height: Double) {
+        if (!scope.isMounted) return
+        presentedHeight = height
+        presentation.schedule(MonotonicTimeSource.now())
+    }
+    private fun presented(height: Double) {
+        val input = props.value
+        if (!scope.isMounted || !input.control.open.value || !input.control.props.value.mutable) {
+            snap.cancel();
+            return
+        }
+        if (cell != height) {
+            cell = height;
+            align();
+            return
+        }
+        if (!scroll.hasSnapshot) return
+        when (alignment) {
+            case Some(val target) -> {
+                // Lazy focus registers a newer reveal after selection; finish focus before centering.
+                if (handle.isPending) return
+                if (abs(scroll.offset.y - target) > 0.001) {
+                    if (scroll.requestRevision != alignmentRevision) {
+                        scroll.scrollTo(Point(0.0, target))
+                        alignmentRevision = scroll.requestRevision
+                    }
+                    return
+                }
+                alignment = None
+            }
+
+            case None -> {}
+        }
+        val nearest = round(scroll.offset.y / cell).toLong()
+        val looping = input.part != TimePickerPart.Period
+        val last = input.choices.size * (if (looping) 3L else 1L) - 1L
+        val selected = if (nearest < 0L) 0L else if (nearest > last) last else nearest
+        val value = input.choices[selected % input.choices.size]
+        if (timePartValue(input.control, input.part) != value) choose(value, false)
+        if (!focusQueued && input.part == TimePickerPart.Hour) {
+            focusQueued = true
+            handle.focusItem(ViewKey.Number(slot() + 4L))
+        }
+        if (abs(scroll.offset.y - selected.toDouble() * cell) >
+            0.001 ||
+            (looping && (selected < input.choices.size || selected >= input.choices.size * 2L))
+        )
+            snap.schedule(MonotonicTimeSource.now() + Duration.milliseconds(120L))
+        else
+            snap.cancel()
+    }
+    public override fun render(): View {
+        val input = props.value
+        val current = input.control.props.value
+        val theme = themes.read(current.theme)
+        val density = theme.tokens.typography.body.fontSize / 14.0
+        val height = 40.0 * density
+        val scroll = this.scroll
+        val handle = this.handle
+        val body = listView(selection) {
+            this.height = Some(9.0 * height)
+            this.itemHeight = 40.0
+            this.width = Some(input.width * density)
+            this.scroll = Some(scroll)
+            this.handle = Some(handle)
+            this.scrollbars = ScrollbarVisibility.Hidden
+            this.theme = current.theme
+            this.enabled = current.mutable
+            this.fonts = current.fonts
+            this.padding = Insets()
+            this.selectionIndicators = false
+            this.itemFocus = Some(OutlineStyle(Color.Transparent, 0.0, 0.0))
+            this
+                .itemStyle {
+                    background(None);
+                    border(None);
+                    corners(Corners.all(0.0))
+                }
+            this.selectedStyle { background(None) }
+            this.itemContent = Some { item, selected ->
+                component(
+                    LabelProps(
+                        LabelText.Plain(item.label, None), current.fonts,
+                        Some(
+                            paragraphStyle {
+                                alignment = TextAlignment.Center;
+                                maxLines = Some(1L)
+                            }
+                        ),
+                        baseStyle = Some(
+                            theme
+                                .tokens
+                                .typography
+                                .body
+                                .copy {
+                                    color = if (selected)
+                                        theme.tokens.palette.primary.foreground
+                                    else
+                                        theme.tokens.palette.background.foreground
+                                }
+                        )
+                    ),
+                    { value, mount -> Label(value, mount) }
+                )
+            }
+            this.semantics = ComponentSemantics(name = Some(input.name))
+            this.onItemInvoked = { _ ->
+                input.control.apply();
+                Unit
+            }
+        }
+        return element(
+            TimeWheelDrawing({ queuePresented(height) }),
+            { value, mount -> TimeWheelInk(value, mount) }, [body]
+        )
+    }
+    public override fun onUnmount() {
+        snap.cancel()
+        presentation.cancel()
+    }
+}
+
+private class TimeWheelDrawing(val accepted: () -> Unit)
+
+private class TimeWheelInk(private val props: Props<TimeWheelDrawing>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun update(): UiInvalidation = UiInvalidation.Layout
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        val accepted = props.value.accepted
+        context.children()
+        context
+            .onFrameComplete { result ->
+                if (result.submission == FrameSubmission.Accepted && scope.isMounted) accepted()
+            }
+    }
+}

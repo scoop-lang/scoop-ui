@@ -1,0 +1,216 @@
+package scoop.ui
+
+import scoop.surface.*
+import scoop.window.*
+
+/** Composes member navigation with the existing routed defaults. */
+public class KeyNavigation internal constructor(
+    internal val node: MountedNode,
+    initial: NavigationOptions
+) : Closeable {
+    private val input = node.scope.input
+    private var current = initial
+    private var closed = false
+    private var registration: Closeable? = None
+
+    init {
+        validate(initial)
+        bind()
+        registration = Some(input.addDefaultAction { context, event -> navigate(context, event) })
+    }
+
+    internal val active: Boolean
+        get() = !closed && node.active && node.root.isOpen && !input.isClosed
+    /** Whether this resource has been closed. */
+    public val isClosed: Boolean
+        get() {
+            node.root.checkThread()
+            return closed || input.isClosed
+        }
+    /**
+     * Behavior and appearance settings for this component.
+     *
+     * @throws IllegalStateException If key navigation is no longer mounted.
+     * @throws IllegalArgumentException If handles repeat, grid cells repeat, a handle belongs to
+     *   another active group, or preferredTab is absent from the items.
+     */
+    public var options: NavigationOptions
+        get() {
+            node.root.checkThread()
+            return current
+        }
+        set(value) {
+            node.root.checkThread()
+            checkFocusMutation()
+            if (!active) throw IllegalStateException(Some("key navigation is no longer mounted"))
+            validate(value)
+            unbind()
+            current = value
+            bind()
+        }
+
+    internal fun checkMember(member: MountedNode) {
+        if (active)
+            requireUi(withinFocusScope(member, node), "navigation member belongs to another scope")
+    }
+    private fun validate(value: NavigationOptions) {
+        var preferredFound = false
+        for (index in 0L..<value.items.size) {
+            val item = value.items[index]
+            when (value.preferredTab) {
+                case Some(val handle) -> if (handle === item.handle) preferredFound = true
+                case None -> preferredFound = true
+            }
+            item.handle.checkThread()
+            when (item.handle.navigation) {
+                case Some(val group) ->
+                    requireUi(
+                        group === this || !group.active,
+                        "focus handle already belongs to a navigation group"
+                    )
+                case None -> {}
+            }
+            when (item.handle.target) {
+                case Some(val target) -> if (target.active) checkMember(target.node)
+                case None -> {}
+            }
+            for (previous in 0L..<index) {
+                val other = value.items[previous]
+                requireUi(other.handle !== item.handle, "duplicate navigation handle")
+                requireUi(
+                    value.layout !=
+                        NavigationLayout.Grid ||
+                        other.row !=
+                        item.row ||
+                        other.column !=
+                        item.column,
+                    "duplicate navigation grid position"
+                )
+            }
+        }
+        when (value.preferredTab) {
+            case Some(_) ->
+                requireUi(
+                    preferredFound,
+                    "preferred Tab handle is not a navigation member"
+                )
+            case None -> {}
+        }
+    }
+    private fun bind() {
+        for (item in current.items)
+            item.handle.navigation = Some(this)
+    }
+    private fun unbind() {
+        for (item in current.items) {
+            when (item.handle.navigation) {
+                case Some(val group) -> if (group === this) item.handle.navigation = None
+                case None -> {}
+            }
+        }
+    }
+
+    internal fun acceptsTab(target: FocusTarget): Boolean {
+        if (!active || !current.roving || !input.isEnabledInHierarchy) return true
+        val member = preferredTab() ?: return false
+        return member === target
+    }
+    private fun preferredTab(): FocusTarget? {
+        var first: FocusTarget? = None
+        var recent: FocusTarget? = None
+        var distance: ULong? = None
+        val now = node.root.surface.focusRevision
+        for (item in current.items) {
+            val target = item.handle.target ?: continue
+            if (!target.tabCandidate) continue
+            if (target.area.hasFocus) return Some(target)
+            when (first) {
+                case None -> first = Some(target)
+                case Some(_) -> {}
+            }
+            when (target.area.focusRevision) {
+                case Some(val revision) -> {
+                    val age = now - revision
+                    val newer = when (distance) {
+                        case Some(val previous) -> age < previous
+                        case None -> true
+                    }
+                    if (newer) {
+                        recent = Some(target)
+                        distance = Some(age)
+                    }
+                }
+
+                case None -> {}
+            }
+        }
+        when (current.preferredTab) {
+            case Some(val handle) ->
+                when (handle.target) {
+                    case Some(val target) -> if (target.tabCandidate) return Some(target)
+                    case None -> {}
+                }
+            case None -> {}
+        }
+        return when (recent) {
+            case Some(_) -> recent
+            case None -> first
+        }
+    }
+    private fun member(index: Long): FocusTarget? {
+        val target = current.items[index].handle.target ?: return None
+        return if (target.reachable) Some(target) else None
+    }
+    private fun focusedIndex(): Long? {
+        for (index in 0L..<current.items.size) {
+            when (current.items[index].handle.target) {
+                case Some(val target) ->
+                    if (target.active && target.area.hasFocus) return Some(index)
+                case None -> {}
+            }
+        }
+        return None
+    }
+    private fun navigate(context: RoutedEventContext, event: InputEvent) {
+        if (!active || !input.isEnabledInHierarchy) return
+        val key = when (event) {
+            case Keyboard(val value) -> value
+            else -> return
+        }
+        if (!navigationKeyAllowed(key)) return
+        val step = navigationStep(current, key.logicalKey, node.layoutDirection) ?: return
+        val index = focusedIndex() ?: return
+        val next = navigationDestination(current.items, index, step, current.loop) { candidate ->
+            when (member(candidate)) {
+                case Some(_) -> true
+                case None -> false
+            }
+        }
+        context.consume()
+        when (next) {
+            case Some(val position) -> {
+                val target = member(position) ?: return
+                val callback = current.onNavigate
+                if (target.handle.requestFocus(FocusOrigin.Keyboard) && active)
+                    callback(target.handle)
+            }
+
+            case None -> {}
+        }
+    }
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the resource's owning thread.
+     */
+    public override fun close() {
+        node.root.checkThread()
+        checkFocusMutation()
+        if (closed) return
+        closed = true
+        unbind()
+        registration?.close()
+        registration = None
+        node.navigation = None
+    }
+}

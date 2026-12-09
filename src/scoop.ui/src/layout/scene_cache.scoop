@@ -1,0 +1,131 @@
+package scoop.ui
+
+import scoop.graphics.*
+import scoop.surface.FrameContext
+import scoop.surface.InputArea
+import scoop.platform.time.MonotonicInstant
+
+/** An explicit revision of a cache boundary, without a global identity table. */
+internal class SceneEpoch
+
+/** Only value geometry and owned drawing records may outlive a scene callback. */
+internal enum SceneCommand {
+    Concat(Transform), Clip(Rect), PathClip(Path), Save, SaveLayer(Double, BlendMode),
+    SaveBackdropLayer(Double, Rect?), Restore,
+    Place(InputArea, Rect), Anchor(LayoutAnchor, Rect), Semantics(SemanticsHandle, Rect),
+    Children(Array<Long>?, Array<SceneEpoch>), Drawing(CachedPaintLayer), RetainedDrawing(
+        Drawing
+    ), Scope(Array<SceneCommand>)
+}
+
+/** Replays local operations into this frame; it never stores submitted input geometry. */
+internal class CachedScene(
+    private val version: Long,
+    private val epochs: Array<SceneEpoch>,
+    private val commands: Array<SceneCommand>,
+    private val layers: Array<CachedPaintLayer>,
+    private val paths: Array<Path>,
+    private val retained: CachedSceneDrawings?,
+    private val paintKeys: ArrayList<PaintKey>,
+    private val presentedChildren: Boolean
+) {
+    val preservesCanvas = preservesSceneCanvas(commands)
+    fun matches(
+        node: MountedNode,
+        current: Array<SceneEpoch>,
+        canvas: Canvas,
+        time: MonotonicInstant
+    ): Boolean {
+        if (version != node.sceneVersion || epochs.size != current.size) return false
+        for (index in 0L..<epochs.size)
+            if (epochs[index] !== current[index]) return false
+        for (layer in layers)
+            if (!layer.compatible(canvas) || !layer.current(Some(time))) return false
+        for (path in paths)
+            if (path.isClosed) return false
+        when (retained) {
+            case Some(val drawings) -> if (!drawings.matches(canvas)) return false
+            case None -> {}
+        }
+        return true
+    }
+    fun replay(
+        layout: NodeLayout,
+        frame: FrameContext,
+        overlay: OverlayLayout?,
+        scrollPath: Array<ScrollReveal>,
+        paintCache: PaintCachePolicy
+    ) {
+        replayCommands(commands, layout, frame, overlay, scrollPath, paintCache)
+        val node = layout.node
+        if (node.active && node.root.isOpen) {
+            if (!presentedChildren)
+                layout.presentChildren(frame, overlay, scrollPath, paintCache, epochs, None)
+            node.paintLayers.retain(paintKeys)
+        }
+    }
+}
+
+/** Local transforms and clips need a separate borrow; child and nested scopes isolate themselves. */
+private fun preservesSceneCanvas(commands: Array<SceneCommand>): Boolean {
+    for (command in commands)
+        when (command) {
+            case Children(_, _) -> {}
+            case Scope(_) -> {}
+            case Place(_, _) -> {}
+            case Anchor(_, _) -> {}
+            case Semantics(_, _) -> {}
+            case Drawing(_) -> {}
+            case RetainedDrawing(_) -> {}
+            else -> return false
+        }
+    return true
+}
+
+/** The recorder has already validated the child order and the balanced borrowing scopes. */
+private fun replayCommands(
+    commands: Array<SceneCommand>,
+    layout: NodeLayout,
+    frame: FrameContext,
+    overlay: OverlayLayout?,
+    scrollPath: Array<ScrollReveal>,
+    paintCache: PaintCachePolicy
+) {
+    val node = layout.node
+    val canvas = frame.canvas
+    for (command in commands)
+        when (command) {
+            case Concat(val value) -> canvas.concat(value)
+            case Clip(val value) -> canvas.clipRect(value)
+            case PathClip(val value) -> canvas.clipPath(value)
+            case Save -> canvas.save()
+            case SaveLayer(val opacity, val blend) -> canvas.saveLayer(opacity, blendMode = blend)
+            case SaveBackdropLayer(val opacity, val bounds) ->
+                canvas.saveBackdropLayer(opacity, bounds = bounds)
+            case Restore -> canvas.restore()
+
+            case Place(val area, val rect) -> {
+                frame.place(area, rect)
+                node.root.focus.place(area, scrollPath)
+            }
+
+            case Anchor(val handle, val rect) ->
+                handle.capture(node, node.root.overlays.frame, canvas, rect)
+
+            case Semantics(val handle, val rect) -> {
+                // The recorded mount and handle owners are immutable; retain the live-resource check.
+                handle.checkOpen()
+                handle.controller.capture(handle, canvas, rect, scrollPath)
+            }
+
+            case Children(val order, val childEpochs) ->
+                layout.presentChildren(frame, overlay, scrollPath, paintCache, childEpochs, order)
+            case Drawing(val layer) -> layer.paint(canvas, paintCache)
+            case RetainedDrawing(val drawing) -> paintSceneDrawing(canvas, drawing)
+            case Scope(val nested) ->
+                frame
+                    .withState<Unit> { child ->
+                        replayCommands(nested, layout, child, overlay, scrollPath, paintCache)
+                    }
+        }
+}

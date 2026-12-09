@@ -1,0 +1,311 @@
+package scoop.tests.ui.errors
+
+import scoop.graphics.text.FontCollection
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.InputArea
+import scoop.test.*
+import scoop.tests.surface.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.window.*
+
+internal class FailureRecord(val mode: FailureMode) {
+    val primary = IllegalStateException(Some("expected UI callback failure"))
+    val cleanupA = IllegalStateException(Some("expected first cleanup failure"))
+    val cleanupB = IllegalStateException(Some("expected second cleanup failure"))
+    val trigger = state(false)
+    val images = ArrayList<FailureImage>()
+    val log = ArrayList<String>()
+    var factoryFonts: FontCollection? = None
+    var partialScope: ComponentScope? = None
+    var partialArea: InputArea? = None
+    var retiredWindow: UiWindow? = None
+    var retiredComponent: SmallComponent? = None
+    var retiredElement: SmallElement? = None
+    var retiredLazy: SmallLazy? = None
+    var rootMounts = 0
+    var rootUnmounts = 0
+    var leafMounts = 0
+    var leafUnmounts = 0
+    var started = false
+    var host: UiHost? = None
+    var window: Window? = None
+    var second: Window? = None
+    var view: ViewProbe? = None
+    val overlayOpen = state(true)
+    val overlay = OverlayHandle()
+    val anchor = LayoutAnchor()
+    var overlayCloses = 0
+    var modalRoot: InputArea? = None
+    val lazyItems = ArrayList<LazyFailureItem>()
+    var lazyContext: LazyMeasureContext? = None
+    var lazySkip = false
+    fun overlayClosed(reason: OverlayCloseReason) {
+        assertEquals(
+            if (mode == FailureMode.ModalClose)
+                OverlayCloseReason.Explicit
+            else
+                OverlayCloseReason.OwnerClosed,
+            reason
+        )
+        overlayCloses += 1
+        if (mode == FailureMode.ModalClose) throw primary
+    }
+}
+
+@Test
+private class UiFailureTest {
+    @Test(useProcess = true)
+    fun `callback and protocol failures retire partial trees and preserve cleanup errors`() {
+        val harness = FailureHarness()
+        val application = Application()
+        try {
+            val failure = assertFailsWith<ResourceUseException> { application.run(harness) }
+            assertEquals(harness.records.size - 1L, harness.index)
+            val last = harness.records[harness.index]
+            assertTrue(containsFailure(failure, last.primary))
+            assertEquals(1, failureCount(failure, last.primary))
+            assertTrue(containsFailure(failure, last.cleanupA))
+            assertTrue(containsFailure(failure, last.cleanupB))
+            for (record in harness.records) {
+                assertTrue(record.host!!.isClosed)
+                assertEquals(WindowState.Destroyed, record.window!!.state)
+                assertTrue(record.view!!.restored())
+                for (image in record.images) {
+                    assertEquals(1, image.closes)
+                    assertTrue(image.image.isClosed)
+                }
+            }
+            assertEquals(WindowState.Destroyed, last.second!!.state)
+            assertEquals(1, last.rootUnmounts)
+            assertEquals(1, last.leafUnmounts)
+        } finally {
+            for (record in harness.records) {
+                record.host?.close()
+                record.view?.close()
+            }
+        }
+    }
+}
+
+internal class FailureHarness : ApplicationHandler {
+    val records: Array<FailureRecord> = [
+        FailureRecord(FailureMode.Factory),
+        FailureRecord(FailureMode.Render),
+        FailureRecord(FailureMode.Mount),
+        FailureRecord(FailureMode.Update),
+        FailureRecord(FailureMode.DuplicateKey),
+        FailureRecord(FailureMode.DuplicateInstance),
+        FailureRecord(FailureMode.RetiredComponent),
+        FailureRecord(FailureMode.RetiredElement),
+        FailureRecord(FailureMode.RetiredLazy),
+        FailureRecord(FailureMode.PortalHandle),
+        FailureRecord(FailureMode.PortalCycle),
+        FailureRecord(FailureMode.ModalMount),
+        FailureRecord(FailureMode.ModalClose),
+        FailureRecord(FailureMode.MissingMeasure),
+        FailureRecord(FailureMode.Measure),
+        FailureRecord(FailureMode.MissingPaint),
+        FailureRecord(FailureMode.Paint),
+        FailureRecord(FailureMode.FrameComplete),
+        FailureRecord(FailureMode.LazyBuild),
+        FailureRecord(FailureMode.LazyMount),
+        FailureRecord(FailureMode.LazyMeasure),
+        FailureRecord(FailureMode.LazyMissingPaint),
+        FailureRecord(FailureMode.LazyMissingItem),
+        FailureRecord(FailureMode.LazyMissingPinned),
+        FailureRecord(FailureMode.LateUpdate)
+    ]
+    var index = 0L
+    private var resumed = false
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> resumed = true
+            case NewEvents(StartCause.Deadline) ->
+                fail(
+                    Some("UI failure test deadline at case " + index.toString())
+                )
+            else -> {}
+        }
+        val record = records[index]
+        when (record.host) {
+            case None ->
+                record.host = Some(
+                    UiHost { host, active, _ ->
+                        if (resumed) {
+                            if (!record.started)
+                                start(host, active, record)
+                            else
+                                retryRetired(host, record)
+                        }
+                    }
+                )
+            case Some(_) -> {}
+        }
+        try {
+            record.host!!.onEvent(application, event)
+        } catch (error: Throwable) {
+            if (record.mode == FailureMode.LateUpdate) throw error
+            verifyFailure(record, error)
+            assertTrue(record.host!!.isClosed)
+            record.window!!.requestDestroy()
+            index += 1L
+        }
+    }
+    private fun start(host: UiHost, application: ActiveApplication, record: FailureRecord) {
+        val visible = when (record.mode) {
+            case MissingMeasure -> true
+            case Measure -> true
+            case MissingPaint -> true
+            case Paint -> true
+            case FrameComplete -> true
+            case ModalClose -> true
+            else -> record.mode.isLazy
+        }
+        val native = application
+            .createWindow(
+                windowAttributes {
+                    this.title = "Scoop UI failure"
+                    this.size = LogicalSize(160.0, 100.0)
+                    this.visible = visible
+                }
+            )
+        record.started = true
+        record.window = Some(native)
+        if (visible) native.setWindowLevel(WindowLevel.AlwaysOnTop)
+        record.view = Some(observeWindow(native))
+        application
+            .setControlFlow(
+                ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(8L))
+            )
+        when (record.mode) {
+            case Factory ->
+                host
+                    .attach<FailureRoot>(
+                        native,
+                        { mount ->
+                            record.factoryFonts = Some(mount.defaultFonts)
+                            record.partialScope = Some(mount)
+                            record.partialArea = Some(mount.createArea(focusable = true))
+                            mount.resource { FailureImage(record, "factory") }
+                            throw record.primary
+                        }
+                    )
+            case RetiredComponent -> reuseRetired(host, application, native, record)
+            case RetiredElement -> reuseRetired(host, application, native, record)
+            case RetiredLazy -> reuseRetired(host, application, native, record)
+            else -> host.attach(native, { mount -> FailureRoot(record, scope = mount) })
+        }
+        if (record.mode == FailureMode.LateUpdate) {
+            val second = application
+                .createWindow(
+                    windowAttributes {
+                        this.title = "Scoop UI failure companion"
+                        this.visible = false
+                    }
+                )
+            record.second = Some(second)
+            host.attach(second, { mount -> SecondRoot(record, scope = mount) })
+            record.trigger.value = true
+        }
+    }
+}
+
+private fun verifyFailure(record: FailureRecord, error: Throwable) {
+    if (record.mode == FailureMode.Factory) {
+        assertTrue(record.factoryFonts!!.isClosed)
+        assertTrue(record.partialArea!!.isClosed)
+        assertFalse(record.partialScope!!.isMounted)
+        assertTrue(containsFailure(error, record.cleanupA))
+    }
+    when (record.mode) {
+        case DuplicateKey -> assertTrue(error is IllegalArgumentException)
+        case DuplicateInstance -> assertTrue(error is IllegalStateException)
+        case RetiredComponent -> assertTrue(error is IllegalStateException)
+        case RetiredElement -> assertTrue(error is IllegalStateException)
+        case RetiredLazy -> assertTrue(error is IllegalStateException)
+        case MissingMeasure -> assertTrue(error is IllegalStateException)
+        case MissingPaint -> assertTrue(error is IllegalStateException)
+        case PortalHandle -> assertTrue(error is IllegalArgumentException)
+        case PortalCycle -> assertTrue(error is IllegalStateException)
+        case LazyMissingPaint -> assertTrue(error is IllegalStateException)
+        case LazyMissingItem -> assertTrue(error is IllegalStateException)
+        case LazyMissingPinned -> assertTrue(error is IllegalStateException)
+        else -> assertTrue(containsFailure(error, record.primary))
+    }
+    if (record.mode.isLazy) {
+        assertEquals(
+            if (record.mode == FailureMode.LazyBuild) 1L else 2L,
+            record.lazyItems.size
+        )
+        assertEquals(1, record.rootMounts)
+        assertEquals(1, record.rootUnmounts)
+        assertFailsWith<IllegalStateException> { record.lazyContext!!.itemCount }
+        for (item in record.lazyItems) {
+            assertTrue(item.area!!.isClosed)
+            assertEquals(
+                if (record.mode == FailureMode.LazyMount && item.index == 1L) 0 else 1,
+                item.unmounts
+            )
+        }
+    }
+    if (record.mode ==
+        FailureMode.PortalHandle ||
+        record.mode ==
+        FailureMode.PortalCycle ||
+        record.mode ==
+        FailureMode.ModalMount ||
+        record.mode ==
+        FailureMode.ModalClose
+    ) {
+        assertEquals(1, record.overlayCloses)
+        assertFalse(record.overlay.isAttached)
+        assertFalse(record.anchor.isAttached)
+        when (record.modalRoot) {
+            case Some(val area) -> assertTrue(area.isClosed)
+            case None -> {}
+        }
+    }
+    if (record.mode == FailureMode.Mount) {
+        assertEquals(1, record.rootMounts)
+        assertEquals(0, record.rootUnmounts)
+        assertTrue(containsFailure(error, record.cleanupA))
+        assertEquals("dispose root", record.log[0L])
+        assertEquals("close root", record.log[1L])
+    }
+    if (record.mode ==
+        FailureMode.Render ||
+        record.mode ==
+        FailureMode.Factory ||
+        record.mode ==
+        FailureMode.DuplicateKey ||
+        record.mode ==
+        FailureMode.DuplicateInstance
+    ) {
+        assertEquals(0, record.rootMounts)
+        assertEquals(0, record.rootUnmounts)
+    }
+    if (record.leafMounts > 0) {
+        assertEquals(1, record.leafUnmounts)
+        assertEquals(1, record.rootUnmounts)
+        assertEquals("unmount leaf", record.log[0L])
+        assertEquals("close leaf", record.log[1L])
+        assertEquals("unmount root", record.log[2L])
+    }
+}
+
+private fun containsFailure(error: Throwable, expected: Throwable): Boolean {
+    if (error === expected) return true
+    if (error is ResourceUseException)
+        return containsFailure(error.primaryFailure, expected) ||
+            containsFailure(error.cleanupFailure, expected)
+    return false
+}
+
+private fun failureCount(error: Throwable, expected: Throwable): Int {
+    if (error === expected) return 1
+    if (error is ResourceUseException)
+        return failureCount(error.primaryFailure, expected) +
+            failureCount(error.cleanupFailure, expected)
+    return 0
+}

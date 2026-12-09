@@ -1,0 +1,394 @@
+package scoop.ui.style
+
+import scoop.graphics.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.ui.SceneContext
+import scoop.ui.LayoutDirection
+
+private struct DecorationDrawing(
+    val paths: DecorationPaths?,
+    val style: Style,
+    val direction: LayoutDirection,
+    val shadows: Array<ImageFilter>,
+    val filter: ImageFilter?,
+    val backdrop: ImageFilter?
+)
+
+private class PreparedSurfaceLayer(
+    val surface: SurfaceGeometry,
+    val foreground: Boolean,
+    val drawing: DecorationDrawing
+)
+
+/** Owns just the current filters and outlines; register once in the using element's scope. */
+public class StylePainter public constructor() : Closeable {
+    private val owner = currentThreadId()
+    private var closed = false
+    private var painting = false
+    private val contentFilters = ContentFilterCache()
+    private val boxFilters = BoxFilterCache()
+    private val geometry = DecorationGeometry()
+    private val glassFilters = GlassFilterCache()
+    private var surfaceLayer: PreparedSurfaceLayer? = None
+    /** Whether this resource has been closed. */
+    public val isClosed: Boolean get() = closed
+
+    private fun checkOpen() {
+        checkThread()
+        if (closed) throw IllegalStateException(Some("style painter is closed"))
+        if (painting) throw IllegalStateException(Some("style painter has an active draw"))
+    }
+    private fun checkThread() {
+        if (owner != currentThreadId())
+            throw IllegalStateException(Some("style painter requires its owner thread"))
+    }
+
+    /** Adds this element's current drawing and input areas to the scene. */
+    public fun scene(context: SceneContext, style: Style, content: (SceneContext) -> Unit) {
+        scene(context, style, None, content)
+    }
+    /** Draws the borrowed backdrop between the outer shadows and foreground fill. */
+    public fun scene(
+        context: SceneContext,
+        style: Style,
+        backdrop: ImageFilter?,
+        content: (SceneContext) -> Unit
+    ) {
+        scene(context, sceneBounds(context), style, backdrop, content)
+    }
+    /** Adds this element's current drawing and input areas to the scene. */
+    public fun scene(
+        context: SceneContext,
+        bounds: Rect,
+        style: Style,
+        content: (SceneContext) -> Unit
+    ) {
+        scene(context, bounds, style, None, content)
+    }
+    /** Adds this element's current drawing and input areas to the scene. */
+    public fun scene(
+        context: SceneContext,
+        bounds: Rect,
+        style: Style,
+        backdrop: ImageFilter?,
+        content: (SceneContext) -> Unit
+    ) {
+        sceneContent(context, bounds, style, backdrop, Some(content))
+    }
+    /** Presents the element's children in their normal order between background and border. */
+    public fun scene(context: SceneContext, style: Style) {
+        scene(context, sceneBounds(context), style)
+    }
+    /** Presents children using the given local decoration bounds. */
+    public fun scene(context: SceneContext, bounds: Rect, style: Style) {
+        sceneContent(context, bounds, style, None, None)
+    }
+    private fun sceneBounds(context: SceneContext): Rect {
+        val size = context.size
+        return Rect(0.0, 0.0, size.width, size.height)
+    }
+    private fun sceneContent(
+        context: SceneContext,
+        bounds: Rect,
+        style: Style,
+        backdrop: ImageFilter?,
+        content: ((SceneContext) -> Unit)?
+    ) {
+        checkOpen()
+        painting = true
+        try {
+            val drawing = prepare(bounds, style, context.layoutDirection, backdrop)
+            val hasBackground = when ((style.background, style.glass, backdrop)) {
+                case(None, None, None) -> drawing.shadows.size > 0L
+                else -> true
+            }
+            if (hasBackground)
+                context.draw { paint -> background(paint.canvas, bounds, drawing) }
+            else
+                glassFilters.clear()
+            val clip = if (style.clipContent) Some(drawing.paths!!.outline) else None
+            when (content) {
+                case Some(val block) -> drawContent(context, clip, drawing.filter, block)
+                case None ->
+                    when ((clip, drawing.filter)) {
+                        case(None, None) -> context.children()
+                        else ->
+                            drawContent(context, clip, drawing.filter) { child -> child.children() }
+                    }
+            }
+            when (drawing.paths?.border) {
+                case Some(Some(_)) ->
+                    context.draw { paint -> border(paint.canvas, bounds, drawing) }
+                else -> {}
+            }
+        } finally {
+            painting = false
+        }
+    }
+    private fun drawContent(
+        context: SceneContext,
+        clip: Path?,
+        filter: ImageFilter?,
+        content: (SceneContext) -> Unit
+    ) {
+        when ((clip, filter)) {
+            case(None, None) -> context.withState(content)
+            else ->
+                context
+                    .withState { local ->
+                        when (clip) {
+                            case Some(val path) -> local.clipPath(path)
+                            case None -> {}
+                        }
+                        when (filter) {
+                            case Some(val value) -> {
+                                local.saveLayer(filter = Some(value))
+                                local.withState(content)
+                                local.restore()
+                            }
+
+                            case None -> local.withState(content)
+                        }
+                    }
+        }
+    }
+    /** Paints this component using the current theme and resolved style. */
+    public fun paint(
+        canvas: Canvas,
+        bounds: Rect,
+        style: Style,
+        direction: LayoutDirection = LayoutDirection.Ltr,
+        content: (Canvas) -> Unit
+    ) {
+        paint(canvas, bounds, style, None, direction, content)
+    }
+    /**
+     * Paints this component using the current theme and resolved style.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun paint(
+        canvas: Canvas,
+        bounds: Rect,
+        style: Style,
+        backdrop: ImageFilter?,
+        direction: LayoutDirection = LayoutDirection.Ltr,
+        content: (Canvas) -> Unit
+    ) {
+        checkOpen()
+        painting = true
+        try {
+            val drawing = prepare(bounds, style, direction, backdrop)
+            canvas
+                .withState { local ->
+                    background(local, bounds, drawing)
+                    local.save()
+                    if (style.clipContent) local.clipPath(drawing.paths!!.outline)
+                    when (drawing.filter) {
+                        case Some(val value) -> local.saveLayer(filter = Some(value))
+                        case None -> {}
+                    }
+                    local.withState(content)
+                    when (drawing.filter) {
+                        case Some(_) -> local.restore()
+                        case None -> {}
+                    }
+                    local.restore()
+                    border(local, bounds, drawing)
+                }
+        } finally {
+            painting = false
+        }
+    }
+
+    // Theme decorations are drawn inside the caller's canvas scope.
+    internal fun paintDecoration(canvas: Canvas, bounds: Rect, style: Style) {
+        checkOpen()
+        painting = true
+        try {
+            val drawing = prepare(bounds, style, LayoutDirection.Ltr, None)
+            background(canvas, bounds, drawing)
+            border(canvas, bounds, drawing)
+        } finally {
+            painting = false
+        }
+    }
+    internal fun paintSurfaceLayer(canvas: Canvas, surface: SurfaceGeometry, foreground: Boolean) {
+        checkOpen()
+        painting = true
+        try {
+            val bounds = surface.outline.bounds
+            val drawing = prepareSurfaceLayer(surface, foreground)
+            if (foreground) {
+                glassFilters.clear()
+                border(canvas, bounds, drawing)
+            } else
+                background(canvas, bounds, drawing)
+        } finally {
+            painting = false
+        }
+    }
+    private fun prepareSurfaceLayer(
+        surface: SurfaceGeometry,
+        foreground: Boolean
+    ): DecorationDrawing {
+        when (surfaceLayer) {
+            case Some(val ready) ->
+                if (ready.surface === surface && ready.foreground == foreground)
+                    return ready.drawing
+            case None -> {}
+        }
+        val style = surface.style
+        val corners = Corners.Physical(surface.outline.radii)
+        val layer = if (foreground)
+            Style(border = style.border, corners = corners)
+        else
+            Style(
+                background = style.background,
+                corners = corners,
+                boxShadows = style.boxShadows,
+                glass = style.glass
+            )
+        val drawing = prepare(surface.outline.bounds, layer, LayoutDirection.Ltr, None)
+        surfaceLayer = Some(PreparedSurfaceLayer(surface, foreground, drawing))
+        return drawing
+    }
+    private fun prepare(
+        bounds: Rect,
+        style: Style,
+        direction: LayoutDirection,
+        backdrop: ImageFilter?
+    ): DecorationDrawing {
+        // A preparation can replace or close the paths and filters referenced by the previous layer.
+        surfaceLayer = None
+        val conflict = when ((style.glass, backdrop)) {
+            case(Some(_), Some(_)) -> true
+            else -> false
+        }
+        requireStyle(
+            !conflict,
+            "glass and an explicit backdrop cannot be combined"
+        )
+        when (style.background) {
+            case Some(val value) ->
+                requireStyle(
+                    value.style == PaintingStyle.Fill,
+                    "style background must be a fill"
+                )
+            case None -> {}
+        }
+        val hasBackdrop = when ((style.glass, backdrop)) {
+            case(None, None) -> false
+            else -> true
+        }
+        return DecorationDrawing(
+            geometry
+                .update(
+                    bounds,
+                    style,
+                    direction,
+                    hasBackdrop
+                ),
+            style,
+            direction,
+            boxFilters.update(style.boxShadows),
+            contentFilters.update(style.contentEffects),
+            backdrop
+        )
+    }
+    private fun background(
+        canvas: Canvas,
+        bounds: Rect,
+        drawing: DecorationDrawing
+    ) {
+        val style = drawing.style
+        val backdrop = when (style.glass) {
+            case Some(val material) -> {
+                val outline = RoundedOutline(bounds, style.corners.resolve(drawing.direction))
+                when (glassFilters.reuse(material, outline)) {
+                    case Some(val ready) -> Some(ready)
+
+                    case None -> {
+                        val visible = when (canvas.localClipBounds) {
+                            case Some(val clip) -> glassIntersects(bounds, clip)
+                            case None -> false
+                        }
+                        glassFilters.update(style.glass, outline, visible)
+                    }
+                }
+            }
+
+            case None -> {
+                glassFilters.clear()
+                drawing.backdrop
+            }
+        }
+        if (bounds.width == 0.0 || bounds.height == 0.0) return
+        for (shadow in drawing.shadows)
+            canvas
+                .withState { mask ->
+                    mask.saveLayer(filter = Some(shadow), bounds = Some(bounds))
+                    mask.drawPath(drawing.paths!!.outline, Paint(Color.White))
+                    mask.restore()
+                }
+        when (backdrop) {
+            case Some(val filter) -> canvas.drawBackdrop(drawing.paths!!.outline, filter)
+            case None -> {}
+        }
+        when (style.background) {
+            case Some(val paint) -> canvas.drawPath(drawing.paths!!.outline, paint)
+            case None -> {}
+        }
+    }
+    private fun border(canvas: Canvas, bounds: Rect, drawing: DecorationDrawing) {
+        val paths = drawing.paths ?: return
+        val ring = paths.border ?: return
+        val edges = physicalEdges(drawing.style, drawing.direction)
+        if (paths.regions.size == 0L) {
+            canvas.drawPath(ring, Paint(edges.uniformRingColor()))
+            return
+        }
+        canvas
+            .withState { local ->
+                local.clipRect(bounds)
+                local.saveLayer(bounds = Some(bounds))
+                // The regions are built in the same physical order as the edges.
+                local.drawBorderRegion(bounds, paths.regions[0L], edges.left)
+                local.drawBorderRegion(bounds, paths.regions[1L], edges.top)
+                local.drawBorderRegion(bounds, paths.regions[2L], edges.right)
+                local.drawBorderRegion(bounds, paths.regions[3L], edges.bottom)
+                // Apply one common rounded ring to the assembled colors.
+                local.saveLayer(blendMode = BlendMode.DstIn, bounds = Some(bounds))
+                local.drawPath(ring, Paint(Color.White))
+                local.restore()
+                local.restore()
+            }
+    }
+
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If style painter has an active draw.
+     */
+    public override fun close() {
+        checkThread()
+        if (painting) throw IllegalStateException(Some("style painter has an active draw"))
+        if (closed) return
+        closed = true
+        surfaceLayer = None
+        var failure = cleanupStyle(None) { contentFilters.close() }
+        failure = cleanupStyle(failure) { boxFilters.close() }
+        failure = cleanupStyle(failure) { geometry.close() }
+        failure = cleanupStyle(failure) { glassFilters.close() }
+        throwStyle(failure)
+    }
+}
+
+private fun Canvas.drawBorderRegion(bounds: Rect, path: Path, edge: BorderEdge) {
+    if (edge.width == 0.0) return
+    // Sum disjoint antialias coverage without darkening their shared joins.
+    saveLayer(blendMode = BlendMode.Plus, bounds = Some(bounds))
+    drawPath(path, Paint(edge.color))
+    restore()
+}

@@ -1,0 +1,60 @@
+package scoop.window.native
+
+import scoop.window.*
+
+/** An explicit native borrow that prevents active destruction until owner-side retirement. */
+public class NativeWindowLease internal constructor(private val owner: WindowOwner) : Closeable {
+    private val closed: AtomicBoolean = AtomicBoolean(false)
+    private var closing: (() -> Unit)? = None
+    internal fun onClosing(callback: () -> Unit) {
+        closing = Some(callback)
+        owner.closingLeases.add(this)
+    }
+    internal fun requestClose() {
+        val callback = closing ?: return
+        closing = None
+        owner.application.mailbox.postControl { if (!closed.load()) callback() }
+    }
+    /**
+     * Queries the typed native handles on the owner thread while this lease is active.
+     *
+     * @throws IllegalStateException If native window lease is closed.
+     */
+    public val handle: NativeWindowHandle
+        @Unsafe get() {
+            owner.application.checkThread()
+            if (closed.load()) throw IllegalStateException(Some("native window lease is closed"))
+            return platformNativeHandle(owner.pointer!!)
+        }
+    /** Ends the borrow once, from any thread; actual release remains on the owner. */
+    public override fun close() {
+        if (closed.exchange(true)) return
+        owner
+            .application
+            .mailbox
+            .postControl {
+                closing = None
+                for (index in 0L..<owner.closingLeases.size)
+                    if (owner.closingLeases[index] === this) {
+                        owner.closingLeases.removeAt(index)
+                        break
+                    }
+                owner.leases -= 1L
+            }
+    }
+}
+
+/**
+ * Acquires an owner-thread lease before creating a renderer surface.
+ *
+ * @throws IllegalStateException If the resource is closed or its current state does not permit this
+ *   operation.
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+@Unsafe
+public fun Window.acquireNativeWindow(): NativeWindowLease {
+    owner.requireOpen()
+    owner.leases += 1L
+    return NativeWindowLease(owner)
+}

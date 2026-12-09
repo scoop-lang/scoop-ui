@@ -1,0 +1,464 @@
+package scoop.ui.markdown
+
+import scoop.collections.HashMap
+import scoop.graphics.*
+import scoop.markdown.*
+import scoop.math.max
+import scoop.math.min
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.text.*
+import scoop.window.*
+
+private class MdSourceMeasurePass(
+    val host: MarkdownSourceHost,
+    val context: MeasureContext,
+    val width: Double?
+) {
+    val measured = HashMap<Long, MdSourceLine>()
+    val extent = host.extent
+    fun top(index: Long): Double = host.visibleHeights.prefix(index) -
+        host.visibleHeights.prefix(extent.first)
+    val height: Double get() = top(extent.end)
+    fun row(index: Long): MdSourceLine {
+        when (measured[index]) {
+            case Some(val row) -> return row;
+            case None -> Unit
+        }
+        val cache = host.rows[index] ?: MdSourceRow()
+        host.rows[index] = cache
+        val row = cache.measure(host, context, index, width)
+        measured[index] = row
+        val height = max(mdSourceEstimate(host.style), row.layout.size.height)
+        host.heights = host.heights.record(index, height)
+        host.visibleHeights = host.visibleHeights.record(index, height)
+        host.foldedHeights = host.heights
+        host.maximumWidth = max(host.maximumWidth, row.layout.maxIntrinsicWidth)
+        return row
+    }
+    fun close() {
+        for (entry in measured)
+            entry.value.close()
+    }
+
+    fun adjustment(): ScrollAdjustment? {
+        when (host.alignment) {
+            case Some(val value) ->
+                if (value.request == host.scroll.requestRevision)
+                    return at(value.anchor.source, value.request, 0.0, value.anchor.fraction)
+            case None -> Unit
+        }
+        val value = host.anchor ?: return None
+        if (value.request != host.scroll.requestRevision) return None
+        return at(value.source, value.request, value.delta, 0.0)
+    }
+
+    private fun at(
+        source: MarkdownAnchor,
+        request: ULong,
+        delta: Double,
+        fraction: Double
+    ): ScrollAdjustment? {
+        val position = mdSourcePosition(extent.range, source.position)
+        val index = mdVisibleIndex(host.visibleHeights, host.current.snapshot.lineAt(position))
+        val row = row(index)
+        val caret = row.layout.caret(row.position(position.byteOffset, source.bias)) ?: return None
+        return Some(
+            ScrollAdjustment(
+                request,
+                Point(
+                    host.scroll.offset.x,
+                    max(
+                        0.0,
+                        host.options.padding +
+                            top(index) +
+                            caret.y +
+                            delta +
+                            fraction *
+                            caret.height
+                    )
+                )
+            )
+        )
+    }
+}
+
+internal fun mdMeasureSource(
+    host: MarkdownSourceHost,
+    context: MeasureContext,
+    constraints: Constraints
+): MarkdownSourceMeasurement {
+    val outer = constraints
+        .constrain(Size(constraints.maxWidth ?: 640.0, constraints.maxHeight ?: 480.0))
+    val body = host.scrollbars.viewport(outer, context.layoutDirection)
+    val size = Size(body.width, body.height)
+    val padding = host.options.padding
+    host.numberGutter = mdSourceNumberWidth(host, context)
+    val gutter = mdSourceGutter(host)
+    val width = if (host.options.wrap) Some(max(0.0, size.width - padding * 2.0 - gutter)) else None
+    if (host.layoutWidth != width) {
+        host.layoutWidth = width
+        host.heights = mdHeightRun(host.current.snapshot.lineCount, mdSourceEstimate(host.style))
+        host.maximumWidth = 0.0
+    }
+    val current = host.current
+    val snapshot = current.snapshot
+    mdSyncSourceFolds(host)
+    val pass = MdSourceMeasurePass(host, context, width)
+    try {
+        val selection = mdSourceSelection(pass.extent.range, current.selection)
+        pass.row(mdVisibleIndex(host.visibleHeights, snapshot.lineAt(selection.cursor)))
+        var adjustment = pass.adjustment()
+        var scroll = host
+            .viewport
+            .layout(
+                size,
+                Size(
+                    max(size.width, host.maximumWidth + padding * 2.0 + gutter),
+                    max(size.height, pass.height + padding * 2.0)
+                ),
+                adjustment
+            )
+        while (true) {
+            val before = pass.measured.size
+            val offset = scroll.snapshot.offset
+            var index = pass
+                .extent
+                .index(
+                    host
+                        .visibleHeights
+                        .indexAt(
+                            max(0.0, offset.y - padding - host.options.overscan) +
+                                host.visibleHeights.prefix(pass.extent.first)
+                        )
+                )
+            index = mdVisibleIndex(host.visibleHeights, index)
+            val bottom = offset.y + size.height + host.options.overscan
+            while (index < pass.extent.end && pass.top(index) + padding < bottom) {
+                pass.row(index)
+                index = host.visibleHeights.nextVisible(index + 1L)
+            }
+            adjustment = pass.adjustment()
+            scroll = host
+                .viewport
+                .layout(
+                    size,
+                    Size(
+                        if (host.options.wrap)
+                            size.width
+                        else
+                            max(size.width, host.maximumWidth + padding * 2.0 + gutter),
+                        max(size.height, pass.height + padding * 2.0)
+                    ),
+                    adjustment
+                )
+            if (pass.measured.size == before) break
+        }
+        val rows = ArrayList<MdSourceLine>()
+        for (entry in pass.measured)
+            rows.add(entry.value)
+        val evicted = ArrayList<Long>()
+        for (entry in host.rows)
+            if (!pass.measured.containsKey(entry.key)) evicted.add(entry.key)
+        for (key in evicted) {
+            host.rows[key]!!.close();
+            host.rows.remove(key)
+        }
+        return MarkdownSourceMeasurement(
+            LayoutMetrics(outer),
+            snapshot,
+            selection,
+            current.markedRange,
+            current.inputRevision,
+            pass.extent.range,
+            host.visibleHeights,
+            rows.toArray(),
+            scroll,
+            host.scroll.requestRevision,
+            padding,
+            host.cursorAffinity,
+            searchResult = mdCurrentSearch(host.searchResult, snapshot),
+            folds = host.folded,
+            gutter = gutter,
+            lineNumberWidth = host.numberGutter
+        )
+    } catch (error: Throwable) {
+        pass.close();
+        throw error
+    }
+}
+
+internal fun mdSceneSource(
+    host: MarkdownSourceHost,
+    context: SceneContext,
+    measured: MarkdownSourceMeasurement
+) {
+    val frame = measured.retain()
+    try {
+        val current = host.current
+        val matches = frame.sourceRevision ==
+            current.snapshot.revision &&
+            frame.inputRevision ==
+            current.inputRevision
+        val caret = if (matches)
+            frame
+                .caret(
+                    frame.selection.cursor,
+                    frame.selection.cursorBias,
+                    Some(frame.cursorAffinity)
+                )
+        else
+            None
+        val style = host.style
+        val extent = context.size
+        context
+            .draw { paint ->
+                paint
+                    .canvas
+                    .drawRect(
+                        Rect(0.0, 0.0, extent.width, extent.height),
+                        Paint(style.background)
+                    )
+            }
+        val direction = context.layoutDirection
+        context
+            .withState { viewportScene ->
+                val dx = if (direction == LayoutDirection.Rtl)
+                    frame.metrics.size.width - frame.scrollSnapshot.viewport.width
+                else
+                    0.0
+                viewportScene.translate(dx, 0.0)
+                host
+                    .viewport
+                    .present(
+                        viewportScene,
+                        frame.scroll,
+                        Some { content ->
+                            val viewport = frame.scrollSnapshot
+                            host.area.setCaret(caret, Some(host.input.inputState.revision))
+                            content
+                                .place(
+                                    host.area,
+                                    Rect(
+                                        frame.scroll.presentationOffset.x,
+                                        frame.scroll.presentationOffset.y,
+                                        viewport.viewport.width,
+                                        viewport.viewport.height
+                                    )
+                                )
+                            for (row in frame.rows) {
+                                val top = frame.padding + frame.top(row.index)
+                                val height = frame.heights.prefix(row.index + 1L) -
+                                    frame.heights.prefix(row.index)
+                                if (top +
+                                    height <
+                                    viewport.offset.y ||
+                                    top >
+                                    viewport.offset.y +
+                                    viewport.viewport.height
+                                )
+                                    continue
+                                content
+                                    .withState { line ->
+                                        line.translate(frame.contentX, top)
+                                        mdPaintSourceSearch(
+                                            line,
+                                            row,
+                                            frame.searchResult,
+                                            style.searchMatch
+                                        )
+                                        val selection = frame.selection.range
+                                        val first = max(selection.start, row.range.start)
+                                        val last = min(selection.end, row.range.end)
+                                        val color = if (host.area.isFocusActive)
+                                            style.selection
+                                        else
+                                            style.inactiveSelection
+                                        if (last > first) {
+                                            val boxes = row
+                                                .layout
+                                                .selection(
+                                                    row
+                                                        .display
+                                                        .displayRange(
+                                                            Utf8Range(
+                                                                first - row.range.start,
+                                                                last - row.range.start
+                                                            )
+                                                        )
+                                                )
+                                            line
+                                                .draw { paint ->
+                                                    for (box in boxes)
+                                                        paint
+                                                            .canvas
+                                                            .drawRect(box.rect, Paint(color))
+                                                }
+                                        }
+                                        if (selection.start <=
+                                            row.range.end &&
+                                            selection.end >
+                                            row.range.end &&
+                                            row.fullRange.end >
+                                            row.range.end
+                                        ) {
+                                            val end = row.layout.caret(row.position(row.range.end))
+                                            when (end) {
+                                                case Some(val rect) ->
+                                                    line
+                                                        .draw { paint ->
+                                                            paint
+                                                                .canvas
+                                                                .drawRect(
+                                                                    Rect(
+                                                                        rect.x,
+                                                                        rect.y,
+                                                                        max(
+                                                                            4.0,
+                                                                            style.text.fontSize *
+                                                                                0.6
+                                                                        ),
+                                                                        rect.height
+                                                                    ),
+                                                                    Paint(color)
+                                                                )
+                                                        };
+                                                case None -> Unit
+                                            }
+                                        }
+                                        line
+                                            .drawTextLayout(
+                                                row.paintKey,
+                                                row.layout,
+                                                row.generation
+                                            )
+                                        when (frame.marked) {
+                                            case Some(val range) -> {
+                                                val a = max(range.start, row.range.start)
+                                                val b = min(range.end, row.range.end)
+                                                if (b > a) {
+                                                    val boxes = row
+                                                        .layout
+                                                        .selection(
+                                                            row
+                                                                .display
+                                                                .displayRange(
+                                                                    Utf8Range(
+                                                                        a - row.range.start,
+                                                                        b - row.range.start
+                                                                    )
+                                                                )
+                                                        )
+                                                    line
+                                                        .draw { paint ->
+                                                            for (box in boxes)
+                                                                paint
+                                                                    .canvas
+                                                                    .drawRect(
+                                                                        Rect(
+                                                                            box.rect.x,
+                                                                            box.rect.y +
+                                                                                box.rect.height -
+                                                                                1.0,
+                                                                            box.rect.width,
+                                                                            1.0
+                                                                        ),
+                                                                        Paint(style.marked)
+                                                                    )
+                                                        }
+                                                }
+                                            }
+
+                                            case None -> Unit
+                                        }
+                                        Unit
+                                    }
+                                mdPaintSourceNumber(content, frame, row, top)
+                                mdPaintSourceFold(content, frame, row.index, top, style.caret)
+                            }
+                            if (host.area.isFocusActive &&
+                                host.caretVisible &&
+                                frame.selection.collapsed
+                            )
+                                when (caret) {
+                                    case Some(val rect) ->
+                                        content
+                                            .draw { paint ->
+                                                paint.canvas.drawRect(rect, Paint(style.caret))
+                                            }
+                                    case None -> Unit
+                                }
+                            host
+                                .interactions
+                                .scene(content, style.caret) { position -> frame.caret(position) }
+                        }
+                    )
+            }
+        host.scrollbars.scene(context, frame.scrollSnapshot)
+        host
+            .interactions
+            .semantics
+            .scene(
+                context,
+                Rect(0.0, 0.0, context.size.width, context.size.height)
+            )
+        context
+            .onFrameComplete { completion ->
+                if (host.closed ||
+                    host.current !==
+                    current ||
+                    !mdSameFolds(frame.folds, mdActiveFolds(host.folding)) ||
+                    completion.submission ==
+                    FrameSubmission.Discarded
+                ) {
+                    frame.close();
+                    return@onFrameComplete
+                }
+                val old = host.accepted
+                host.accepted = Some(frame)
+                old?.close()
+                host.interactions.accepted()
+                if (frame.sourceRevision ==
+                    current.snapshot.revision &&
+                    frame.inputRevision ==
+                    current.inputRevision
+                ) {
+                    val point = frame.hit(Point(frame.contentX, frame.scrollSnapshot.offset.y))
+                    when (point) {
+                        case Some(val at) ->
+                            when (frame.caret(at.position, affinity = Some(at.affinity))) {
+                                case Some(val rect) ->
+                                    host.anchor = Some(
+                                        MdSourceAnchor(
+                                            MarkdownAnchor(at.position, MarkdownBias.Before),
+                                            frame.scrollSnapshot.offset.y - rect.y,
+                                            frame.requestRevision
+                                        )
+                                    )
+                                case None -> Unit
+                            }
+                        case None -> Unit
+                    }
+                    if (host.revealNeeded && host.area.isFocusActive) {
+                        host.revealNeeded = false
+                        when (caret) {
+                            case Some(val rect) -> host.focus.reveal(rect);
+                            case None -> Unit
+                        }
+                    }
+                    host.publishNative()
+                    host.scheduleBlink()
+                    mdSourceDragAccepted(host)
+                    when (host.alignment) {
+                        case Some(val value) ->
+                            if (value.request == frame.requestRevision) host.alignment = None
+                        case None -> Unit
+                    }
+                    host.editorMount?.sourceAccepted(host, frame)
+                }
+            }
+    } catch (error: Throwable) {
+        frame.close();
+        throw error
+    }
+}

@@ -1,0 +1,340 @@
+package scoop.examples.ui.shadcn
+
+import scoop.graphics.*
+import scoop.platform.time.MonotonicInstant
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.FrameCompletion
+import scoop.surface.FrameSubmission
+import scoop.test.*
+import scoop.tests.surface.sampleWindowPixel
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.empty as emptyView
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.window.*
+
+@Test
+private class GalleryMotionWindowTest {
+    @Test(useProcess = true)
+    fun `gallery motion overrides the root and loading indicators animate stop and resume`() {
+        val probe = GalleryMotionProbe()
+        try {
+            context(probe.model.source) {
+                UiHost { host, active, event -> probe.event(host, active, event) }
+                    .use { host -> Application().run(host) }
+            }
+            assertTrue(probe.finished)
+        } catch (error: Throwable) {
+            println(f"gallery motion stage=${probe.stage}, frames=${probe.frames}")
+            if (error is WindowException)
+                println(
+                    f"window operation=${error.operation}, native code=${error.nativeCode ?: -1L}"
+                )
+            throw error
+        } finally {
+            probe.model.glass.bind(None)
+        }
+    }
+}
+
+private class GalleryMotionProbe {
+    val model = GalleryModel()
+    val loading = state(true)
+    val progress = state<Double?>(None)
+    val checked = state(false)
+    var stage = 0
+    var frames = 0
+    var finished = false
+    private var quietFrames = 0
+    private var window: Window? = None
+    private var ui: UiWindow? = None
+    private var timer: WindowDeadline? = None
+    private var sampleAt: MonotonicInstant? = None
+    private var previous: Array<Array<Long>>? = None
+    private var changed = [false, false, false]
+
+    fun event(host: UiHost, active: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                model.selectStyle(GalleryStyle.Fluent)
+                model.busy.value = true
+                model.query.replaceAll("NumberBox")
+                model
+                    .glass
+                    .updatePreferences(
+                        uiPreferences {
+                            reduceMotion = Some(true)
+                            caretBlinkInterval = Some(Duration.ZERO)
+                        }
+                    )
+                val native = active
+                    .createWindow(
+                        windowAttributes {
+                            title = "Scoop Gallery motion regression"
+                            size = LogicalSize(1120.0, 780.0)
+                            level = WindowLevel.AlwaysOnTop
+                            frame = WindowFrame.Client
+                            requestActivation = false
+                        }
+                    )
+                window = Some(native)
+                ui = host
+                    .attach(
+                        native, { mount -> GalleryMotionRoot(this, mount) },
+                        preferences = uiPreferences {
+                            reduceMotion = Some(true)
+                            caretBlinkInterval = Some(Duration.ZERO)
+                        }
+                    )
+                model.glass.bind(ui)
+                timer = Some(native.createDeadline { advance(active) })
+                active
+                    .setControlFlow(
+                        ControlFlow
+                            .WaitUntil(
+                                MonotonicTimeSource.now() + Duration.seconds(30L)
+                            )
+                    )
+            }
+
+            case NewEvents(StartCause.Deadline) -> fail(Some("Gallery motion did not finish"))
+            else -> {}
+        }
+    }
+
+    fun complete(frame: FrameCompletion) {
+        if (frame.submission != FrameSubmission.Accepted) return
+        frames += 1
+        if (stage == 0) {
+            stage = 1
+            schedule(300L)
+        }
+        when (samples(frame.time)) {
+            case Some(val pixels) -> {
+                when (previous) {
+                    case Some(val baseline) -> {
+                        val before = changed
+                        changed = Array<Boolean>(3L) { index ->
+                            before[index] || motionPixelsChanged(pixels[index], baseline[index])
+                        }
+                    }
+
+                    case None -> previous = Some(pixels)
+                }
+            }
+
+            case None -> {}
+        }
+    }
+
+    private fun samples(time: MonotonicInstant): Array<Array<Long>>? {
+        if (stage != 3 && stage != 6) return None
+        if (sampleAt != None && time < sampleAt!!) return None
+        sampleAt = Some(time + Duration.milliseconds(80L))
+        val window = this.window!!
+        return Some(
+            [
+                [
+                    sampleWindowPixel(window, 40.0, 704.0),
+                    sampleWindowPixel(window, 56.0, 720.0),
+                    sampleWindowPixel(window, 40.0, 736.0),
+                    sampleWindowPixel(window, 24.0, 720.0)
+                ],
+                [
+                    sampleWindowPixel(window, 150.0, 710.0),
+                    sampleWindowPixel(window, 210.0, 710.0),
+                    sampleWindowPixel(window, 270.0, 710.0)
+                ],
+                [sampleWindowPixel(window, 440.0, 716.0)]
+            ]
+        )
+    }
+
+    private fun schedule(milliseconds: Long) {
+        timer!!.schedule(MonotonicTimeSource.now() + Duration.milliseconds(milliseconds))
+    }
+    private fun beginSamples() {
+        previous = None
+        sampleAt = None
+        changed = [false, false, false]
+    }
+    private fun verifyMotion() {
+        println(
+            f"loading pixel changes: spinner=${changed[0L]}, progress=${changed[1L]}, skeleton=${
+                changed[2L]
+            }"
+        )
+        assertTrue(changed[0L], Some("Spinner pixels did not rotate"))
+        assertTrue(changed[1L], Some("indeterminate Progress pixels did not move"))
+        assertTrue(changed[2L], Some("Skeleton pixels did not pulse"))
+    }
+    private fun advance(active: ActiveApplication) {
+        val root = ui!!
+        when (stage) {
+            1 -> {
+                assertTrue(model.reduced.value)
+                assertEquals(
+                    MotionPreference.Reduced,
+                    model.source.current.value.tokens.motion.preference
+                )
+                quietFrames = frames
+                stage = 2
+                schedule(150L)
+            }
+
+            2 -> {
+                assertEquals(quietFrames, frames)
+                model.cycleMotion()
+                assertEquals(GalleryMotion.System, model.motionSetting())
+                assertEquals(None, root.preferences.reduceMotion)
+                assertEquals(
+                    window!!.interactionPreferences.reduceMotion,
+                    root.interactionPreferences.reduceMotion
+                )
+                model.cycleMotion()
+                assertEquals(GalleryMotion.On, model.motionSetting())
+                assertEquals(Some(false), root.preferences.reduceMotion)
+                assertEquals(Some(false), root.interactionPreferences.reduceMotion)
+                assertEquals(Some(Duration.ZERO), root.preferences.caretBlinkInterval)
+                assertFalse(model.reduced.value)
+                checked.value = true
+                beginSamples()
+                stage = 3
+                schedule(1300L)
+            }
+
+            3 -> {
+                verifyMotion()
+                model.cycleMotion()
+                assertEquals(GalleryMotion.Off, model.motionSetting())
+                assertEquals(Some(true), root.preferences.reduceMotion)
+                assertTrue(model.reduced.value)
+                stage = 4
+                schedule(350L)
+            }
+
+            4 -> {
+                quietFrames = frames
+                stage = 5
+                schedule(150L)
+            }
+
+            5 -> {
+                assertEquals(quietFrames, frames)
+                model.toggleMotion()
+                model.selectStyle(GalleryStyle.Material)
+                model.toggleTheme()
+                assertEquals(Some(false), root.preferences.reduceMotion)
+                beginSamples()
+                stage = 6
+                schedule(1300L)
+            }
+
+            6 -> {
+                verifyMotion()
+                model.glass.updatePreferences(uiPreferences())
+                assertEquals(None, root.preferences.reduceMotion)
+                assertEquals(
+                    window!!.interactionPreferences.reduceMotion,
+                    root.interactionPreferences.reduceMotion
+                )
+                assertEquals(root.interactionPreferences.reduceMotion ?: false, model.reduced.value)
+                model.query.replaceAll("Toast")
+                stage = 7
+                schedule(200L)
+            }
+
+            7 -> {
+                model.query.replaceAll("TimePicker")
+                stage = 8
+                schedule(200L)
+            }
+
+            8 -> {
+                model.query.replaceAll("Spinner")
+                stage = 9
+                schedule(200L)
+            }
+
+            9 -> {
+                model.busy.value = false
+                loading.value = false
+                progress.value = Some(50.0)
+                stage = 10
+                schedule(350L)
+            }
+
+            10 -> {
+                quietFrames = frames
+                stage = 11
+                schedule(150L)
+            }
+
+            11 -> {
+                assertEquals(quietFrames, frames)
+                finished = true
+                active.requestExit()
+            }
+
+            else -> fail(Some("unexpected Gallery motion stage"))
+        }
+    }
+}
+
+private class GalleryMotionRoot(private val probe: GalleryMotionProbe, scope: ComponentScope) :
+    Component(scope) {
+    public override fun render(): View {
+        val probe = this.probe
+        return element(
+            Unit, { _, mount -> GalleryMotionLayout(probe, mount) },
+            [
+                component({ mount -> Gallery(probe.model, mount) }),
+                spinner {
+                    size = Some(40.0);
+                    running = probe.model.busy.value
+                },
+                progress(probe.progress.value),
+                skeleton(emptyView()) {
+                    width = Some(160.0);
+                    height = Some(32.0);
+                    loading = probe.loading.value
+                },
+                switchControl(probe.checked.binding())
+            ]
+        )
+    }
+}
+
+private class GalleryMotionLayout(private val probe: GalleryMotionProbe, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val size = constraints.constrain(Size(1120.0, 780.0))
+        context.measureChild(0L, Constraints.tight(size))
+        context.placeChild(0L, Point(0.0, 0.0))
+        val sizes = [Size(40.0, 40.0), Size(240.0, 8.0), Size(160.0, 32.0), Size(40.0, 20.0)]
+        val positions = [
+            Point(20.0, 700.0),
+            Point(90.0, 708.0),
+            Point(360.0, 700.0),
+            Point(560.0, 700.0)
+        ]
+        for (index in 0L..<4L) {
+            context.measureChild(index + 1L, Constraints.tight(sizes[index]))
+            context.placeChild(index + 1L, positions[index])
+        }
+        return LayoutResult(LayoutMetrics(size), Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        context.children()
+        context.onFrameComplete { frame -> probe.complete(frame) }
+    }
+}
+
+private fun motionPixelsChanged(current: Array<Long>, previous: Array<Long>): Boolean {
+    for (index in 0L..<current.size)
+        if (current[index] != previous[index]) return true
+    return false
+}

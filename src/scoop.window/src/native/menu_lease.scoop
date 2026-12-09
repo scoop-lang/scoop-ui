@@ -1,0 +1,164 @@
+package scoop.window.native
+
+import scoop.window.*
+
+/** An explicit native use of a menu owned by a separate Cone. */
+public class NativeMenuLease internal constructor(
+    internal val menu: MenuOwner,
+    /** Identity of this window, menu, or session within its application. */
+    public val id: NativeMenuUseId,
+    private var closeCallback: (() -> Unit)?
+) : Closeable {
+    internal var closed = false
+    internal var acceptsActions = true
+    private var tracking = false
+    private var closeRequested = false
+
+    /**
+     * Whether a native menu is currently being tracked.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public val isTracking: Boolean
+        get() {
+            requireActive()
+            return tracking || menu.busy()
+        }
+
+    /**
+     * Optional control handle for observing or changing the mounted component.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public val handle: NativeMenuHandle
+        @Unsafe get() {
+            requireActive()
+            return platformNativeMenuHandle(menu.pointer!!)
+        }
+
+    /**
+     * Marks the leased menu as being tracked by the native host.
+     *
+     * @throws scoop.window.WindowException If the native window or desktop operation is unsupported,
+     *   unavailable, or fails.
+     */
+    public fun beginTracking() {
+        requireActive()
+        if (tracking || closeRequested || !acceptsActions)
+            throw WindowException("native menu tracking", WindowErrorKind.InvalidState)
+        if (menu.busy()) throw WindowException("native menu tracking", WindowErrorKind.ResourceBusy)
+        tracking = true
+        @Unsafe
+        {
+            nativeMenuExternalTracking(menu.pointer!!, 1)
+        }
+    }
+
+    /** Ends native menu tracking and returns a selected item when available. */
+    public fun endTracking(): MenuItemId? {
+        menu.application.checkThread()
+        if (!tracking) return None
+        tracking = false
+        @Unsafe
+        {
+            nativeMenuExternalTracking(menu.pointer!!, 0)
+            val selected = nativeMenuSelection(menu.pointer!!)
+            menu.application.mailbox.wake()
+            return if (selected == 0L) None else Some(MenuItemId(selected))
+        }
+    }
+
+    /**
+     * Reports an item selected by a host that does not invoke the native menu's action.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun activate(item: MenuItemId): Boolean {
+        requireActive()
+        if (!acceptsActions || closeRequested || menu.phase != MenuState.Open) return false
+        val node = menu.findItem(item) ?: return false
+        if (!node.enabled() || node.prepared.kind >= 3) return false
+        @Unsafe
+        {
+            return nativeMenuActivate(menu.pointer!!, item.value) != 0
+        }
+    }
+
+    /**
+     * Maps the actual native command number; never truncates a public identity.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    @Unsafe
+    public fun itemForNativeCommand(command: Int): MenuItemId? {
+        requireActive()
+        val value = nativeMenuItemForCommand(menu.pointer!!, command)
+        return if (value == 0L) None else Some(MenuItemId(value))
+    }
+
+    /**
+     * Releases this resource and its native registrations.
+     *
+     * @throws scoop.window.WindowException If native menu is still tracking.
+     */
+    public override fun close() {
+        menu.application.checkThread()
+        if (closed) return
+        if (tracking || menu.busy())
+            throw WindowException("native menu is still tracking", WindowErrorKind.ResourceBusy)
+        closed = true
+        acceptsActions = false
+        closeCallback = None
+        menu.settleUse()
+        menu.application.mailbox.wake()
+    }
+
+    /** Retires this use immediately; the borrower still ends tracking and closes it. */
+    public fun cancel() {
+        menu.application.checkThread()
+        if (closed || !acceptsActions) return
+        acceptsActions = false
+        @Unsafe
+        {
+            nativeMenuCancel(menu.pointer!!)
+        }
+        menu.application.mailbox.wake()
+    }
+
+    internal fun requestClose() {
+        if (closeRequested || closed) return
+        closeRequested = true
+        cancel()
+        val callback = closeCallback
+        closeCallback = None
+        menu.application.mailbox.postControl { if (!closed) callback!!() }
+    }
+
+    private fun requireActive() {
+        menu.application.checkThread()
+        if (closed || menu.pointer == None)
+            throw WindowException("native menu lease", WindowErrorKind.InvalidState)
+    }
+}
+
+/**
+ * The borrower must detach and close this lease when requestClose is delivered.
+ *
+ * @throws scoop.window.WindowException If the native operation fails or the window, menu, or session
+ *   is unavailable.
+ */
+@Unsafe
+public fun Menu.acquireNativeMenu(requestClose: () -> Unit): NativeMenuLease {
+    owner.requireUnused()
+    val lease = NativeMenuLease(owner, NativeMenuUseId(owner.takeUseSerial()), Some(requestClose))
+    checkNativeStatus(
+        nativeMenuBind(owner.pointer!!, 3, lease.id.value, None),
+        "borrow native menu"
+    )
+    owner.use = Some(MenuUse.Native(lease))
+    return lease
+}

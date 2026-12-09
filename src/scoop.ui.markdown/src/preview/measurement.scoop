@@ -1,0 +1,340 @@
+package scoop.ui.markdown
+
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.markdown.*
+import scoop.math.max
+import scoop.ui.*
+
+/** A current rendered hit with original-source mapping, syntax identity and visual affinity. */
+public class MarkdownPreviewHit internal constructor(
+    /** Original-source UTF-8 position selected by the hit. */
+    public val position: MarkdownPosition,
+    /** Position in the displayed, possibly expanded source snapshot. */
+    public val previewPosition: MarkdownPosition,
+    /** Original source interval represented by the hit, including generated-content mapping. */
+    public val sourceRange: MarkdownRange,
+    /** Whether the hit belongs to content produced by resource processing. */
+    public val generated: Boolean,
+    /** Node identity belonging to the displayed parse used by this hit. */
+    public val node: MarkdownNodeId,
+    /** Visual side of a wrapped or bidirectional text boundary. */
+    public val affinity: TextAffinity,
+    internal val action: MdDisplayAction?,
+    internal val blockKey: MdDisplayKey,
+    internal val cellIndex: Long,
+    internal val textPosition: TextPosition,
+    internal val document: MarkdownParsedDocument,
+    internal val presentation: MdRichPresentation? = None,
+    internal val local: Boolean = false
+)
+
+internal class MdPreviewRows(val rows: Array<MdPreviewMeasuredRow>) {
+    var owners = 1L
+    fun retain(): MdPreviewRows {
+        owners += 1L;
+        return this
+    }
+    fun release() {
+        owners -= 1L
+        if (owners == 0L)
+            for (row in rows)
+                row.resource.release()
+    }
+}
+
+/** A retained frame owns its layouts independently of later measurements or parse publication. */
+public class MarkdownPreviewMeasurement internal constructor(
+    /** Viewport layout metrics for this independently retained measurement. */
+    public val metrics: LayoutMetrics,
+    internal val document: MarkdownParsedDocument?,
+    internal val selection: MarkdownSelection?,
+    internal val heights: MdHeights,
+    internal val rows: Array<MdPreviewMeasuredRow>,
+    internal val scroll: ScrollLayout,
+    internal val requestRevision: ULong,
+    internal val padding: Double,
+    /** Visible rows whose complete native resources were reused for the requested width. */
+    public val reusedLayoutCount: Long,
+    ownership: MdPreviewRows? = None,
+    internal val presentation: MdRichPresentation? = None,
+    internal val inputRevision: Long = -1L,
+    internal val marked: MarkdownRange? = None,
+    internal val searchResult: MarkdownSearchResult? = None,
+    internal val folds: MdFoldProjection? = None,
+    internal val gutter: Double = 0.0,
+    internal val visibleMatches: MdVisibleMatches? = None,
+    /** Block-layout column in scroll-content coordinates. Its height follows virtual row estimates; unwrapped blocks may overflow its width. */
+    public val contentBounds: Rect = Rect(
+        padding + gutter,
+        padding,
+        max(0.0, scroll.snapshot.viewport.width - padding * 2.0 - gutter),
+        heights.total
+    )
+) : Closeable {
+    private val owner = ownership ?: MdPreviewRows(rows)
+    private var closed = false
+    /** Original source revision displayed by this measurement, or None before content is available. */
+    public val sourceRevision: Long?
+        get() = when (presentation) {
+            case Some(val local) -> Some(local.changes.snapshot.revision)
+            case None -> document?.snapshot?.revision
+        }
+    /** Retained full parse baseline; active local rich content may represent a newer source revision. */
+    public val parsed: MarkdownParsedDocument? get() = document
+    /** Number of rows measured in the visible and overscan interval. */
+    public val measuredBlockCount: Long get() = rows.size
+    /** Total projected block-row count, including rows outside the viewport. */
+    public val blockCount: Long get() = heights.count
+    /** Logical bounded scrolling state represented by this measurement. */
+    public val scrollSnapshot: ScrollSnapshot get() = scroll.snapshot
+    /** Scroll presentation translation including active overscroll. */
+    public val presentationOffset: Point get() = scroll.presentationOffset
+    /** Presentation-only displacement beyond the bounded scroll position. */
+    public val overscroll: Point get() = scroll.overscroll
+    internal val contentX: Double get() = contentBounds.x
+    /** Projected document row ordinals represented by the retained visible rows. */
+    public val blockIndices: Array<Long> get() = Array<Long>(rows.size) { at -> rows[at].index }
+
+    internal fun retain(): MarkdownPreviewMeasurement {
+        if (closed) throw IllegalStateException(Some("Markdown preview measurement is closed"))
+        return MarkdownPreviewMeasurement(
+            metrics,
+            document,
+            selection,
+            heights,
+            rows,
+            scroll,
+            requestRevision,
+            padding,
+            reusedLayoutCount,
+            Some(owner.retain()),
+            presentation,
+            inputRevision,
+            marked,
+            searchResult,
+            folds,
+            gutter,
+            visibleMatches,
+            contentBounds
+        )
+    }
+
+    internal fun row(index: Long): MdPreviewMeasuredRow? {
+        for (item in rows)
+            if (item.index == index) return Some(item)
+        return None
+    }
+
+    internal fun hit(point: Point): MarkdownPreviewHit? {
+        val model = document ?: return None
+        if (heights.visibleCount == 0L) return None
+        var index = heights.indexAt(point.y - padding)
+        if (index == heights.count) index = heights.previousVisible(index)
+        val measured = row(index) ?: return None
+        var source = MarkdownPosition(measured.row.range.start)
+        var affinity = TextAffinity.Downstream
+        var action: MdDisplayAction? = None
+        var selectedCell = 0L
+        var textPosition = TextPosition(0L)
+        if (measured.resource.cells.size > 0L) {
+            var cellIndex = 0L
+            while (
+                cellIndex +
+                    1L <
+                    measured.resource.cells.size &&
+                    point.x -
+                    contentX >=
+                    measured.resource.cells[cellIndex + 1L].origin.x -
+                    6.0
+            )
+                cellIndex += 1L
+            val cell = measured.resource.cells[cellIndex]
+            val text = measured.row.cells[cellIndex]
+            val hit = cell
+                .text
+                .layout
+                .hitTest(
+                    Point(
+                        point.x - contentX - cell.origin.x,
+                        point.y - padding - heights.prefix(index) - cell.origin.y
+                    )
+                )
+            val displayed = cell.text.display.toDocument(hit)
+            selectedCell = cellIndex
+            textPosition = displayed
+            affinity = hit.affinity
+            source = text
+                .sourceAt(
+                    displayed.byteOffset,
+                    if (hit.affinity == TextAffinity.Upstream)
+                        MarkdownBias.Before
+                    else
+                        MarkdownBias.After
+                )
+            action = text
+                .actionAt(
+                    if (hit.affinity == TextAffinity.Upstream && displayed.byteOffset > 0L)
+                        displayed.byteOffset - 1L
+                    else
+                        displayed.byteOffset
+                )
+        }
+        when (action) {
+            case None ->
+                when (measured.row.sourceAction) {
+                    case Some(val range) -> action = Some(MdDisplayAction.Source(range))
+                    case None -> Unit
+                }
+            case Some(_) -> Unit
+        }
+        val local = presentation?.isLocal(index, selectedCell) ?: false
+        var generated = measured.row.generated
+        when (if (local) None else model.processed) {
+            case Some(val processed) -> {
+                for (
+                    entry in processed
+                        .sourceMap
+                        .origins(
+                            MarkdownRange(source.byteOffset, source.byteOffset)
+                        )
+                )
+                    when (entry.origin) {
+                        case MarkdownSourceOrigin.Generated(_, _, _) -> generated = true
+                        else -> Unit
+                    }
+            }
+
+            case None -> Unit
+        }
+        val bias = if (affinity == TextAffinity.Upstream)
+            MarkdownBias.Before
+        else
+            MarkdownBias.After
+        val original = mdFrameCellOriginal(model, presentation, index, selectedCell, source, bias)
+        val range = if (presentation?.isActive(index, selectedCell) ?: false)
+            presentation!!.activeSourceRange
+        else
+            mdFrameRowRange(model, presentation, index, measured.row.range)
+        return Some(
+            MarkdownPreviewHit(
+                original,
+                if (local) mdFrameExpanded(model, presentation, original, bias) else source,
+                range,
+                generated,
+                measured.row.node,
+                affinity,
+                action,
+                measured.row.key,
+                selectedCell,
+                textPosition,
+                model,
+                presentation,
+                local
+            )
+        )
+    }
+
+    internal fun caret(position: MarkdownPosition, bias: MarkdownBias = MarkdownBias.After): Rect? {
+        val model = document ?: return None
+        val index = mdFrameRowAt(model, presentation, position, bias)
+        val measured = row(index) ?: return None
+        if (measured.resource.cells.size == 0L)
+            return Some(
+                Rect(contentX, padding + heights.prefix(index), 1.0, measured.resource.height)
+            )
+        val cellIndex = mdFrameColumn(model, presentation, index, position, bias)
+        val cell = measured.resource.cells[cellIndex]
+        val text = measured.row.cells[cellIndex]
+        val raw = TextPosition(
+            text
+                .textAt(
+                    mdFrameCellPosition(
+                        model,
+                        presentation,
+                        index,
+                        cellIndex,
+                        position,
+                        bias
+                    )
+                        .byteOffset,
+                    bias
+                ),
+            if (bias == MarkdownBias.Before) TextAffinity.Upstream else TextAffinity.Downstream
+        )
+        var displayed = cell.text.display.toDisplay(raw)
+        val boundaries = cell.text.layout.graphemeBoundaries
+        val boundary = mdSourceBoundaryIndex(boundaries, displayed.byteOffset)
+        if (boundary < boundaries.size && boundaries[boundary] != displayed.byteOffset)
+            displayed = TextPosition(
+                if (bias == MarkdownBias.Before && boundary > 0L)
+                    boundaries[boundary - 1L]
+                else
+                    boundaries[boundary],
+                displayed.affinity
+            )
+        val rect = cell.text.layout.caret(displayed) ?: return None
+        return Some(
+            Rect(
+                contentX + cell.origin.x + rect.x,
+                padding + heights.prefix(index) + cell.origin.y + rect.y,
+                rect.width,
+                rect.height
+            )
+        )
+    }
+
+    internal fun hitCaret(hit: MarkdownPreviewHit): Rect? {
+        val model = document ?: return None
+        val index = mdFrameRowForKey(model, presentation, hit.blockKey) ?: return None
+        val measured = row(index) ?: return None
+        if (hit.cellIndex >= measured.resource.cells.size)
+            return Some(
+                Rect(contentX, padding + heights.prefix(index), 1.0, measured.resource.height)
+            )
+        val cell = measured.resource.cells[hit.cellIndex]
+        val rect = cell.text.layout.caret(cell.text.display.toDisplay(hit.textPosition)) ?:
+            return None
+        return Some(
+            Rect(
+                contentX + cell.origin.x + rect.x,
+                padding + heights.prefix(index) + cell.origin.y + rect.y,
+                rect.width,
+                rect.height
+            )
+        )
+    }
+
+    /** Releases this measurement's independent paragraph, image and row ownership. */
+    public override fun close() {
+        if (closed) return
+        closed = true
+        owner.release()
+    }
+}
+
+internal fun mdPreviewExpanded(
+    model: MarkdownParsedDocument,
+    position: MarkdownPosition,
+    bias: MarkdownBias = MarkdownBias.After
+): MarkdownPosition = when (model.processed) {
+    case Some(val processed) -> processed.sourceMap.expandedAt(position, bias)
+    case None -> position
+}
+
+internal fun mdPreviewOriginal(
+    model: MarkdownParsedDocument,
+    position: MarkdownPosition,
+    bias: MarkdownBias = MarkdownBias.After
+): MarkdownPosition = when (model.processed) {
+    case Some(val processed) -> processed.sourceMap.sourceAt(position, bias)
+    case None -> position
+}
+
+internal fun mdPreviewOriginalRange(
+    model: MarkdownParsedDocument,
+    range: MarkdownRange
+): MarkdownRange = when (model.processed) {
+    case Some(val processed) -> processed.sourceMap.sourceRange(range)
+    case None -> range
+}

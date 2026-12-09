@@ -1,0 +1,293 @@
+package scoop.tests.ui.scroll
+
+import scoop.graphics.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.test.*
+import scoop.tests.surface.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.window.*
+
+@Test
+private class ScrollViewportTest {
+    @Test(useProcess = true)
+    fun `accepted ranges binding replacement animation and disposal share the normal UI lifetime`() {
+        val probe = ScrollProbe()
+        try {
+            UiHost { host, active, event -> probe.event(host, active, event) }.use {
+                host -> Application(
+                    applicationOptions { this.lastWindowPolicy = LastWindowPolicy.Exit }
+                ).run(host)
+            }
+            assertTrue(probe.finished)
+            assertFalse(probe.first.isAttached)
+            assertFalse(probe.second.isAttached)
+            assertFalse(probe.first.isAnimating)
+            assertFalse(probe.first.hasPositionAnimation)
+            assertTrue(probe.view!!.restored())
+            assertEquals(1, probe.discarded)
+            assertTrue(probe.ignoredBinding)
+            assertTrue(probe.corrections > 0)
+            val count = probe.intents.size
+            probe.first.scrollTo(Point(0.0, 0.0))
+            assertEquals(count, probe.intents.size)
+        } finally {
+            probe.frames?.close()
+            probe.view?.close()
+        }
+    }
+}
+
+internal class ScrollProbe {
+    val first = ScrollState(Point(30.0, 120.0))
+    val second = ScrollState()
+    val replacement = ScrollState()
+    val generation = state(0)
+    var window: Window? = None
+    var view: ViewProbe? = None
+    var frames: FrameProbe? = None
+    var ui: UiWindow? = None
+    var scope: ComponentScope? = None
+    var secondScope: ComponentScope? = None
+    var viewport: ScrollViewport? = None
+    var renders = 0
+    var observations = 0
+    var passes = 0
+    var committed = -1
+    var shown = Point(0.0, 0.0)
+    var phase = 0
+    var finished = false
+    var discardNext = false
+    var discarded = 0
+    var lateRequest = false
+    var rebind = false
+    var ignoredBinding = false
+    var previousRenders = 0
+    var adjustment: ScrollAdjustment? = None
+    var secondShown = Point(0.0, 0.0)
+    var secondLate = false
+    val intents = ArrayList<ScrollIntent>()
+    var corrections = 0
+    var secondLateAnimation = false
+    var checkAnimationRange = false
+    val padding = state(ScrollPadding())
+    val edgePoint = state(Point(199.0, 299.0))
+    val edgeFocus = FocusHandle()
+    var edgeArea: InputArea? = None
+    var beforePadding = Rect(0.0, 0.0, 0.0, 0.0)
+    var beforeCorrections = 0
+    var correctionFrame = -1
+    var correctionCount = 0
+
+    fun event(host: UiHost, active: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                val native =
+                    active.createWindow(
+                        windowAttributes {
+                            this.title = "Scoop scroll state"
+                            this.size = LogicalSize(300.0, 160.0)
+                        }
+                    )
+                window = Some(native)
+                native.requestFocus()
+                view = Some(observeWindow(native))
+                frames = Some(observeFrames(native))
+                ui = host.attach(native, { mount -> ScrollScene(this, scope = mount) })
+                active.setControlFlow(
+                    ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(30L))
+                )
+            }
+            case AboutToWait -> {
+                if (!finished && committed == generation.value)
+                    advance()
+            }
+            case NewEvents(StartCause.Deadline) -> fail(
+                Some(
+                    f"scroll state timeout phase=${this @ScrollProbe.phase}, passes=${
+                        this @ScrollProbe.passes
+                    }, visible=${window!!.isVisible}, occluded=${window!!.isOccluded}, focused=${
+                        window!!.isFocused
+                    }, required=${frames!!.snapshot().required}, animating=${
+                        second.isAnimating
+                    }, committed=${committed}, generation=${generation.value}"
+                )
+            )
+            case Window(_, WindowEvent.Destroyed) -> {
+                finished = phase == 17;
+                active.requestExit()
+            }
+            else -> {}
+        }
+    }
+    private fun advance() {
+        if (phase >= 12 && frames!!.snapshot().required)
+            return
+        when (phase) {
+            case 0 -> {
+                if (second.isAnimating)
+                    return
+                assertEquals(
+                    Point(0.0, 100.0),
+                    second.offset,
+                    Some(f"queued first-frame offset was ${second.offset.x}, ${second.offset.y}")
+                )
+                assertEquals(Point(30.0, 120.0), first.offset)
+                assertEquals(Size(500.0, 500.0), first.content)
+                assertTrue(first.isAttached)
+                assertFailsWith<IllegalStateException> { scope!!.scrollViewport(first) }
+                assertFailsWith<IllegalStateException> { viewport!!.state = second }
+                assertTrue(viewport!!.state === first)
+                previousRenders = renders
+                first.animateTo(
+                    Point(80.0, 300.0),
+                    AnimationSpec.Tween(Duration.milliseconds(120L))
+                )
+                assertTrue(first.isAnimating)
+                assertTrue(first.hasPositionAnimation)
+                phase = 1
+            }
+            case 1 -> if (!first.isAnimating && shown == first.offset) {
+                assertEquals(Point(80.0, 300.0), first.offset)
+                assertEquals(previousRenders, renders)
+                assertTrue(observations > 1)
+                first.animateTo(Point(0.0, 0.0), AnimationSpec.Tween(Duration.seconds(3L)))
+                first.cancelAnimation()
+                assertEquals(Point(80.0, 300.0), first.offset)
+                assertFalse(first.isAnimating)
+                assertFalse(first.hasPositionAnimation)
+                discardNext = true
+                generation.value = 1
+                phase = 2
+            }
+            case 2 -> {
+                assertEquals(1, discarded)
+                assertEquals(Size(500.0, 100.0), first.content)
+                assertEquals(Point(80.0, 20.0), first.offset)
+                lateRequest = true
+                generation.value = 2
+                phase = 3
+            }
+            case 3 -> if (!frames!!.snapshot().required && shown == first.offset) {
+                assertEquals(Point(40.0, 350.0), first.offset)
+                rebind = true
+                generation.value = 3
+                phase = 4
+            }
+            case 4 -> if (first.content == Size(500.0, 700.0)) {
+                assertTrue(ignoredBinding)
+                assertTrue(first.isAttached)
+                assertFalse(replacement.isAttached)
+                assertEquals(Point(40.0, 350.0), first.offset)
+                first.animateTo(Point(200.0, 600.0), AnimationSpec.Tween(Duration.seconds(3L)))
+                generation.value = 4
+                phase = 5
+            }
+            case 5 -> {
+                assertFalse(first.isAnimating)
+                assertEquals(Point(0.0, 0.0), first.offset)
+                assertEquals(Point(0.0, 0.0), first.maximum)
+                phase = 6
+                scope!!.requestFrame()
+            }
+            case 6 -> {
+                if (frames!!.snapshot().required)
+                    return
+                assertTrue(frames!!.snapshot().paused)
+                generation.value = 5
+                phase = 7
+            }
+            case 7 -> {
+                assertFalse(first.isAttached)
+                assertTrue(viewport!!.isClosed)
+                viewport!!.close()
+                adjustment = Some(ScrollAdjustment(second.requestRevision, Point(35.0, 160.0)))
+                assertEquals(Point(0.0, 100.0), second.offset)
+                generation.value = 6
+                phase = 8
+            }
+            case 8 -> {
+                assertEquals(Point(35.0, 160.0), second.offset)
+                assertEquals(second.offset, secondShown)
+                if (correctionFrame < 0) {
+                    correctionFrame = passes
+                    correctionCount = corrections
+                    secondScope!!.requestFrame()
+                    return
+                }
+                if (passes == correctionFrame || frames!!.snapshot().required)
+                    return
+                assertEquals(correctionCount, corrections)
+                adjustment = Some(ScrollAdjustment(second.requestRevision, Point(0.0, 0.0)))
+                second.scrollTo(Point(40.0, 180.0))
+                generation.value = 7
+                phase = 9
+            }
+            case 9 -> {
+                assertEquals(Point(40.0, 180.0), second.offset)
+                assertEquals(second.offset, secondShown)
+                adjustment = Some(ScrollAdjustment(second.requestRevision, Point(20.0, 90.0)))
+                secondLate = true
+                generation.value = 8
+                phase = 10
+            }
+            case 10 -> {
+                if (!frames!!.snapshot().required && secondShown == second.offset) {
+                    assertEquals(Point(55.0, 200.0), second.offset)
+                    phase = 11
+                    adjustment = Some(ScrollAdjustment(second.requestRevision, Point(45.0, 150.0)))
+                    secondLateAnimation = true
+                    generation.value = 9
+                }
+            }
+            case 11 -> {
+                if (!second.isAnimating && !frames!!.snapshot().required) {
+                    assertEquals(Point(15.0, 70.0), second.offset)
+                    adjustment = None
+                    padding.value = ScrollPadding(right = 12.0, bottom = 14.0)
+                    phase = 12
+                }
+            }
+            case 12 -> {
+                assertEquals(Size(212.0, 314.0), second.content)
+                assertEquals(Size(200.0, 300.0), second.snapshot.bodySize)
+                assertEquals(Size(88.0, 66.0), second.snapshot.visibleSize)
+                assertEquals(Point(15.0, 70.0), second.offset)
+                assertTrue(edgeFocus.requestFocus())
+                phase = 13
+            }
+            case 13 -> if (!edgeFocus.isPending && !frames!!.snapshot().required) {
+                assertTrue(edgeFocus.hasFocus)
+                assertEquals(Point(112.0, 234.0), second.offset)
+                assertEquals(Some(Rect(217.0, 75.0, 1.0, 1.0)), edgeArea!!.visibleBounds)
+                second.scrollTo(Point(15.0, 70.0))
+                phase = 14
+            }
+            case 14 -> {
+                assertEquals(Point(15.0, 70.0), second.offset)
+                beforePadding = edgeArea!!.toWindow(Rect(199.0, 299.0, 1.0, 1.0))!!
+                beforeCorrections = corrections
+                padding.value = ScrollPadding(left = 12.0, bottom = 14.0)
+                phase = 15
+            }
+            case 15 -> {
+                assertEquals(Point(27.0, 70.0), second.offset)
+                assertEquals(beforePadding, edgeArea!!.toWindow(Rect(199.0, 299.0, 1.0, 1.0))!!)
+                assertEquals(beforeCorrections + 1, corrections)
+                edgePoint.value = Point(0.0, 0.0)
+                second.reveal(Rect(0.0, 0.0, 1.0, 1.0))
+                phase = 16
+            }
+            case 16 -> {
+                assertEquals(Point(0.0, 0.0), second.offset)
+                assertEquals(Some(Rect(142.0, 10.0, 1.0, 1.0)), edgeArea!!.visibleBounds)
+                assertTrue(edgeFocus.hasFocus)
+                phase = 17
+                ui!!.close()
+                window!!.requestDestroy()
+            }
+            else -> {}
+        }
+    }
+}

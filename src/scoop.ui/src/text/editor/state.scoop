@@ -1,0 +1,289 @@
+package scoop.ui.text
+
+import scoop.graphics.text.*
+import scoop.ui.*
+import scoop.window.*
+import scoop.window.accessibility.SemanticTextDocument
+
+/** Observable plain text and edit history, independent of any mounted editor. */
+public class TextEditorState public constructor(
+    text: String = "",
+    selection: Utf8Selection? = None
+) {
+    internal val storage = state(editorInitial(text, selection))
+    internal val history = EditorHistory()
+    internal var composition: EditorComposition? = None
+    internal var contentRevision = 0L
+    private var activeHost: TextEditHost? = None
+    internal var inputStarter: TextInputStarter? = None
+    internal val semanticDocuments = ArrayList<SemanticTextDocument>()
+
+    internal fun checkHost(host: TextEditHost) {
+        storage.checkMutation()
+        when (activeHost) {
+            case Some(val value) ->
+                requireUi(
+                    value === host,
+                    "text state already has an active editor"
+                )
+            case None -> {}
+        }
+    }
+    internal fun attachHost(host: TextEditHost) {
+        checkHost(host)
+        inputStarter?.cancel()
+        activeHost = Some(host)
+    }
+    internal fun ownsHost(host: TextEditHost): Boolean = when (activeHost) {
+        case Some(val value) -> value === host
+        case None -> false
+    }
+    internal fun detachHost(host: TextEditHost): Boolean {
+        storage.checkMutation()
+        if (!ownsHost(host)) return false
+        activeHost = None
+        return true
+    }
+
+    /** Observes the document while excluding an active composition's temporary text. */
+    public val committedText: String
+        get() {
+            val current = storage.value
+            return (composition?.baseline ?: current).input.surroundingText
+        }
+
+    /** State of the platform text-input session. */
+    public val inputState: TextInputState get() = storage.value.input
+    /** Text displayed by this element. */
+    public val text: String get() = inputState.surroundingText
+    /** Current selection or the policy used to select items. */
+    public val selection: Utf8Selection get() = inputState.selection
+    /** UTF-8 byte range being composed by the input method, or None. */
+    public val markedRange: Utf8Range? get() = inputState.markedRange
+    /** Change counter for this state snapshot. */
+    public val revision: Long get() = inputState.revision
+    /** Whether the input method has an active composition. */
+    public val isComposing: Boolean get() = markedRange != None
+    /** Anchor used to position or retain the visible content. */
+    public val anchor: TextPosition get() = storage.value.endpoints.anchor
+    /** Cursor displayed while the pointer is over this element. */
+    public val cursor: TextPosition get() = storage.value.endpoints.cursor
+    /** Whether there is an edit available to undo. */
+    public val canUndo: Boolean
+        get() {
+            storage.value
+            return isComposing || history.undoDelta != None
+        }
+    /** Whether there is an undone edit available to reapply. */
+    public val canRedo: Boolean
+        get() {
+            storage.value
+            return history.redoDelta != None
+        }
+
+    /** Replaces the control's current selection. */
+    public fun setSelection(value: Utf8Selection): Boolean = setSelection(
+        TextPosition(value.anchor),
+        TextPosition(value.cursor)
+    )
+
+    /**
+     * Replaces the control's current selection.
+     *
+     * @throws IllegalArgumentException If a selection endpoint is outside the document or splits a
+     *   UTF-8 scalar.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun setSelection(anchor: TextPosition, cursor: TextPosition): Boolean {
+        storage.checkMutation()
+        val previous = storage.value
+        val input = TextInputState(
+            previous.input.surroundingText,
+            Utf8Selection(anchor.byteOffset, cursor.byteOffset)
+        )
+        input.validate()
+        val edits = endingComposition(previous)
+        return publish(
+            EditorValue(input, anchor.affinity, cursor.affinity),
+            None,
+            EditorHistoryChange.Append(edits.toArray(), true, true)
+        )
+    }
+
+    /** Replaces the specified item or current content. */
+    public fun replace(range: Utf8Range, text: String): Boolean = edit(
+        range,
+        text,
+        EditorEditKind.Separate
+    )
+
+    internal fun edit(range: Utf8Range, text: String, kind: EditorEditKind): Boolean {
+        storage.checkMutation()
+        val previous = storage.value
+        val next = EditorValue(
+            editorVersion(previous, 0L)
+                .input
+                .apply(
+                    TextInputBatch(
+                        None,
+                        [TextInputOperation.Commit(text, TextReplacement.Range(range))]
+                    )
+                )
+        )
+        val edits = endingComposition(previous)
+        appendEditorDelta(edits, previous, next, kind)
+        val boundary = isComposing || kind == EditorEditKind.Separate
+        return publish(next, None, EditorHistoryChange.Append(edits.toArray(), boundary, boundary))
+    }
+
+    /**
+     * Replaces the document's complete text.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun replaceAll(text: String, selection: Utf8Selection? = None): Boolean {
+        storage.checkMutation()
+        return publish(editorInitial(text, selection), None, EditorHistoryChange.Reset)
+    }
+
+    /** Applies the supplied platform text input event. */
+    public fun applyInput(
+        batch: TextInputBatch,
+        policy: TextEditPolicy = textEditPolicy(),
+        source: TextEditSource = TextEditSource.NativeInput
+    ): Boolean = applyEditorInput(this, batch, policy = policy, source = source)
+
+    /** Applies the supplied text edit and updates selection. */
+    public fun applyEdit(
+        range: Utf8Range,
+        text: String,
+        policy: TextEditPolicy,
+        source: TextEditSource = TextEditSource.Programmatic
+    ): Boolean = prepareEditorEdit(this, range, text, policy, source).publish(this, false)
+
+    /**
+     * Cancels the input method's current composition.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun cancelComposition(): Boolean {
+        storage.checkMutation()
+        val baseline = composition?.baseline ?: return false
+        return publish(baseline, None, EditorHistoryChange.Break)
+    }
+
+    /**
+     * Restores the state before the most recent undoable edit.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun undo(): Boolean {
+        storage.checkMutation()
+        val value = composition?.baseline ?: storage.value
+        when (history.undoDelta) {
+            case Some(val delta) ->
+                return publish(
+                    replayEditorDelta(value, delta, true),
+                    None,
+                    EditorHistoryChange.Undo
+                )
+            case None ->
+                return if (isComposing) publish(value, None, EditorHistoryChange.Break) else false
+        }
+    }
+
+    /**
+     * Reapplies the most recently undone edit.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun redo(): Boolean {
+        storage.checkMutation()
+        val delta = history.redoDelta ?: return false
+        return publish(
+            replayEditorDelta(composition?.baseline ?: storage.value, delta, false),
+            None,
+            EditorHistoryChange.Redo
+        )
+    }
+
+    /**
+     * Ends the current group of edits so that the next edit is undone separately.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun breakUndoGroup() {
+        storage.checkMutation()
+        history.breakGroup()
+    }
+
+    private fun endingComposition(previous: EditorValue): ArrayList<EditorDelta> {
+        val edits = ArrayList<EditorDelta>()
+        when (composition) {
+            case Some(val baseline) ->
+                appendEditorDelta(
+                    edits,
+                    baseline.baseline,
+                    previous,
+                    EditorEditKind.Separate
+                )
+            case None -> {}
+        }
+        return edits
+    }
+
+    /** Preparation validates first; publication reuses the transaction's mutation guard. */
+    internal fun publish(
+        next: EditorValue,
+        baseline: EditorComposition?,
+        change: EditorHistoryChange,
+        forceRevision: Boolean = false,
+        mapping: EditorOffsetMap? = None
+    ): Boolean {
+        val previous = storage.value
+        val a = previous.input
+        val b = next.input
+        activeHost?.checkDocument((baseline?.baseline ?: next).input.surroundingText)
+        val revise = forceRevision ||
+            a.surroundingText !=
+            b.surroundingText ||
+            a.selection !=
+            b.selection ||
+            a.markedRange !=
+            b.markedRange
+        requireUi(!revise || a.revision < 9223372036854775807L, "text revision overflow")
+        val value = editorVersion(
+            next,
+            a.revision + if (revise) 1L else 0L
+        )
+        val compositionChanged = when (baseline) {
+            case Some(val nextComposition) ->
+                when (composition) {
+                    case Some(val previousComposition) -> nextComposition !== previousComposition
+                    case None -> true
+                }
+            case None ->
+                when (composition) {
+                    case Some(_) -> true
+                    case None -> false
+                }
+        }
+        val changed = value != previous || compositionChanged
+        mapEditorSemanticDocuments(this, previous, value, change, mapping)
+        val changedHistory = history.apply(change)
+        composition = baseline
+        if (a.surroundingText != b.surroundingText) contentRevision = value.input.revision
+        if (changed || changedHistory) storage.publish(value)
+        if (changed) {
+            activeHost?.modelChanged()
+            inputStarter?.modelChanged()
+        }
+        return changed || changedHistory
+    }
+}

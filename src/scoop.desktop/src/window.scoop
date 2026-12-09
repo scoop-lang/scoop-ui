@@ -1,0 +1,223 @@
+package scoop.desktop
+
+import scoop.window.*
+import scoop.window.native.*
+
+/** Desktop integration attached to one native window. */
+public class DesktopWindow internal constructor(private val owner: DesktopWindowOwner) : Closeable {
+    /** Whether the desktop resource or controller has been released. */
+    public val isClosed: Boolean
+        get() {
+            owner.application.checkThread();
+            return owner.closed
+        }
+    /**
+     * Returns the desktop or tray operations supported by this backend.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun capabilities(): DesktopWindowCapabilities {
+        owner.requireOpen()
+        @Unsafe
+        {
+            val flags = nativeWindowCapabilities(owner.pointer!!)
+            return DesktopWindowCapabilities(
+                flags.and(1) != 0,
+                flags.and(2) != 0,
+                flags.and(4) != 0,
+                flags.and(8) != 0,
+                flags.and(16) != 0
+            )
+        }
+    }
+    /**
+     * Sets or clears the native application or window icon.
+     *
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun setIcon(image: DesktopImage?): RequestStatus {
+        owner.requireOpen()
+        if (!capabilities().windowIcon) return RequestStatus.Unsupported
+        if (sameDesktopImage(owner.icon, image) && owner.iconStatus != None)
+            return owner.iconStatus!!
+        val result = withDesktopImage(image) { native ->
+            @Unsafe
+            {
+                return@withDesktopImage desktopStatus(
+                    nativeWindowIcon(owner.pointer!!, native),
+                    "window icon"
+                )
+            }
+        }
+        owner.icon = image
+        owner.iconStatus = Some(result)
+        return result
+    }
+    /**
+     * Sets or clears the window's desktop overlay icon.
+     *
+     * @throws IllegalArgumentException If description contains NUL.
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun setOverlayIcon(image: DesktopImage?, description: String = ""): RequestStatus {
+        owner.requireOpen()
+        checkDesktopText(description)
+        if (!capabilities().overlayIcon) return RequestStatus.Unsupported
+        if (sameDesktopImage(owner.overlay, image) &&
+            owner.overlayDescription ==
+            description &&
+            owner.overlayStatus !=
+            None
+        )
+            return owner.overlayStatus!!
+        val result = withDesktopImage(image) { native ->
+            @Unsafe
+            {
+                return@withDesktopImage description
+                    .withUtf8Bytes { text, length ->
+                        @Unsafe
+                        {
+                            return@withUtf8Bytes desktopStatus(
+                                nativeWindowOverlay(owner.pointer!!, native, text, length),
+                                "taskbar overlay"
+                            )
+                        }
+                    }
+            }
+        }
+        owner.overlay = image
+        owner.overlayDescription = description
+        owner.overlayStatus = Some(result)
+        return result
+    }
+    /**
+     * Updates the window's desktop progress indicator.
+     *
+     * @throws IllegalArgumentException If taskbar progress range is invalid.
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun setProgress(progress: DesktopProgress): RequestStatus {
+        owner.requireOpen()
+        var state = 0
+        var completed = 0UL
+        var total = 0UL
+        when (progress) {
+            case None -> {}
+            case Indeterminate -> state = 1
+
+            case Normal(val value, val limit) -> {
+                state = 2;
+                completed = value;
+                total = limit
+            }
+
+            case Paused(val value, val limit) -> {
+                state = 3;
+                completed = value;
+                total = limit
+            }
+
+            case Error(val value, val limit) -> {
+                state = 4;
+                completed = value;
+                total = limit
+            }
+        }
+        if (state >= 2 && (total == 0UL || completed > total))
+            throw IllegalArgumentException(Some("invalid taskbar progress range"))
+        if (!capabilities().progress) return RequestStatus.Unsupported
+        @Unsafe
+        {
+            return desktopStatus(
+                nativeWindowProgress(owner.pointer!!, state, completed, total),
+                "taskbar progress"
+            )
+        }
+    }
+    /** Sets or clears the caption used for the minimized window. */
+    public fun setMiniwindowCaption(value: String?): RequestStatus = owner.caption(value, false)
+    /** Sets or clears the window's desktop thumbnail tooltip. */
+    public fun setThumbnailTooltip(value: String?): RequestStatus = owner.caption(value, true)
+    /** Releases this desktop resource and its native registrations. */
+    public override fun close() {
+        owner.close()
+    }
+}
+
+internal class DesktopWindowOwner(val application: DesktopOwner, val window: Window) {
+    var pointer: Ptr<Unit>? = None
+    var lease: NativeWindowLease? = None
+    var closed = false
+    var icon: DesktopImage? = None
+    var iconStatus: RequestStatus? = None
+    var overlay: DesktopImage? = None
+    var overlayDescription = ""
+    var overlayStatus: RequestStatus? = None
+    fun requireOpen() {
+        application.requireOpen()
+        if (closed) throw WindowException("desktop window", WindowErrorKind.InvalidState)
+    }
+    fun initialize() {
+        @Unsafe
+        {
+            lease = Some(application.resource!!.acquireWindow(window, Some({ close() })))
+            try {
+                pointer = Some(
+                    desktopCreated(
+                        nativeWindowCreate(application.pointer!!, platformWindow(lease!!)),
+                        "attach desktop window"
+                    )
+                )
+            } catch (error: Throwable) {
+                lease!!.close()
+                lease = None
+                throw error
+            }
+        }
+    }
+    fun caption(value: String?, thumbnail: Boolean): RequestStatus {
+        requireOpen()
+        checkDesktopText(value ?: "")
+        @Unsafe
+        {
+            return (value ?: "")
+                .withUtf8Bytes { text, length ->
+                    @Unsafe
+                    {
+                        return@withUtf8Bytes desktopStatus(
+                            nativeWindowCaption(
+                                pointer!!,
+                                if (thumbnail) 1 else 0,
+                                text,
+                                length
+                            ),
+                            "desktop caption"
+                        )
+                    }
+                }
+        }
+    }
+    fun close() {
+        application.checkThread()
+        if (closed) return
+        closed = true
+        @Unsafe
+        {
+            if (pointer != None) nativeWindowDestroy(pointer!!)
+        }
+        pointer = None
+        icon = None
+        overlay = None
+        lease?.close()
+        lease = None
+        for (index in 0L..<application.windows.size)
+            if (application.windows[index] === this) {
+                application.windows.removeAt(index)
+                break
+            }
+    }
+}

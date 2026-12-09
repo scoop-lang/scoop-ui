@@ -1,0 +1,410 @@
+package scoop.window
+
+import scoop.window.native.NativeWindowLease
+import scoop.window.accessibility.AccessibilityProvider
+import scoop.window.accessibility.SemanticIdentity
+
+/** Mutable creation attributes, copied before creating the native object. */
+public class WindowAttributes internal constructor(
+    /** Title requested for the window or native dialog. */
+    public val title: String = "Scoop",
+    /** Content dimensions in logical units. */
+    public val size: LogicalSize = LogicalSize(800.0, 600.0),
+    /** Whether this item is visible. */
+    public val visible: Boolean = true,
+    /** Frame or frame content used by this component. */
+    public val frame: WindowFrame = WindowFrame.System(WindowContentMode.Standard),
+    /** Whether the user can resize the window. */
+    public val resizable: Boolean = true,
+    /** Whether the window permits transparent content. */
+    public val transparent: Boolean = false,
+    /** Whether showing the window also requests activation. */
+    public val requestActivation: Boolean = true,
+    /** Minimum and maximum dimensions requested for the native window. */
+    public val constraints: WindowSizeConstraints = WindowSizeConstraints(),
+    /** Preferred placement of this element. */
+    public val position: DesktopPosition? = None,
+    /** Requested resize step along each dimension, when supported. */
+    public val resizeIncrements: LogicalSize? = None,
+    /** Native title bar buttons requested for the window. */
+    public val buttons: WindowButtons = WindowButtons(),
+    /** Native stacking level requested for the window. */
+    public val level: WindowLevel = WindowLevel.Normal,
+    /** Requested light or dark appearance; omitted values follow the platform. */
+    public val theme: Theme? = None,
+    /** Background blur requested where supported by the backend. */
+    public val blur: Boolean = false,
+    /** Whether the backend is asked to prevent screen capture of the window content. */
+    public val contentProtected: Boolean = false,
+    /** Native shadow policy requested for the window. */
+    public val shadow: WindowShadow = WindowShadow.System,
+    /** Owner and role relationship of this window to another window. */
+    public val relation: WindowRelation = WindowRelation.Independent,
+    /** Role used by the platform to expose or present this object. */
+    public val role: WindowRole = WindowRole.Normal
+    ,
+    internal val titlebarFlags: Int = 0
+)
+
+/** An explicitly destroyed native window owned by its application's thread. */
+public class Window internal constructor(internal val owner: WindowOwner) {
+    /** Identity of this window, menu, or session within its application. */
+    public val id: WindowId get() = owner.id
+    /** Current lifecycle state reported by this resource. */
+    public val state: WindowState
+        get() {
+            owner.application.checkThread();
+            return owner.phase
+        }
+    /** Current logical size, scale, and native frame metrics. */
+    public val metrics: WindowMetrics?
+        get() {
+            owner.application.checkThread();
+            return platformObservedMetrics(owner)
+        }
+    /**
+     * Creates an inactive, owner-thread deadline that closes with this window.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun createDeadline(callback: () -> Unit): WindowDeadline {
+        owner.requireOpen()
+        val value = WindowDeadline(owner, callback)
+        owner.application.deadlines.add(value)
+        return value
+    }
+    /** Whether the window is active and receives input. */
+    public val activity: WindowActivity get() = owner.activitySnapshot()
+    /**
+     * Observes changes without acquiring a native lease or requesting frames.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun observeActivity(callback: (WindowActivity) -> Unit): Closeable {
+        owner.requireOpen()
+        val value = WindowActivityObserver(owner, owner.activitySnapshot(), callback)
+        owner.activityObservers.add(value)
+        return value
+    }
+    /**
+     * Coalesces a redraw until this window can draw; never calls a handler recursively.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun requestRedraw() {
+        owner.requireOpen();
+        owner.dirty = true;
+        owner.application.mailbox.wake()
+    }
+    /** Starts Closing; existing leases delay the eventual Destroyed event. */
+    public fun requestDestroy() {
+        owner.application.checkThread();
+        owner.close()
+    }
+    /**
+     * Sends the same close request as a frame button, without bypassing application policy.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun requestClose(): Boolean {
+        owner.requireOpen()
+        if (owner.inputBlocked || !owner.buttons.close) return false
+        val window = owner
+        val application = owner.application
+        return application
+            .mailbox
+            .post {
+                if ((
+                    window.phase == WindowState.Open || window.phase == WindowState.PendingConfigure
+                ) &&
+                    !window.inputBlocked &&
+                    window.buttons.close
+                )
+                    application
+                        .handler!!
+                        .onEvent(
+                            application.active,
+                            ApplicationEvent.Window(window.id, WindowEvent.CloseRequested)
+                        )
+            }
+    }
+    /**
+     * Requests a content size; native geometry notifications report the observed result.
+     *
+     * @throws IllegalArgumentException If a layout dimension is negative or not finite, or constraints
+     *   contain inconsistent bounds.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun requestSize(size: LogicalSize): RequestStatus {
+        owner.requireOpen();
+        checkSize(size);
+        owner.constraints.check(size)
+        size.toPhysical(1.0)
+        @Unsafe
+        {
+            return nativeRequestStatus(
+                nativeWindowSize(owner.pointer!!, size.width, size.height),
+                "size",
+                RequestStatus.Requested
+            )
+        }
+    }
+    /**
+     * Updates the native window's title text.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun setTitle(title: String) {
+        owner.requireOpen()
+        @Unsafe
+        {
+            title
+                .withUtf8Bytes { pointer, count ->
+                    @Unsafe
+                    {
+                        checkNativeStatus(
+                            nativeWindowTitle(owner.pointer!!, pointer, count),
+                            "title"
+                        )
+                    }
+                }
+        }
+    }
+    /**
+     * Requests showing or hiding the native window.
+     *
+     * @throws scoop.window.WindowException If the native window or desktop operation is unsupported,
+     *   unavailable, or fails.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun setVisible(visible: Boolean): RequestStatus {
+        owner.requireOpen()
+        if (visible && owner.hasModal)
+            throw WindowException("modal visibility", WindowErrorKind.InvalidState)
+        if (!visible) {
+            owner.application.cancelOwnedFileDialogs(owner, FileDialogCancelReason.OwnerHidden)
+            owner.application.cancelOwnedModals(owner, ModalCancelReason.OwnerHidden)
+            when (owner.modalSession) {
+                case Some(val session) ->
+                    session
+                        .end(
+                            ModalResult.Cancelled(ModalCancelReason.WindowHidden)
+                        )
+                case None -> {}
+            }
+        }
+        owner.requestedVisible = visible
+        @Unsafe
+        {
+            checkNativeStatus(
+                nativeWindowVisible(
+                    owner.pointer!!,
+                    if (visible && !owner.visibilitySuppressed) 1 else 0
+                ),
+                "visible"
+            )
+            owner.metrics = platformWindowMetrics(owner.pointer!!)
+            if (owner.metrics == None) owner.phase = WindowState.PendingConfigure
+        }
+        owner.application.mailbox.wake()
+        owner.application.syncOwnedVisibility()
+        owner.notifyActivity()
+        return RequestStatus.Applied
+    }
+    /**
+     * Asks the window system to activate this window; native events confirm focus.
+     *
+     * @throws scoop.window.WindowException If the native window or desktop operation is unsupported,
+     *   unavailable, or fails.
+     */
+    public fun requestFocus(): RequestStatus {
+        owner.requireInteractive()
+        if (owner.visibilitySuppressed ||
+            (owner.hasModal && owner.modalSession!!.phase != ModalState.Showing)
+        )
+            throw WindowException("focus presentation", WindowErrorKind.InvalidState)
+        owner.requestedVisible = true
+        @Unsafe
+        {
+            val status = nativeRequestStatus(
+                nativeWindowFocus(owner.pointer!!),
+                "focus",
+                RequestStatus.Requested
+            )
+            owner.application.syncOwnedVisibility()
+            owner.notifyActivity()
+            return status
+        }
+    }
+    /** Visibility most recently reported by the native backend. */
+    public val isVisible: Boolean get() = owner.snapshot().visible != 0
+    /** Keyboard focus most recently reported by the native backend. */
+    public val isFocused: Boolean get() = owner.snapshot().focused != 0
+    /** Whether the native backend reports that the window is occluded. */
+    public val isOccluded: Boolean get() = owner.snapshot().occluded != 0
+    /** Theme most recently reported by the native backend. */
+    public val observedTheme: Theme?
+        get() {
+            val value = owner.snapshot().dark
+            return if (value < 0)
+                None
+            else
+                Some(
+                    if (value != 0) Theme.Dark else Theme.Light
+                )
+        }
+    /** Window position in global desktop coordinates, when the backend supports it. */
+    public val desktopPosition: DesktopPosition?
+        get() {
+            val value = owner.snapshot();
+            return if (value.x.isFinite() && value.y.isFinite())
+                Some(DesktopPosition(value.x, value.y))
+            else
+                None
+        }
+    /** Outer window bounds in global desktop coordinates, when available. */
+    public val outerBounds: DesktopRect?
+        get() {
+            val value = owner.snapshot();
+            if (!value.x.isFinite() ||
+                !value.y.isFinite() ||
+                !value.outerWidth.isFinite() ||
+                !value.outerHeight.isFinite()
+            )
+                return None
+            return Some(
+                DesktopRect(DesktopPosition(value.x, value.y), value.outerWidth, value.outerHeight)
+            )
+        }
+    /**
+     * Presentation synchronization belongs to the renderer.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     * @throws scoop.window.WindowException If the native operation fails or the window, menu, or
+     *   session is unavailable.
+     */
+    public fun prePresentNotify() {
+        owner.requireOpen()
+    }
+}
+
+internal class WindowOwner(val application: ApplicationOwner, val id: WindowId, native: Ptr<Unit>) {
+    val semanticIdentity = SemanticIdentity()
+    var accessibility: AccessibilityProvider? = None
+    var dropTarget: DropTarget? = None
+    var dragSource: DragSession? = None
+    var owningWindow: WindowOwner? = None
+    var role: WindowRole = WindowRole.Normal
+    var requestedVisible: Boolean = false
+    var visibilitySuppressed: Boolean = false
+    var inputBlocked: Boolean = false
+    var textCommands: TextCommandAvailability? = None
+    var modalSession: ModalSession? = None
+    val hasOwner: Boolean
+        get() = when (owningWindow) {
+            case Some(_) -> true;
+            case None -> false
+        }
+    val hasModal: Boolean
+        get() = when (modalSession) {
+            case Some(_) -> true;
+            case None -> false
+        }
+    val activityObservers = ArrayList<WindowActivityObserver>()
+    var constraints: WindowSizeConstraints = WindowSizeConstraints()
+    var buttons: WindowButtons = WindowButtons()
+    var pointer: Ptr<Unit>? = Some(native)
+    var phase: WindowState = WindowState.Open
+    var metrics: WindowMetrics? = None
+    var dirty: Boolean = false
+    var closingDelivered: Boolean = false
+    var leases: Long = 0L
+    val closingLeases = ArrayList<NativeWindowLease>()
+    var currentInput: NativeInputDelivery? = None
+    var systemOperationPending: Boolean = false
+    var systemOperationCancelled: Boolean = false
+    var pendingSystemCancellation: InputTime? = None
+    fun requireOpen() {
+        application.checkThread()
+        if (phase != WindowState.Open && phase != WindowState.PendingConfigure)
+            throw WindowException("window operation", WindowErrorKind.InvalidState)
+    }
+    fun snapshot(): NativeSnapshot {
+        requireOpen();
+        @Unsafe
+        {
+            return nativeWindowSnapshot(pointer!!)
+        }
+    }
+    fun close() {
+        if (phase == WindowState.Closing || phase == WindowState.Destroyed) return
+        phase = WindowState.Closing
+        accessibility?.close()
+        dropTarget?.close()
+        dragSource?.close()
+        for (lease in closingLeases.toArray())
+            lease.requestClose()
+        application
+            .cancelOwnedFileDialogs(
+                this,
+                if (application.exiting)
+                    FileDialogCancelReason.ApplicationExit
+                else
+                    FileDialogCancelReason.OwnerClosed
+            )
+        application
+            .cancelOwnedModals(
+                this,
+                if (application.exiting)
+                    ModalCancelReason.ApplicationExit
+                else
+                    ModalCancelReason.OwnerClosed
+            )
+        for (window in application.windows)
+            if (window.hasOwner && window.owningWindow!! === this) window.close()
+        when (modalSession) {
+            case Some(val session) ->
+                session
+                    .end(
+                        ModalResult
+                            .Cancelled(
+                                if (application.exiting)
+                                    ModalCancelReason.ApplicationExit
+                                else
+                                    ModalCancelReason.WindowClosed
+                            )
+                    )
+            case None -> {}
+        }
+        @Unsafe
+        {
+            nativeWindowFrameRetire(pointer!!)
+        }
+        dirty = false
+        for (observer in activityObservers.toArray())
+            observer.close()
+        application.retireDeadlines(this)
+        application.closeWindowMenus(this)
+        application.mailbox.wake()
+    }
+}

@@ -1,0 +1,235 @@
+package scoop.ui.text
+
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.math.abs
+import scoop.math.max
+import scoop.math.min
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.time.Duration
+import scoop.ui.*
+
+internal enum EditorDragUnit {
+    Character, Word, Line
+}
+
+internal fun editorClickUnit(count: Int): EditorDragUnit =
+    if (count < 2)
+        EditorDragUnit.Character
+    else
+        if (count == 2)
+            EditorDragUnit.Word
+        else
+            EditorDragUnit.Line
+
+internal class EditorDrag(
+    var windowPoint: Point,
+    val unit: EditorDragUnit,
+    val initial: TextRange,
+    val anchor: TextPosition
+) {
+    var waiting = false
+}
+
+internal fun editorDragging(host: TextEditHost): Boolean =
+    when (host.drag) {
+        case Some(_) -> true
+        case None -> false
+    }
+
+internal fun editorPress(host: TextEditHost, pointer: InputPointer, local: Point?, clicks: Int) {
+    val point = local ?: return
+    host.area.requestFocus(FocusOrigin.Pointer)
+    val input = editorInputText(host)
+    val layout = input.layout
+    val displayed = layout.hitTest(point)
+    val position = input.display.documentPosition(input.display.mapping.reverse(displayed))
+    val shift = pointer.state.modifiers.shift
+    val unit =
+        if (shift)
+            EditorDragUnit.Character
+        else
+            editorClickUnit(clicks)
+    val range = editorProjectedRange(input, editorDragRange(layout, displayed, unit))
+    val anchor =
+        if (shift)
+            host.current.anchor
+        else
+            if (unit == EditorDragUnit.Character)
+                position
+            else
+                TextPosition(range.start)
+    val cursor =
+        if (unit == EditorDragUnit.Character)
+            position
+        else
+            TextPosition(range.end, TextAffinity.Upstream)
+    editorStopDrag(host, false)
+    host.perform(
+        { editorSetSelection(host, EditorSelection(anchor, cursor)) },
+        endComposition = true
+    )
+    val selected = host.current.selection.range
+    host.drag =
+        Some(
+            EditorDrag(
+                Point(pointer.state.logicalPosition.x, pointer.state.logicalPosition.y),
+                unit,
+                TextRange(selected.start, selected.end),
+                host.current.anchor
+            )
+        )
+    host.invalidate()
+    host.revealNeeded = false
+}
+
+internal fun editorDragMove(host: TextEditHost, pointer: InputPointer) {
+    val drag = host.drag ?: return
+    drag.windowPoint = Point(pointer.state.logicalPosition.x, pointer.state.logicalPosition.y)
+    if (!drag.waiting)
+        editorUpdateDrag(host, drag, Point(0.0, 0.0))
+    editorScheduleDrag(host)
+}
+
+private fun editorUpdateDrag(host: TextEditHost, drag: EditorDrag, displacement: Point) {
+    val frame = host.accepted ?: return
+    val point = host.area.toLocal(drag.windowPoint) ?: return
+    val offset = frame.presentationOffset
+    val viewport = frame.snapshot.visibleSize
+    val hit =
+        Point(
+            min(max(point.x, offset.x), offset.x + viewport.width) + displacement.x,
+            min(max(point.y, offset.y), offset.y + viewport.height) + displacement.y
+        )
+    val input = editorInputText(host)
+    val layout = input.layout
+    val displayed = layout.hitTest(hit)
+    val position = input.display.documentPosition(input.display.mapping.reverse(displayed))
+    val range = editorProjectedRange(input, editorDragRange(layout, displayed, drag.unit))
+    val selection =
+        if (drag.unit == EditorDragUnit.Character)
+            EditorSelection(drag.anchor, position)
+        else
+            if (range.start < drag.initial.start)
+                EditorSelection(
+                    TextPosition(drag.initial.end, TextAffinity.Upstream),
+                    TextPosition(range.start)
+                )
+            else
+                EditorSelection(
+                    TextPosition(drag.initial.start),
+                    TextPosition(range.end, TextAffinity.Upstream)
+                )
+    host.perform({ editorSetSelection(host, selection) }, endComposition = true)
+    host.revealNeeded = false
+}
+
+internal fun editorDragRange(
+    layout: TextEditLayout,
+    position: TextPosition,
+    unit: EditorDragUnit
+): TextRange =
+    when (unit) {
+        case Character -> TextRange(position.byteOffset, position.byteOffset)
+        case Word -> layout.wordRange(position)
+        case Line -> layout.logicalLineRange(position) ?:
+            TextRange(position.byteOffset, position.byteOffset)
+    }
+
+internal fun editorStopDrag(host: TextEditHost, reveal: Boolean) {
+    if (!editorDragging(host))
+        return
+    host.drag = None
+    host.dragTimer.cancel()
+    if (reveal && !host.closed && host.scope.isMounted)
+        host.invalidate()
+}
+
+internal fun editorEdgeDelta(host: TextEditHost, windowPoint: Point, inset: Double = 0.0): Point {
+    val frame = host.accepted ?: return Point(0.0, 0.0)
+    val point = host.area.toLocal(windowPoint) ?: return Point(0.0, 0.0)
+    val snapshot = frame.snapshot
+    val x = point.x - frame.presentationOffset.x
+    val y = point.y - frame.presentationOffset.y
+    val horizontalInset = min(inset, snapshot.visibleSize.width / 2.0)
+    val verticalInset = min(inset, snapshot.visibleSize.height / 2.0)
+    val horizontal =
+        if (x < horizontalInset)
+            editorEdgeStep(x - horizontalInset)
+        else
+            if (x > snapshot.visibleSize.width - horizontalInset)
+                editorEdgeStep(x - snapshot.visibleSize.width + horizontalInset)
+            else
+                0.0
+    val vertical =
+        if (!host.options.multiline)
+            0.0
+        else
+            if (y < verticalInset)
+                editorEdgeStep(y - verticalInset)
+            else
+                if (y > snapshot.visibleSize.height - verticalInset)
+                    editorEdgeStep(y - snapshot.visibleSize.height + verticalInset)
+                else
+                    0.0
+    val offset = host.scroll.offset
+    val maximum = host.scroll.maximum
+    return Point(
+        min(max(horizontal, -offset.x), maximum.x - offset.x),
+        min(max(vertical, -offset.y), maximum.y - offset.y)
+    )
+}
+
+private fun editorEdgeStep(distance: Double): Double {
+    val amount = min(40.0, max(2.0, abs(distance) * 0.25))
+    return if (distance < 0.0)
+        -amount
+    else
+        amount
+}
+
+private fun editorScheduleDrag(host: TextEditHost) {
+    val drag = host.drag ?: return
+    if (
+        drag.waiting ||
+            host.closed ||
+            !host.scope.isMounted ||
+            !host.area.isFocusActive ||
+            !host.window.isVisible ||
+            host.window.isOccluded
+    ) {
+        host.dragTimer.cancel()
+        return
+    }
+    if (editorEdgeDelta(host, drag.windowPoint) == Point(0.0, 0.0)) {
+        host.dragTimer.cancel()
+        return
+    }
+    if (!host.dragTimer.isScheduled)
+        host.dragTimer.schedule(MonotonicTimeSource.now() + Duration.milliseconds(16L))
+}
+
+internal fun editorDragTick(host: TextEditHost) {
+    val drag = host.drag ?: return
+    if (
+        host.closed ||
+            !host.scope.isMounted ||
+            !host.area.isFocusActive ||
+            !host.window.isVisible ||
+            host.window.isOccluded
+    )
+        return
+    val consumed = host.scroll.scrollBy(editorEdgeDelta(host, drag.windowPoint), ScrollOrigin.User)
+    if (consumed == Point(0.0, 0.0) || host.closed || !host.scope.isMounted)
+        return
+    drag.waiting = true
+    editorUpdateDrag(host, drag, consumed)
+}
+
+internal fun editorDragAccepted(host: TextEditHost) {
+    val drag = host.drag ?: return
+    drag.waiting = false
+    editorUpdateDrag(host, drag, Point(0.0, 0.0))
+    editorScheduleDrag(host)
+}

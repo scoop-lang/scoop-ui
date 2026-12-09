@@ -1,0 +1,261 @@
+package scoop.ui.markdown
+
+import scoop.markdown.*
+import scoop.ui.*
+import scoop.ui.component.ResizableSize
+
+internal val mdSourcePaneKey = ViewKey.Text("markdown-source")
+
+internal val mdRichPaneKey = ViewKey.Text("markdown-rich")
+
+private fun mdEditorSizes(fraction: Double): Array<ResizableSize> {
+    if (!fraction.isFinite() || fraction < 0.0 || fraction > 1.0)
+        throw IllegalArgumentException(
+            Some("Markdown source fraction must be between zero and one")
+        )
+    return [ResizableSize(mdSourcePaneKey, fraction), ResizableSize(mdRichPaneKey, 1.0 - fraction)]
+}
+
+/** Per-view modes, focus and scroll positions; document selection and history remain shared. */
+public class MarkdownEditorViewState public constructor(
+    /** Borrowed document selection and history shared by the panes. */
+    public val editor: MarkdownEditorState,
+    mode: MarkdownEditorMode = MarkdownEditorMode.Wysiwyg,
+    rightReadOnly: Boolean = false,
+    synchronizeScroll: Boolean = true,
+    sourceFraction: Double = 0.5
+) {
+    private val currentMode = state(mode)
+    private val rightLocked = state(rightReadOnly)
+    private val scrollLinked = state(synchronizeScroll)
+    private val active = state(
+        if (mode == MarkdownEditorMode.Source)
+            MarkdownEditorPane.Source
+        else
+            MarkdownEditorPane.Rich
+    )
+    internal val sizes = state(mdEditorSizes(sourceFraction))
+    internal var mounted: MdEditorMount? = None
+    internal val formattingHost = state<MarkdownRichHost?>(None)
+    internal var pendingFocus: MarkdownEditorPane? = None
+    /** Stable source viewport scroll state retained across mode changes. */
+    public val sourceScroll = ScrollState()
+    /** Stable rendered viewport scroll state retained across mode changes. */
+    public val richScroll = ScrollState()
+    /** Stable public focus handle for the source pane. */
+    public val sourceFocus = FocusHandle()
+    /** Stable public focus handle for the rendered pane. */
+    public val richFocus = FocusHandle()
+
+    /** Currently selected source, rendered or side-by-side presentation. */
+    public val mode: MarkdownEditorMode get() = currentMode.value
+    /** Whether the right pane is read-only in side-by-side mode. */
+    public val rightReadOnly: Boolean get() = rightLocked.value
+    /** Whether the panes follow the same logical source scroll anchor. */
+    public val synchronizeScroll: Boolean get() = scrollLinked.value
+    /** Pane used to route focus, search and editor commands. */
+    public val activePane: MarkdownEditorPane get() = active.value
+    /** Source pane share of the side-by-side width, between zero and one. */
+    public val sourceFraction: Double get() = sizes.value[0L].fraction
+
+    internal fun checkMutation() {
+        currentMode.checkMutation()
+        editor.checkEdit()
+    }
+
+    internal fun visible(pane: MarkdownEditorPane): Boolean = mode ==
+        MarkdownEditorMode.SideBySide ||
+        (mode == MarkdownEditorMode.Source && pane == MarkdownEditorPane.Source) ||
+        (mode == MarkdownEditorMode.Wysiwyg && pane == MarkdownEditorPane.Rich)
+
+    /** Accepts composition before switching presentation and preserves source, history and pane state. */
+    public fun setMode(value: MarkdownEditorMode) {
+        checkMutation()
+        if (value == mode) return
+        editor.acceptComposition()
+        editor.breakUndoGroup()
+        currentMode.value = value
+        pendingFocus = Some(
+            when (value) {
+                case Source -> MarkdownEditorPane.Source
+                case Wysiwyg -> MarkdownEditorPane.Rich
+                case SideBySide -> activePane
+            }
+        )
+        mounted?.requestFocus()
+    }
+
+    /** Changes the side-by-side right-pane editing policy without changing the document. */
+    public fun setRightReadOnly(value: Boolean) {
+        checkMutation()
+        if (value == rightReadOnly) return
+        if (value && mode == MarkdownEditorMode.SideBySide && activePane == MarkdownEditorPane.Rich)
+            editor.acceptComposition()
+        rightLocked.value = value
+    }
+
+    /** Enables or disables logical source-anchor synchronization between the panes. */
+    public fun setSynchronizeScroll(value: Boolean) {
+        checkMutation()
+        if (value != synchronizeScroll) scrollLinked.value = value
+    }
+
+    /** Sets a finite side-by-side source fraction in the inclusive range zero through one. */
+    public fun setSourceFraction(value: Double) {
+        checkMutation()
+        val next = mdEditorSizes(value)
+        if (value != sourceFraction) sizes.value = next
+    }
+
+    /** Requests focus now, or when the visible pane is mounted. Hidden panes are not requested. */
+    public fun requestFocus(pane: MarkdownEditorPane): Boolean {
+        checkMutation()
+        if (!visible(pane)) return false
+        pendingFocus = Some(pane)
+        mounted?.requestFocus()
+        return true
+    }
+
+    /** Reveals and selects a validated source range using this view's source presentation. */
+    public fun showSource(range: MarkdownRange) {
+        checkMutation()
+        mdCheckSelection(
+            editor.snapshot,
+            MarkdownSelection(MarkdownPosition(range.start), MarkdownPosition(range.end))
+        )
+        editor.setSelection(mdCaret(range.start))
+        if (mode == MarkdownEditorMode.Wysiwyg) setMode(MarkdownEditorMode.SideBySide)
+        requestFocus(MarkdownEditorPane.Source)
+    }
+
+    /** Queries the active editable rendered selection; returns Unavailable when no rich target can edit. */
+    public fun styleState(style: MarkdownInlineStyle): MarkdownStyleState {
+        if (mode ==
+            MarkdownEditorMode.Source ||
+            (mode == MarkdownEditorMode.SideBySide && rightReadOnly)
+        )
+            return MarkdownStyleState.Unavailable
+        return formattingHost.value?.styleState(style) ?: MarkdownStyleState.Unavailable
+    }
+
+    /** Enables or removes one inline style through the active rich target and shared history. */
+    public fun setStyle(style: MarkdownInlineStyle, enabled: Boolean): Boolean {
+        checkMutation()
+        if (styleState(style) == MarkdownStyleState.Unavailable) return false
+        val host = formattingHost.value ?: return false
+        if (!host.setStyle(style, enabled)) return false
+        requestFocus(MarkdownEditorPane.Rich)
+        return true
+    }
+
+    /** Toggles the active inline style, enabling it for a mixed selection. */
+    public fun toggleStyle(style: MarkdownInlineStyle): Boolean {
+        checkMutation()
+        if (styleState(style) == MarkdownStyleState.Unavailable) return false
+        val host = formattingHost.value ?: return false
+        if (!host.toggleStyle(style)) return false
+        requestFocus(MarkdownEditorPane.Rich)
+        return true
+    }
+
+    /** Queries inline-code status at the active editable rich target. */
+    public fun codeState(): MarkdownStyleState {
+        if (mode ==
+            MarkdownEditorMode.Source ||
+            (mode == MarkdownEditorMode.SideBySide && rightReadOnly)
+        )
+            return MarkdownStyleState.Unavailable
+        return formattingHost.value?.codeState() ?: MarkdownStyleState.Unavailable
+    }
+
+    /** Enables or removes inline code at the active rich target. */
+    public fun setCode(enabled: Boolean): Boolean {
+        checkMutation()
+        if (codeState() == MarkdownStyleState.Unavailable) return false
+        val host = formattingHost.value ?: return false
+        if (!host.setCode(enabled)) return false
+        requestFocus(MarkdownEditorPane.Rich)
+        return true
+    }
+
+    /** Toggles inline code through the active rich target and shared history. */
+    public fun toggleCode(): Boolean {
+        checkMutation()
+        if (codeState() == MarkdownStyleState.Unavailable) return false
+        val host = formattingHost.value ?: return false
+        if (!host.toggleCode()) return false
+        requestFocus(MarkdownEditorPane.Rich)
+        return true
+    }
+
+    /** Routes an explicit clipboard command to the active mounted pane and restores its focus. */
+    public fun executeClipboard(command: MarkdownClipboardCommand): Boolean {
+        checkMutation()
+        val mount = mounted ?: return false
+        val pane = activePane
+        val executed = if (pane == MarkdownEditorPane.Source)
+            mount.source?.executeClipboard(command) ?: false
+        else if (mode ==
+            MarkdownEditorMode.SideBySide &&
+            rightReadOnly &&
+            command !=
+            MarkdownClipboardCommand.CopyText &&
+            command !=
+            MarkdownClipboardCommand.CopyMarkdown
+        )
+            false
+        else
+            formattingHost.value?.executeClipboard(command) ?: false
+        if (executed) requestFocus(pane)
+        return executed
+    }
+
+    internal fun attachFormatting(host: MarkdownRichHost) {
+        when (formattingHost.value) {
+            case Some(val current) -> if (current === host) return
+            case None -> Unit
+        }
+        formattingHost.value = Some(host)
+    }
+
+    internal fun detachFormatting(host: MarkdownRichHost) {
+        when (formattingHost.value) {
+            case Some(val current) -> if (current === host) formattingHost.value = None
+            case None -> Unit
+        }
+    }
+
+    internal fun focused(pane: MarkdownEditorPane) {
+        if (active.value != pane) active.value = pane
+        when (pendingFocus) {
+            case Some(val requested) -> if (requested == pane) pendingFocus = None
+            case None -> Unit
+        }
+    }
+
+    internal fun bind(mount: MdEditorMount) {
+        checkMutation()
+        when (mounted) {
+            case Some(val current) ->
+                if (current !== mount)
+                    throw IllegalStateException(
+                        Some("Markdown editor view state is already mounted")
+                    )
+            case None -> mounted = Some(mount)
+        }
+    }
+
+    internal fun unbind(mount: MdEditorMount) {
+        when (mounted) {
+            case Some(val current) ->
+                if (current === mount) {
+                    mounted = None
+                    when (formattingHost.value) {
+                        case Some(_) -> formattingHost.value = None
+                        case None -> Unit
+                    }
+                }
+            case None -> Unit
+        }
+    }
+}

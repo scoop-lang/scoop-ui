@@ -1,0 +1,286 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.window.accessibility.*
+
+internal enum ActionBehavior {
+    Passive, Press(PressControl, () -> Unit, FocusOptions)
+}
+
+internal class ActionInkProps(
+    val theme: Theme,
+    val shape: ActionShape,
+    val variant: ButtonVariant,
+    val style: ButtonStyle,
+    val visual: SurfaceVisual,
+    val behavior: ActionBehavior,
+    val group: GroupPosition? = None,
+    val labelTarget: FieldTarget? = None,
+    val actionable: Boolean = true,
+    val semantics: SemanticsHandle? = None,
+    val semanticOptions: ComponentSemantics = ComponentSemantics(),
+    val semanticToggle: (() -> SemanticActionResult)? = None,
+    val semanticState: SemanticProperties? = None,
+    val semanticActions: SemanticActions? = None,
+    val prepareSemantics: (() -> SemanticsHandle?)? = None,
+    val semanticFallbackName: String? = None,
+    val glass: ActionGlass = ActionGlass.Independent
+)
+
+private class ActionSurface(
+    val size: Size,
+    val direction: LayoutDirection,
+    val metrics: SurfaceMetrics,
+    val visual: SurfaceVisual,
+    val geometry: SurfaceGeometry
+) {
+    val contentStyle = geometry.contentStyle
+}
+
+/** Buttons and badges use one layout and surface renderer, with optional activation behavior. */
+internal class ActionInk(private val props: Props<ActionInkProps>, scope: ComponentScope) :
+    Element<SurfaceMetrics>(scope) {
+    private var currentSemantics: SemanticsHandle? = None
+    private var field: FieldLink? = None
+    private var motion: InteractionMotion? = None
+    private var painters: ThemePainterCache? = None
+    private var content: StylePainter? = None
+    private var measurement: ActionMeasurement? = None
+    private var lastSurface: ActionSurface? = None
+    public override fun onMount() {
+        painters = Some(scope.resource { ThemePainterCache() })
+        content = Some(scope.resource { StylePainter() })
+        motion = Some(InteractionMotion(scope, props.value.visual.interaction))
+    }
+    public override fun update(): UiInvalidation {
+        lastSurface = None
+        val value = props.value
+        currentSemantics = when (value.prepareSemantics) {
+            case Some(val prepare) -> prepare()
+            case None -> value.semantics
+        }
+        when (value.behavior) {
+            case Press(val owner, val action, val focus) -> {
+                val control = owner
+                control
+                    .press
+                    .update(
+                        PressOptions(value.visual.interaction.enabled && value.actionable),
+                        action
+                    )
+                control.area.focusable = value.actionable
+                control.area.scope.enabled = value.visual.interaction.enabled
+                control.focus.options = focus
+                if (panelPresent(value.labelTarget) && !panelPresent(field))
+                    field = Some(
+                        scope
+                            .resource {
+                                FieldLink(scope, control.area, control.focus, currentSemantics) {
+                                    updateSemantics()
+                                }
+                            }
+                    )
+                field?.update(value.labelTarget, value.visual.interaction.enabled)
+            }
+
+            case Passive -> {}
+        }
+        updateSemantics()
+        val specs = value.theme.tokens.motion
+        motion!!
+            .update(
+                value.visual.interaction,
+                specs.resolve(value.style.transition.resolve(specs.hover)),
+                specs.resolve(value.style.transition.resolve(specs.press))
+            )
+        painters!!.get(value.theme)
+        val direction = scope.layoutDirection
+        val previous = measurement
+        when (previous) {
+            case Some(val cached) ->
+                if (cached.matches(value, direction)) return UiInvalidation.Scene
+            case None -> {}
+        }
+        val next = ActionMeasurement(value, direction)
+        val changed = when (previous) {
+            case Some(val cached) ->
+                cached.metrics !=
+                    next.metrics ||
+                    cached.icon !=
+                    next.icon ||
+                    cached.theme !==
+                    next.theme
+            case None -> true
+        }
+        measurement = Some(next)
+        return if (changed) UiInvalidation.Layout else UiInvalidation.Scene
+    }
+    private fun updateSemantics() {
+        val value = props.value
+        val handle = currentSemantics ?: return
+        if (handle.isClosed) return
+        handle.bindReference(value.semanticOptions.reference)
+        val relations = field?.relations(handle, value.semanticOptions.relations) ?:
+            value.semanticOptions.relations
+        when (value.behavior) {
+            case Press(_, val action, _) ->
+                handle
+                    .update(
+                        value
+                            .semanticState
+                            ?.copy {
+                                required = value.semanticState!!.required ||
+                                    (this @ActionInk.field?.isRequired(handle) ?: false)
+                                if (name == None && relations.labelledBy.size == 0L)
+                                    name = value.semanticFallbackName
+                            } ?:
+                            value
+                                .semanticOptions
+                                .properties(
+                                    enabled = value.visual.interaction.enabled && value.actionable,
+                                    invalid = value.visual.interaction.invalid,
+                                    required = this @ActionInk.field?.isRequired(handle) ?: false,
+                                    checked = when (value.shape) {
+                                        case Toggle(_, _, val pressed) ->
+                                            Some(
+                                                if (pressed)
+                                                    SemanticChecked.On
+                                                else
+                                                    SemanticChecked.Off
+                                            )
+                                        else -> None
+                                    }
+                                ),
+                        value.semanticActions ?:
+                            if (!value.actionable)
+                                SemanticActions()
+                            else
+                                when (val toggle = value.semanticToggle) {
+                                    case Some(_) -> SemanticActions(toggle = toggle)
+                                    case None ->
+                                        SemanticActions(
+                                            invoke = Some {
+                                                action();
+                                                SemanticActionResult.Completed
+                                            }
+                                        )
+                                },
+                        relations
+                    )
+            case Passive ->
+                handle
+                    .update(
+                        value.semanticState ?:
+                            value
+                                .semanticOptions
+                                .properties(enabled = value.visual.interaction.enabled),
+                        relations = value.semanticOptions.relations
+                    )
+        }
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        SurfaceMetrics
+    > {
+        val prepared = measurement!!
+        val metrics = prepared.metrics
+        val inset = metrics.contentInsets.totals()
+        val child = context.measureChild(0L, childConstraints(constraints, inset))
+        var width = lowerBound(
+            child.size.width + inset.width,
+            lowerBound(metrics.minimumSize.width, metrics.suggestedSize.width)
+        )
+        var height = lowerBound(
+            child.size.height + inset.height,
+            lowerBound(metrics.minimumSize.height, metrics.suggestedSize.height)
+        )
+        if (prepared.icon) {
+            width = lowerBound(width, height)
+            height = width
+        }
+        val size = constraints.constrain(Size(width, height))
+        val content = prepared.contentBounds(size)
+        val origin = Point(
+            content.x + (content.width - child.size.width) / 2.0,
+            content.y + (content.height - child.size.height) / 2.0
+        )
+        context.placeChild(0L, origin)
+        return LayoutResult(offsetMetrics(child, size, origin.y), metrics)
+    }
+    private fun resolveSurface(
+        value: ActionInkProps,
+        size: Size,
+        direction: LayoutDirection,
+        metrics: SurfaceMetrics,
+        visual: SurfaceVisual
+    ): ActionSurface {
+        when (lastSurface) {
+            case Some(val previous) ->
+                if (previous.size ==
+                    size &&
+                    previous.direction ==
+                    direction &&
+                    previous.metrics ==
+                    metrics &&
+                    previous.visual ==
+                    visual
+                )
+                    return previous
+            case None -> {}
+        }
+        val options = actionOptions(
+            value.theme,
+            value.shape,
+            value.variant,
+            value.style,
+            visual.interaction
+        )
+        val grouped = groupSurfaceGeometry(
+            value
+                .theme
+                .surfaceGeometry(
+                    Rect(0.0, 0.0, size.width, size.height),
+                    visual,
+                    options,
+                    direction
+                ),
+            metrics,
+            value.group,
+            direction
+        )
+        val surface = ActionSurface(
+            size,
+            direction,
+            metrics,
+            visual,
+            actionGlassGeometry(grouped, value.glass)
+        )
+        lastSurface = Some(surface)
+        return surface
+    }
+    public override fun scene(context: SceneContext, metrics: SurfaceMetrics) {
+        val value = props.value
+        val visual = SurfaceVisual(
+            value.visual.kind,
+            motion!!.sample(value.visual.interaction),
+            value.visual.role
+        )
+        val surface = resolveSurface(value, context.size, context.layoutDirection, metrics, visual)
+        val geometry = surface.geometry
+        val painter = painters!!.get(value.theme)
+        when (currentSemantics) {
+            case Some(val semantic) -> context.semantics(semantic, geometry.bounds)
+            case None -> {}
+        }
+        if (geometry.opacity < 1.0) context.saveBackdropLayer(geometry.opacity)
+        drawThemedSurface(context, painter, geometry, visual, SurfaceLayer.Background)
+        when (value.behavior) {
+            case Press(val owner, _, _) -> context.place(owner.area, geometry.bounds)
+            case Passive -> {}
+        }
+        content!!.scene(context, geometry.bounds, surface.contentStyle)
+        drawThemedSurface(context, painter, geometry, visual, SurfaceLayer.Foreground)
+        if (geometry.opacity < 1.0) context.restore()
+    }
+}

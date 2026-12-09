@@ -1,0 +1,239 @@
+package scoop.ui.text
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.window.*
+
+internal fun editorInteraction(host: TextEditHost, focused: Boolean, hovered: Boolean) {
+    val next =
+        TextEditInteraction(
+            focused && host.options.enabled,
+            hovered && host.options.enabled,
+            host.area.isFocusVisible && host.options.enabled
+        )
+    host.publishInteraction(next)
+}
+
+internal fun editorHandle(host: TextEditHost, context: RoutedEventContext, event: InputEvent) {
+    if (host.closed)
+        return
+    if (context.phase == RoutedPhase.Notification) {
+        when (event) {
+            case FocusChanged(val value) -> editorFocused(host, value)
+            case FocusVisibilityChanged(_) -> editorInteraction(
+                host,
+                host.area.isFocusActive,
+                host.visual.value.hovered
+            )
+            case TextInput(val value) -> editorNative(host, value)
+            case Pointer(InputPointerEvent.Entered(_)) -> editorInteraction(
+                host,
+                host.area.isFocusActive,
+                true
+            )
+            case Pointer(InputPointerEvent.Left(_)) -> editorInteraction(
+                host,
+                host.area.isFocusActive,
+                false
+            )
+            case Pointer(InputPointerEvent.Cancelled(_, _)) -> {
+                host.dataSource?.cancelCandidate()
+                editorStopDrag(host, false)
+            }
+            case Contact(InputContactEvent.Cancelled(_, _, _)) -> host.dataSource?.cancelCandidate()
+            else -> {}
+        }
+        return
+    }
+    if (context.phase != RoutedPhase.Default || !host.options.enabled)
+        return
+    when (event) {
+        case Contact(InputContactEvent.Began(_)) -> host.revealNeeded = false
+        case Pointer(
+            InputPointerEvent.Button(val pointer, val button, ElementState.Pressed, _)
+        ) -> {
+            if (isContextMenuClick(button, pointer.state.modifiers)) {
+                if (editorContextMenu(host, Some(pointer.state), context.localPosition))
+                    context.consume()
+                return
+            }
+            if (button == MouseButton.Middle && editorPastePrimary(host, context.localPosition)) {
+                context.consume()
+                return
+            }
+        }
+        case Keyboard(val key) -> {
+            if (textMenuKey(key) && host.showContextMenu()) {
+                context.consume()
+                return
+            }
+        }
+        else -> {}
+    }
+    if (host.dataSource?.handle(context, event) ?: false) {
+        context.consume()
+        return
+    }
+    when (event) {
+        case TextCommand(val command) -> if (host.execute(command))
+            context.consume()
+        case Pointer(
+            InputPointerEvent.Button(val pointer, MouseButton.Left, val state, val count)
+        ) -> {
+            if (state == ElementState.Pressed)
+                editorPress(host, pointer, context.localPosition, count)
+            else
+                editorStopDrag(host, true)
+            context.consume()
+        }
+        case Pointer(InputPointerEvent.Moved(val pointer)) -> {
+            if (editorDragging(host)) {
+                editorDragMove(host, pointer)
+                context.consume()
+            }
+        }
+        case Pointer(InputPointerEvent.Wheel(_, _, val phase, val momentum)) -> {
+            host.revealNeeded = false
+            host.viewport.consumeScroll(
+                context,
+                host.appearance.textStyle.fontSize,
+                editorTouchAxes(host.options),
+                phase = phase,
+                momentumPhase = momentum
+            )
+        }
+        case Keyboard(val key) -> {
+            if (!host.area.isFocusActive || key.state != ElementState.Pressed || key.synthetic)
+                return
+            var handled = false
+            if (key.textCommands.size > 0L) {
+                for (command in key.textCommands) {
+                    if (
+                        host.closed ||
+                            !host.options.enabled ||
+                            !host.area.isFocusActive ||
+                            !host.area.scope.isInputAllowed
+                    )
+                        break
+                    if (editorCommand(host, command, Some(key)))
+                        handled = true
+                }
+            }
+            if (handled) {
+                editorStopDrag(host, false)
+                context.consume()
+            }
+        }
+        else -> {}
+    }
+}
+
+private fun editorFocused(host: TextEditHost, active: Boolean) {
+    if (active) {
+        host.current.attachHost(host)
+        host.current.breakUndoGroup()
+        host.invalidate(cancelContacts = false)
+        host.publishNative()
+    } else {
+        host.keyboard.deactivate()
+        host.dataSource?.cancelCandidate()
+        host.contextMenu.cancel()
+        host.retireConnection()
+        editorStopDrag(host, false)
+        host.blink.cancel()
+        host.revealNeeded = false
+        if (host.current.detachHost(host)) {
+            host.current.breakUndoGroup()
+            host.perform({ host.current.cancelComposition() })
+        }
+    }
+    editorInteraction(host, active, host.visual.value.hovered)
+}
+
+private fun editorNative(host: TextEditHost, event: TextInputEvent) {
+    when (event) {
+        case Enabled(val connection) -> {
+            host.connection = connection
+            host.sessionEnabled = true
+            host.current.inputStarter?.take(host, connection)
+            host.publishNative()
+        }
+        case Disabled(val connection) -> {
+            if (host.connection != None && host.connection != connection)
+                return
+            host.connection = None
+            host.keyboard.connectionClosed()
+            host.sessionEnabled = false
+            host.retiring = false
+            if (host.current.ownsHost(host))
+                host.perform({ host.current.cancelComposition() })
+        }
+        case Edit(val batch) -> {
+            if (
+                !host.sessionEnabled ||
+                    host.retiring ||
+                    !host.area.isFocusActive ||
+                    !host.options.enabled ||
+                    host.options.readOnly
+            )
+                return
+            when (batch.origin) {
+                case Some(val origin) -> if (host.connection != Some(origin.connection))
+                    return
+                case None -> {}
+            }
+            editorStopDrag(host, false)
+            var invalid = false
+            val raw =
+                try {
+                    prepareEditorInput(host.current, batch)
+                } catch (_: IllegalArgumentException) {
+                    invalid = true
+                    None
+                } catch (_: IllegalStateException) {
+                    invalid = true
+                    None
+                }
+            if (invalid) {
+                host.retireConnection()
+                host.perform({ host.current.cancelComposition() })
+                return
+            }
+            val before = host.current.text
+            val beforeCommitted = host.current.committedText
+            host.performing = true
+            val changed =
+                try {
+                    when (raw) {
+                        case Some(val prepared) -> finishEditorInput(
+                            prepared,
+                            host.options.policy,
+                            TextEditSource.NativeInput,
+                            !host.options.multiline,
+                            replacements = editorNativeReplacements(host, prepared)
+                        ).publish(host.current, true)
+                        case None -> false
+                    }
+                } finally {
+                    host.performing = false
+                }
+            if (changed)
+                host.invalidate()
+            host.refreshMenuCommands()
+            host.publishNative(batch.origin)
+            host.notifyEdited(before, beforeCommitted)
+        }
+    }
+}
+
+internal fun editorFinish(host: TextEditHost, event: InputEvent) {
+    if (host.closed)
+        return
+    when (event) {
+        case Pointer(
+            InputPointerEvent.Button(_, MouseButton.Left, ElementState.Released, _)
+        ) -> editorStopDrag(host, true)
+        else -> {}
+    }
+}

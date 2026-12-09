@@ -1,0 +1,223 @@
+package scoop.surface
+
+import scoop.graphics.Point
+import scoop.graphics.native.CanvasGeometry
+import scoop.window.*
+
+internal struct RouteDelivery(
+    val scope: InputScope,
+    val position: Point?,
+    val geometry: CanvasGeometry? = None
+)
+
+internal class RouteRemainder(val delivery: RouteDelivery, val action: () -> Unit)
+
+internal fun InputRouter.deliveries(scopes: Array<InputScope>, point: Point? = None): Array<
+    RouteDelivery
+> {
+    val result = ArrayList<RouteDelivery>()
+    for (scope in scopes) {
+        var local: Point? = None
+        var geometry: CanvasGeometry? = None
+        when ((scope.area, point)) {
+            case(Some(val area), Some(val position)) -> {
+                val placement = scene.find(area) ?: return []
+                geometry = Some(placement.geometry)
+                local = placement.geometry.toLocal(position)
+                if (local == None) {
+                    pending = true
+                    return []
+                }
+            }
+            else -> {}
+        }
+        result.add(RouteDelivery(scope, local, geometry))
+    }
+    return result.toArray()
+}
+
+private fun InputRouter.invoke(
+    delivery: RouteDelivery,
+    target: InputScope,
+    event: InputEvent,
+    phase: RoutedPhase,
+    time: InputTime,
+    flags: RouteFlags,
+    terminal: Boolean = false,
+    inactive: Boolean = false,
+    callback: ((RoutedEventContext, InputEvent) -> Unit)? = None
+) {
+    val scope = delivery.scope
+    if (!terminal && (closed || scope.closed || (!inactive && path(scope).size == 0L)))
+        return
+    when (event) {
+        case Keyboard(_) -> {
+            if (!allowsFocus(scope))
+                return
+        }
+        else -> {}
+    }
+    if (!terminal && !scrollDeliveryAllowed(flags.scroll))
+        return
+    if (!terminal && !gestureDeliveryAllowed(flags.gesture))
+        return
+    if (!terminal && !contactDeliveryAllowed(flags.contact, scope))
+        return
+    val context =
+        RoutedEventContext(
+            this,
+            target,
+            scope,
+            phase,
+            time,
+            delivery.position,
+            delivery.geometry,
+            flags
+        )
+    try {
+        when (callback) {
+            case Some(val action) -> action(context, event)
+            case None -> when (phase) {
+                case Capture -> scope.captureHandler(context, event)
+                case Default -> scope.defaultAction(context, event)
+                else -> scope.deliverEvent(context, event)
+            }
+        }
+    } finally {
+        context.end()
+    }
+}
+
+internal fun InputRouter.route(
+    chain: Array<RouteDelivery>,
+    event: InputEvent,
+    time: InputTime,
+    scroll: InputScrollRoute? = None,
+    gesture: InputGestureRoute? = None,
+    contact: InputContactRoute? = None
+) {
+    var failure = cleanupFailure(None) { routeStages(chain, event, time, scroll, gesture, contact) }
+    for (delivery in chain) {
+        val scope = delivery.scope
+        if (!closed && !scope.closed && path(scope).size > 0L)
+            failure = cleanupFailure(failure) { scope.finishEvent(event) }
+    }
+    throwFailure(failure)
+}
+
+private fun InputRouter.routeStages(
+    chain: Array<RouteDelivery>,
+    event: InputEvent,
+    time: InputTime,
+    scroll: InputScrollRoute?,
+    gesture: InputGestureRoute?,
+    contact: InputContactRoute?
+) {
+    if (chain.size == 0L)
+        return
+    val target = chain[0L].scope
+    val flags =
+        RouteFlags(
+            true,
+            scrollConsumption(event, scroll),
+            gesture,
+            contact,
+            contactConsumption(event, contact)
+        )
+    var index = chain.size
+    while (index > 1L && !flags.stopped) {
+        index -= 1L
+        invoke(chain[index], target, event, RoutedPhase.Capture, time, flags)
+    }
+    if (!flags.stopped)
+        invoke(chain[0L], target, event, RoutedPhase.Target, time, flags)
+    index = 1L
+    while (index < chain.size && !flags.stopped) {
+        invoke(chain[index], target, event, RoutedPhase.Bubble, time, flags)
+        index += 1L
+    }
+    var focused = false
+    for (delivery in chain) {
+        if (flags.prevented || closed)
+            break
+        if (path(delivery.scope).size == 0L || !contactDeliveryAllowed(contact, delivery.scope))
+            continue
+        if (!focused && focusesOnPress(event, delivery.scope)) {
+            when (delivery.scope.area) {
+                case Some(val area) -> if (area.focusable) {
+                    focus(area, FocusOrigin.Pointer)
+                    focused = true
+                }
+                case None -> {}
+            }
+        }
+        val actions = delivery.scope.defaultActions
+        invoke(delivery, target, event, RoutedPhase.Default, time, flags)
+        var pass = 0
+        while (pass < 3) {
+            val kind =
+                when (pass) {
+                    case 0 -> InputDefaultKind.Ordinary
+                    case 1 -> InputDefaultKind.Shortcut
+                    else -> InputDefaultKind.HostShortcut
+                }
+            for (action in actions) {
+                if (flags.prevented || closed)
+                    break
+                if (!action.closed && action.kind == kind)
+                    invoke(
+                        delivery,
+                        target,
+                        event,
+                        RoutedPhase.Default,
+                        time,
+                        flags,
+                        callback = Some(action.handler)
+                    )
+            }
+            pass += 1
+        }
+    }
+    when (flags.remainder) {
+        case Some(val final) -> invoke(
+            final.delivery,
+            target,
+            event,
+            RoutedPhase.Default,
+            time,
+            flags,
+            callback = Some { _, _ -> final.action() }
+        )
+        case None -> {}
+    }
+}
+
+private fun InputRouter.focusesOnPress(event: InputEvent, scope: InputScope): Boolean =
+    when (event) {
+        case Pointer(
+            InputPointerEvent.Button(_, MouseButton.Left, ElementState.Pressed, _)
+        ) -> containsScope(hover, scope)
+        case Contact(InputContactEvent.Began(_)) -> true
+        else -> false
+    }
+
+internal fun InputRouter.notify(
+    scope: InputScope,
+    event: InputEvent,
+    time: InputTime = inputObservation(),
+    target: InputScope? = None,
+    position: Point? = None,
+    terminal: Boolean = false,
+    inactive: Boolean = false
+) {
+    invoke(
+        RouteDelivery(scope, position),
+        target ?: scope,
+        event,
+        RoutedPhase.Notification,
+        time,
+        RouteFlags(false),
+        terminal,
+        inactive
+    )
+}

@@ -1,0 +1,148 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.window.*
+
+private class DocumentDragPayload(val state: DocumentTabsState, val tab: DocumentTab)
+
+internal fun prepareDocumentDrag(input: DocumentHeaderProps): DragSourceData? {
+    val current = input.control.props.value
+    if (!current.enabled || !current.reorderable) return None
+    val model = current.state
+    val tab = model.value.value.tab(input.tab.key) ?: return None
+    if (!tab.enabled) return None
+    return Some(
+        DragSourceData(
+            DragContent.Text(tab.title), DragEffects(false, true, false),
+            Some(DocumentDragPayload(model, tab))
+        )
+    )
+}
+
+private class DocumentInsertion(val key: ViewKey, val before: ViewKey?, val leading: Boolean)
+
+internal class DocumentDropTarget(
+    private val scope: ComponentScope,
+    private val area: InputArea,
+    private val read: () -> DocumentHeaderProps
+) : Closeable {
+    private val indicator = state<Boolean?>(None)
+    private var width = 0.0
+    private var direction = LayoutDirection.Ltr
+    private var ready = false
+    private var closed = false
+    private var observed: DocumentTabsValue? = None
+    private val handlers = DropAreaHandlers(
+        { value, point -> offer(value, point) },
+        { request, point -> drop(request, point) }, { leave() }
+    )
+    private val target = scope.dropTarget(area, handlers, false)
+    private fun enabled(): Boolean {
+        val value = read()
+        val input = value.control.props.value
+        return !closed &&
+            input.enabled &&
+            input.reorderable &&
+            (input.state.value.value.tab(value.tab.key)?.enabled ?: false)
+    }
+    fun update() {
+        val current = read().control.props.value.state.value.value
+        when (observed) {
+            case Some(val previous) -> if (previous !== current) leave()
+            case None -> {}
+        }
+        observed = Some(current)
+        target.update(handlers, enabled())
+        if (!enabled()) leave()
+    }
+    private fun resolve(offer: DropOffer, point: Point): DocumentInsertion? {
+        if (!enabled() || !ready || !scope.isMounted || !offer.effects.move || !offer.formats.text)
+            return None
+        val payload = when (offer.localData) {
+            case Some(val data) -> data as? DocumentDragPayload
+            case None -> None
+        } ?:
+            return None
+        val model = read().control.props.value.state
+        if (payload.state !== model) return None
+        val value = model.value.value
+        val source = value.tab(payload.tab.key) ?: return None
+        if (source !== payload.tab || !source.enabled || source.key == read().tab.key) return None
+        val targetIndex = value.indexOf(read().tab.key) ?: return None
+        if (!value.tabs[targetIndex].enabled) return None
+        val leading = if (direction == LayoutDirection.Rtl)
+            point.x >= width / 2.0
+        else
+            point.x < width / 2.0
+        var next = targetIndex + if (leading) 0L else 1L
+        if (next < value.tabs.size && value.tabs[next].key == source.key) next += 1L
+        val before = if (next < value.tabs.size) Some(value.tabs[next].key) else None
+        return Some(DocumentInsertion(source.key, before, leading))
+    }
+    private fun offer(value: DropOffer, point: Point): DropDecision {
+        return when (resolve(value, point)) {
+            case None -> {
+                leave()
+                DropDecision.Reject
+            }
+
+            case Some(val next) -> {
+                indicator.value = Some(next.leading)
+                DropDecision.Accept(DragFormat.Text, DragEffect.Move)
+            }
+        }
+    }
+    private fun drop(value: DropRequest, point: Point): Boolean {
+        val next = resolve(value.offer, point) ?: return false
+        try {
+            return value.effect == DragEffect.Move && read().control.move(next.key, next.before)
+        } finally {
+            leave()
+        }
+    }
+    private fun leave() {
+        if (indicator.value != None) indicator.value = None
+    }
+    fun scene(context: SceneContext, bounds: Rect) {
+        val value = read()
+        val reading = context.layoutDirection
+        val current = indicator.value
+        when (current) {
+            case Some(val leading) -> {
+                val left = leading != (reading == LayoutDirection.Rtl)
+                val thickness = 2.0 * value.density
+                val color = value.theme.tokens.palette.primary.background
+                context
+                    .draw { drawing ->
+                        drawing
+                            .canvas
+                            .drawRect(
+                                Rect(
+                                    if (left) 0.0 else lowerBound(bounds.width - thickness, 0.0),
+                                    bounds.y, thickness, bounds.height
+                                ),
+                                Paint(color)
+                            )
+                    }
+            }
+
+            case None -> {}
+        }
+        context
+            .onFrameComplete { result ->
+                if (result.submission == FrameSubmission.Accepted && !closed && scope.isMounted) {
+                    width = bounds.width
+                    direction = reading
+                    ready = true
+                }
+            }
+    }
+    public override fun close() {
+        if (closed) return
+        leave()
+        closed = true
+        target.close()
+    }
+}

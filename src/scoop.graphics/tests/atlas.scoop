@@ -1,0 +1,158 @@
+package scoop.graphics
+
+import scoop.test.*
+import scoop.graphics.native.rasterPlacement
+
+@Test
+private class ImageAtlasTests {
+    @Test
+    fun rasterPlacementRequiresAlignedPixelsAcrossTheWholeClip() {
+        RasterSurface(40, 40)
+            .use { target ->
+                target
+                    .draw { c ->
+                        c.scale(1.25, 1.25)
+                        val bounds = Rect(4.0, 4.0, 8.0, 8.0)
+                        val placement = c.rasterPlacement(bounds)!!
+                        assertEquals(10, placement.pixelWidth)
+                        assertFalse(placement.isGpu)
+                        c
+                            .withState { local ->
+                                local.translate(0.4, 0.0);
+                                assertEquals(None, local.rasterPlacement(bounds))
+                            }
+                        c
+                            .withState { local ->
+                                local.clipRect(Rect(4.2, 0.0, 30.0, 30.0));
+                                assertEquals(None, local.rasterPlacement(bounds))
+                            }
+                        c
+                            .recordDrawing(bounds) { local ->
+                                assertEquals(None, local.rasterPlacement(bounds))
+                            }
+                            .close()
+                    }
+            }
+        withGpuTestTarget { target ->
+            target.draw { c -> assertTrue(c.rasterPlacement(Rect(0.0, 0.0, 8.0, 8.0))!!.isGpu) }
+        }
+    }
+    @Test
+    fun borrowingAndImportingSpriteBounds() {
+        val pixels = Array<Byte>(8L) { i ->
+            if (i == 0L || i == 5L || i % 4L == 3L) 255.toByte() else 0.toByte()
+        }
+        Image
+            .fromRgba(2, 1, pixels)
+            .use { image ->
+                val borrowed = image.region()
+                assertFailsWith<IllegalArgumentException> {
+                    image.region(PixelRect(Int.MAX_VALUE, 0, 2, 1))
+                }
+                assertFailsWith<IllegalArgumentException> { image.region(PixelRect(0, 0, 0, 1)) }
+                val atlas = ImageAtlas
+                    .fromImage(image, [PixelRect(0, 0, 1, 1), PixelRect(0, 0, 1, 1)])
+                atlas
+                    .use { sheet ->
+                        image.close()
+                        assertFailsWith<IllegalStateException> { borrowed.pixelWidth }
+                        val red = sheet[1L]
+                        RasterSurface(8, 4)
+                            .use { target ->
+                                target
+                                    .draw { canvas ->
+                                        canvas.drawImage(red, Rect(0.0, 0.0, 8.0, 4.0))
+                                    }
+                                val result = target.readPixels()
+                                assertEquals(255, channel(result, 8, 7, 1, 0))
+                                assertEquals(0, channel(result, 8, 7, 1, 1))
+                            }
+                        assertFailsWith<IndexOutOfBoundsException> { sheet[2L] }
+                        sheet.close()
+                        assertFailsWith<IllegalStateException> { red.pixelWidth }
+                    }
+            }
+    }
+
+    @Test
+    fun packedPagesBorrowingAndRecovery() {
+        RasterSurface(8, 8)
+            .use { target ->
+                target
+                    .draw { canvas ->
+                        canvas.buildImageAtlas {}.use { empty -> assertEquals(0L, empty.size) }
+                        val escaped = ArrayList<ImageAtlasBuilder>()
+                        val atlas = canvas
+                            .buildImageAtlas {
+                                escaped.add(this)
+                                add(1023, 2) { tile -> tile.clear(Color.White) }
+                                add(600, 600) { tile -> tile.clear(Color.White) }
+                                add(600, 600) { tile -> tile.clear(Color.Black) }
+                            }
+                        atlas
+                            .use { a ->
+                                assertEquals(3L, a.size)
+                                assertEquals(1023, a[0L].pixelWidth)
+                                canvas.drawImage(a[2L], Rect(0.0, 0.0, 8.0, 8.0))
+                            }
+                        assertFailsWith<IllegalStateException> {
+                            escaped[0L].add(1, 1) { _ -> Unit }
+                        }
+                        assertFailsWith<IllegalStateException> {
+                            canvas
+                                .buildImageAtlas {
+                                    add(2, 2) { _ -> canvas.clear(Color.Transparent) }
+                                }
+                        }
+                        canvas.clear(Color.White)
+                    }
+            }
+    }
+
+    @Test
+    fun packedSpritesOnRaster() {
+        RasterSurface(16, 8)
+            .use { target ->
+                target.draw { canvas -> drawAtlasTestSprites(canvas) }
+                checkAtlasTestPixels(target.readPixels())
+            }
+    }
+
+    @Test
+    fun packedSpritesOnGpu() {
+        withGpuTestTarget(16, 8) { target ->
+            target.draw { canvas -> drawAtlasTestSprites(canvas) }
+            checkAtlasTestPixels(target.readPixels())
+        }
+    }
+}
+
+private fun drawAtlasTestSprites(canvas: Canvas) {
+    canvas.clear(Color.Transparent)
+    canvas
+        .buildImageAtlas {
+            add(2, 2) { tile -> tile.clear(Color(1.0, 0.0, 0.0)) }
+            add(2, 2) { tile -> tile.clear(Color(0.0, 1.0, 0.0, 0.5)) }
+        }
+        .use { atlas ->
+            canvas
+                .drawSprites(
+                    [
+                        SpriteDraw(atlas[0L], Transform.scale(4.0, 4.0)),
+                        SpriteDraw(atlas[1L], Transform.scale(4.0, 4.0)),
+                        SpriteDraw(atlas[0L], Transform(a = 4.0, d = 2.0, tx = 8.0))
+                    ]
+                )
+            canvas
+                .buildImageAtlas { add(atlas[0L]) }
+                .use { copy -> canvas.drawImage(copy[0L], Rect(8.0, 4.0, 8.0, 4.0)) }
+        }
+}
+
+private fun checkAtlasTestPixels(bytes: Array<Byte>) {
+    assertTrue(channel(bytes, 16, 7, 7, 0) in 126..129)
+    assertTrue(channel(bytes, 16, 7, 7, 1) in 126..129)
+    assertEquals(255, channel(bytes, 16, 7, 7, 3))
+    assertEquals(255, channel(bytes, 16, 15, 3, 0))
+    assertEquals(255, channel(bytes, 16, 15, 7, 0))
+}

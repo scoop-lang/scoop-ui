@@ -1,0 +1,253 @@
+package scoop.window
+
+import scoop.platform.concurrent.currentThreadId
+import scoop.platform.time.MonotonicInstant
+
+/** Native lifecycle and window events on the Harmony main thread. */
+public enum ApplicationEvent {
+    /** Begins a batch of native events and reports its wake reason. */
+    NewEvents(/** The reason this batch of native events began. */ StartCause),
+    /** A native scene has connected and received its Scoop window. */
+    SceneConnected(/** The window installed into the newly connected native scene. */ Window),
+    /** The application resumed foreground interaction. */
+    Resumed,
+    /** The application suspended foreground interaction. */
+    Suspended,
+    /** The platform requested release of unused memory. */
+    MemoryWarning,
+    /** Delivers an event to the identified window. */
+    Window(
+        /** The window receiving this event. */ WindowId, /** The event delivered to that window. */ WindowEvent
+    ),
+    /** Platform interaction preferences changed. */
+    InteractionPreferencesChanged(
+        /** The newly reported platform interaction preferences. */ InteractionPreferences
+    ),
+    /** Pending event work has finished and the loop is about to wait. */
+    AboutToWait,
+    /** The native application is exiting. */
+    Exiting
+}
+
+/** Native input, geometry, redraw, and lifecycle events for this mobile scene. */
+public enum WindowEvent {
+    /** A physical and logical key event was delivered. */
+    Keyboard(/** The physical and logical key event. */ KeyEvent),
+    /** The keyboard modifier state changed. */
+    ModifiersChanged(/** The newly reported keyboard modifier state. */ Modifiers),
+    /** A touch or pen contact began, moved, ended, or was cancelled. */
+    Contact(/** The touch or pen contact change delivered to this window. */ ContactEvent),
+    /** The input method supplied text editing operations. */
+    TextInput(/** The input method's text editing event. */ TextInputEvent),
+    /** The platform supplied a text editing command. */
+    TextCommand(
+        /** The editing command supplied by the platform keyboard input. */
+        TextEditCommand
+    ),
+    /** The software keyboard's visible state or geometry changed. */
+    SoftwareKeyboardChanged(
+        /** The newly observed software keyboard state. */
+        SoftwareKeyboardState
+    ),
+    /** The window began closing. */
+    Closing,
+    /** The native window was destroyed. */
+    Destroyed,
+    /** The window is ready for a redraw. */
+    RedrawRequested,
+    /** Content dimensions, backing scale, or safe-area metrics changed. */
+    GeometryChanged(
+        /** The complete new content size, backing scale, and safe-area metrics. */ WindowMetrics
+    ),
+    /** The window's focus state changed. */
+    Focused(/** Whether the window now has keyboard focus. */ Boolean),
+    /** The window's occlusion state changed. */
+    Occluded(/** Whether the window is now occluded. */ Boolean),
+    /** The native view's light or dark appearance changed. */
+    ThemeChanged(
+        /** The newly reported window theme, or None when the backend cannot determine it. */ Theme?
+    )
+}
+
+/** Access to the application while its native event loop is active. */
+public class ActiveApplication internal constructor(internal val owner: ApplicationOwner) {
+    /** Creates a thread-safe proxy for posting work to this application's event thread. */
+    public fun proxy(): ApplicationProxy = ApplicationProxy(owner)
+}
+
+/** Thread-safe mailbox access to the application's event thread. */
+public class ApplicationProxy internal constructor(private val owner: ApplicationOwner) {
+    /**
+     * Queues block for application event delivery. Returns false when the mailbox no longer accepts
+     * work; callback failures occur during delivery.
+     */
+    public fun post(block: (ActiveApplication) -> Unit): Boolean = owner
+        .mailbox
+        .post { block(owner.active) }
+}
+
+internal class ApplicationOwner(
+    loop: Ptr<Unit>,
+    eventHandler: ApplicationHandler,
+    onFailure: ((Throwable) -> Unit)?
+) {
+    val mailbox = ApplicationMailbox()
+    val windows = ArrayList<WindowOwner>()
+    val deadlines = ArrayList<WindowDeadline>()
+    var armedDeadline: MonotonicInstant? = None
+    val preferencesObservers = ArrayList<InteractionPreferencesObserver>()
+    var interactionPreferences = InteractionPreferences()
+    val active = ActiveApplication(this)
+    val handler: ApplicationHandler? = Some(eventHandler)
+    var native: Ptr<Unit>? = None
+    var exiting = false
+    var pumping = false
+    var dispatchDepth = 0
+    private var accessibilityFailure: Throwable? = None
+    val accessibilityBusy: Boolean
+        get() = pumping ||
+            dispatchDepth !=
+            0 ||
+            when (accessibilityFailure) {
+                case Some(_) -> true
+                case None -> false
+            }
+    fun failAccessibility(error: Throwable) {
+        accessibilityFailure = Some(
+            when (accessibilityFailure) {
+                case Some(val old) -> ResourceUseException(old, error)
+                case None -> error
+            }
+        )
+        mailbox.wake()
+    }
+    fun reportAccessibilityFailure() {
+        when (accessibilityFailure) {
+            case Some(val error) -> {
+                accessibilityFailure = None
+                close()
+                throw error
+            }
+
+            case None -> {}
+        }
+    }
+    private val thread = currentThreadId()
+    private var nextWindow = 1L
+    private var registration: ForeignCallback<(Ptr<Unit>, Int) -> Int>? = None
+
+    init {
+        @Unsafe {
+            if (nativeIsMainThread() == 0)
+                throw IllegalStateException(Some("HarmonyApplication requires the main thread"))
+            val callback = foreignCallback<(Ptr<Unit>, Int) -> Int>(
+                { stage: Int ->
+                    try {
+                        pump(stage)
+                    } catch (error: Throwable) {
+                        when (onFailure) {
+                            case Some(val report) -> report(error)
+                            case None -> throw error
+                        }
+                    }
+                    1
+                }, 0L, ForeignCallbackMode.Reusable
+            )
+            val pointer = hmosApplicationCreate(loop, callback.function, callback.context)
+            if (pointer == None) {
+                releaseForeignCallback(callback)
+                throw WindowException("Harmony main loop", WindowErrorKind.NativeFailure)
+            }
+            registration = Some(callback)
+            native = pointer
+            interactionPreferences = copyInteractionPreferences(pointer!!)
+            mailbox.bind(pointer!!)
+        }
+    }
+    fun isCurrentThread(): Boolean = currentThreadId() == thread
+    fun checkThread() {
+        if (!isCurrentThread())
+            throw IllegalStateException(Some("window operation requires the Harmony main thread"))
+    }
+    fun notify(event: ApplicationEvent) {
+        dispatchDepth += 1
+        try {
+            handler!!.onEvent(active, event)
+        } finally {
+            dispatchDepth -= 1
+        }
+    }
+    fun deliverBusiness(block: () -> Unit) {
+        if (!exiting) block()
+    }
+    fun refreshDeadline(force: Boolean = false) {
+        refreshWindowDeadlines(None, force)
+    }
+    @Unsafe
+    fun connect(): Window {
+        checkThread()
+        if (exiting) throw WindowException("connect scene", WindowErrorKind.InvalidState)
+        if (nextWindow == Long.MAX_VALUE)
+            throw WindowException("window identity", WindowErrorKind.NativeFailure)
+        val id = WindowId(nextWindow)
+        nextWindow += 1L
+        val pointer = hmosSceneCreate(native!!, id.value) ?:
+            throw WindowException("connect Harmony window", WindowErrorKind.NativeFailure)
+        val record = WindowOwner(this, id, pointer)
+        windows.add(record)
+        val window = Window(record)
+        try {
+            deliverPreferences(copyInteractionPreferences(native!!))
+            notify(ApplicationEvent.SceneConnected(window))
+        } catch (error: Throwable) {
+            record.beginClose()
+            throw error
+        }
+        return window
+    }
+    fun disconnect(window: Window) {
+        checkWindow(window)
+        window.owner.beginClose()
+    }
+    fun checkWindow(window: Window) {
+        checkThread()
+        requireWindow(window.owner.application === this, "window belongs to another application")
+    }
+    fun close() {
+        checkThread()
+        if (exiting) return
+        exiting = true
+        mailbox.closeBusiness()
+        retirePreferences()
+        refreshDeadline()
+        for (window in windows.toArray())
+            window.beginClose()
+        notify(ApplicationEvent.Exiting)
+        mailbox.wake()
+    }
+    fun drainClosed() {
+        for (window in windows.toArray())
+            if (window.phase == WindowState.Closing && window.leases == 0L) {
+                @Unsafe {
+                    hmosSceneDestroy(window.pointer!!)
+                }
+                window.pointer = None
+                window.phase = WindowState.Destroyed
+                for (index in 0L..<windows.size)
+                    if (windows[index] === window) {
+                        windows.removeAt(index)
+                        break
+                    }
+                notify(ApplicationEvent.Window(window.id, WindowEvent.Destroyed))
+            }
+        if (exiting && windows.size == 0L && mailbox.sealControlsIfEmpty()) {
+            mailbox.unbind()
+            @Unsafe {
+                hmosApplicationDestroy(native!!)
+                native = None
+                releaseForeignCallback(registration!!)
+                registration = None
+            }
+        }
+    }
+}

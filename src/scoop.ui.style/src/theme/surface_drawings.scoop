@@ -1,0 +1,169 @@
+package scoop.ui.style
+
+import scoop.graphics.*
+import scoop.math.abs
+import scoop.math.min
+import scoop.math.max
+
+/** Keeps only repeatedly used finite decoration commands, without recording children or backdrops. */
+internal class SurfaceDrawings : Closeable {
+    private val candidates = MutableArray<SurfaceGeometry?>(3L) { _ -> None }
+    private val entries = MutableArray<Drawing?>(3L) { _ -> None }
+
+    fun record(
+        canvas: Canvas,
+        geometry: SurfaceGeometry,
+        layer: SurfaceLayer,
+        block: (Canvas) -> Unit
+    ): Drawing? {
+        val slot = surfaceLayerSlot(layer)
+        val candidate = candidates[slot] ?: return None
+        if (!(candidate === geometry)) return None
+        val bounds = surfaceDrawingBounds(canvas, geometry, layer) ?: return None
+        when (entries[slot]) {
+            case Some(val value) -> {
+                if (canvas.isCompatible(value)) return Some(value)
+                retire(slot)
+            }
+
+            case None -> {}
+        }
+        val drawing = canvas.recordDrawing(bounds, block)
+        entries[slot] = Some(drawing)
+        return Some(drawing)
+    }
+
+    fun draw(
+        canvas: Canvas,
+        geometry: SurfaceGeometry,
+        layer: SurfaceLayer,
+        block: (Canvas) -> Unit
+    ) {
+        val slot = surfaceLayerSlot(layer)
+        val bounds = surfaceDrawingBounds(canvas, geometry, layer)
+        when (bounds) {
+            case None -> {
+                retire(slot)
+                candidates[slot] = None
+                block(canvas)
+                return
+            }
+
+            case Some(_) -> {}
+        }
+        val previous = candidates[slot]
+        val repeated = when (previous) {
+            case Some(val value) -> value === geometry
+            case None -> false
+        }
+        if (!repeated) {
+            retire(slot)
+            candidates[slot] = None
+            block(canvas)
+            candidates[slot] = Some(geometry)
+            return
+        }
+        val clip = canvas.localClipBounds ?: return
+        val area = bounds!!
+        if (clip.width <=
+            0.0 ||
+            clip.height <=
+            0.0 ||
+            area.x >=
+            clip.x +
+            clip.width ||
+            clip.x >=
+            area.x +
+            area.width ||
+            area.y >=
+            clip.y +
+            clip.height ||
+            clip.y >=
+            area.y +
+            area.height
+        )
+            return
+        when (entries[slot]) {
+            case Some(val value) -> {
+                if (canvas.isCompatible(value)) {
+                    canvas.drawDrawing(value)
+                    return
+                }
+                retire(slot)
+            }
+
+            case None -> {}
+        }
+        val drawing = canvas.recordDrawing(area, block)
+        entries[slot] = Some(drawing)
+        canvas.drawDrawing(drawing)
+    }
+
+    private fun retire(slot: Long) {
+        entries[slot]?.close()
+        entries[slot] = None
+    }
+    public override fun close() {
+        var failure: Throwable? = None
+        for (slot in 0L..<entries.size) {
+            failure = cleanupStyle(failure) { retire(slot) }
+            candidates[slot] = None
+        }
+        throwStyle(failure)
+    }
+}
+
+private fun surfaceLayerSlot(layer: SurfaceLayer): Long = when (layer) {
+    case Background -> 0L
+    case Foreground -> 1L
+    case All -> 2L
+}
+
+private fun surfaceDrawingBounds(
+    canvas: Canvas,
+    geometry: SurfaceGeometry,
+    layer: SurfaceLayer
+): Rect? {
+    if (layer != SurfaceLayer.Foreground) {
+        if (geometry.style.boxShadows.size > 0L) return None
+        when (geometry.style.glass) {
+            case Some(_) -> return None
+            case None -> {}
+        }
+    }
+    // One local unit encloses device antialiasing only at these axis-aligned scales.
+    val transform = canvas.pixelTransform
+    if (transform.b != 0.0 || transform.c != 0.0 || abs(transform.a) < 1.0 || abs(transform.d) < 1.0
+    )
+        return None
+    val outline = geometry.outline.bounds
+    var left = outline.x
+    var top = outline.y
+    var right = left + outline.width
+    var bottom = top + outline.height
+    if (layer != SurfaceLayer.Background)
+        when (geometry.ring) {
+            case Some(val ring) -> {
+                val bounds = ring.outline.bounds
+                left = min(left, bounds.x)
+                top = min(top, bounds.y)
+                right = max(right, bounds.x + bounds.width)
+                bottom = max(bottom, bounds.y + bounds.height)
+            }
+
+            case None -> {}
+        }
+    left -= 1.0
+    top -= 1.0
+    right += 1.0
+    bottom += 1.0
+    if (!left.isFinite() ||
+        !top.isFinite() ||
+        !right.isFinite() ||
+        !bottom.isFinite() ||
+        !(right - left).isFinite() ||
+        !(bottom - top).isFinite()
+    )
+        return None
+    return Some(Rect(left, top, right - left, bottom - top))
+}

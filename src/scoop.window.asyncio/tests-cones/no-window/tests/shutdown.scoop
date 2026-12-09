@@ -1,0 +1,80 @@
+package scoop.tests.window.noWindow
+
+import scoop.test.*
+import scoop.window.*
+import scoop.window.asyncio.*
+import scoop.asyncio.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.platform.memory.NativeByteBuffer
+import scoop.platform.net.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.time.Duration
+
+@Test
+private class NoWindowShutdownTest {
+    @Test(useProcess = true)
+    fun `an application without windows drains outstanding receive and executor cleanup`() {
+        val app = Application()
+        val handler = NoWindowHandler()
+        app.runWithAsyncio(handler)
+        assertTrue(handler.receiving && handler.cleaned)
+        assertEquals(1, handler.exiting)
+        assertFalse(app.proxy().requestExit())
+        assertFailsWith<MissingContextException> { currentApplicationScope() }
+    }
+}
+
+private class NoWindowHandler: ApplicationHandler {
+    val thread = currentThreadId()
+    var receiving = false
+    var cleaned = false
+    var exiting = 0
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        assertEquals(thread, currentThreadId())
+        when (event) {
+            case Resumed -> {
+                val scope = currentApplicationScope()
+                val loop = currentEventLoop()
+                assertSame(loop.executor, currentCoroutineExecutorOrNone()!!)
+                application.setControlFlow(
+                    ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(10L))
+                )
+                scope.launch {
+                    loop.bindUdp(SocketAddress(IpAddress.IPV4_LOOPBACK, 0)).useAsync {
+                        socket -> NativeByteBuffer.allocate(16L).use {
+                            bytes -> try {
+                                this @NoWindowHandler.receiving = true
+                                socket.receiveFrom(bytes, 16L)
+                                fail(Some("empty UDP receive completed"))
+                            } finally {
+                                nonCancellableScope<Unit> {
+                                    loop.sleep(Duration.milliseconds(20L))
+                                    assertEquals(this @NoWindowHandler.thread, currentThreadId())
+                                    assertSame(loop.executor, currentCoroutineExecutorOrNone()!!)
+                                    assertEquals(1, this @NoWindowHandler.exiting)
+                                    bytes.clear()
+                                    this @NoWindowHandler.cleaned = true
+                                }
+                            }
+                        }
+                    }
+                }
+                assertFalse(receiving)
+                scope.launch {
+                    while (!this @NoWindowHandler.receiving)
+                        loop.sleep(Duration.milliseconds(1L))
+                    assertTrue(this @NoWindowHandler.receiving)
+                    gcCollect()
+                    application.requestExit()
+                }
+            }
+            case NewEvents(StartCause.Deadline) -> fail(Some("no-window shutdown timed out"))
+            case Exiting -> {
+                exiting += 1
+                assertFailsWith<MissingContextException> { currentApplicationScope() }
+            }
+            case Window(_, _) -> fail(Some("unexpected window"))
+            else -> {}
+        }
+    }
+}

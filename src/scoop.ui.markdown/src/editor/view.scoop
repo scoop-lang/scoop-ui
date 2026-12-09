@@ -1,0 +1,218 @@
+package scoop.ui.markdown
+
+import scoop.graphics.*
+import scoop.graphics.text.FontCollection
+import scoop.markdown.*
+import scoop.surface.FocusVisibility
+import scoop.surface.ShortcutScope
+import scoop.surface.ShortcutBinding
+import scoop.ui.*
+import scoop.ui.component.resizable
+
+internal class MdEditorProps(
+    val state: MarkdownEditorViewState,
+    val controller: MarkdownParseController,
+    val sourceStyle: MarkdownSourceStyle?,
+    val richStyle: MarkdownPreviewStyle?,
+    val options: MarkdownEditorOptions,
+    val fonts: FontCollection?,
+    val changed: (MarkdownChange) -> Unit,
+    val openLink: (MarkdownLinkRequest) -> Unit,
+    val source: ((MarkdownRange) -> Unit)?,
+    val images: MarkdownImageController?,
+    val documentUri: String,
+    val search: MarkdownSearchController? = None,
+    val navigation: MarkdownNavigationController? = None,
+    val folding: MarkdownFoldingController? = None
+)
+
+/**
+ * Creates source, rich or side-by-side panes over one borrowed document and history.
+ *
+ * State selects the current mode and active pane. All optional controllers must
+ * refer to this view state and parser. Native and layout resources belong to the
+ * mounted view; closing it does not close the supplied models, fonts or renderers.
+ *
+ * @param state Shared view state, document selection and undo history.
+ * @param controller Parser belonging to state.editor.
+ * @param configure Pane appearance, options, callbacks and optional controllers.
+ * @throws IllegalArgumentException If models do not share the required owners or options are invalid.
+ * @throws Throwable If configure throws.
+ */
+public fun markdownEditor(
+    state: MarkdownEditorViewState,
+    controller: MarkdownParseController,
+    configure: MarkdownEditorBuilder.() -> Unit = {}
+): View {
+    val builder = MarkdownEditorBuilder()
+    builder.configure()
+    val options = builder.options
+    val search = builder.search
+    val navigation = builder.navigation
+    val folding = builder.folding
+    options.check()
+    if (state.editor !== controller.editor)
+        throw IllegalArgumentException(Some("Markdown editor and parser must share the same state"))
+    when (search) {
+        case Some(val value) ->
+            if (value.view !== state)
+                throw IllegalArgumentException(
+                    Some("Markdown search must belong to this view state")
+                )
+        case None -> Unit
+    }
+    when (navigation) {
+        case Some(val value) ->
+            if (value.view !== state || value.parser !== controller)
+                throw IllegalArgumentException(
+                    Some("Markdown navigation must belong to this view and parser")
+                )
+        case None -> Unit
+    }
+    when (folding) {
+        case Some(val value) ->
+            if (value.view !== state || value.parser !== controller)
+                throw IllegalArgumentException(
+                    Some("Markdown folding must belong to this view and parser")
+                )
+        case None -> Unit
+    }
+    return component(
+        MdEditorProps(
+            state, controller, builder.sourceStyle, builder.richStyle, options, builder.fonts,
+            builder.onChanged, builder.onOpenLink, builder.onSource, builder.images,
+            builder.documentUri, search, navigation, folding
+        ),
+        { props, scope -> MdEditorComponent(props, scope) },
+        key = builder.key
+    )
+}
+
+private class MdEditorShellProps(val input: MdEditorProps, val mount: MdEditorMount)
+
+private class MdEditorComponent(val props: Props<MdEditorProps>, scope: ComponentScope) :
+    Component(
+        scope
+    ) {
+    private var mountedState = props.value.state
+    private var mount = MdEditorMount(props.value)
+    private var generation = 0L
+
+    public override fun render(): View {
+        val input = props.value
+        val state = input.state
+        if (mountedState !== state) {
+            mountedState = state
+            mount = MdEditorMount(input)
+            generation += 1L
+        }
+        val owner = mount
+        val mode = state.mode
+        val rightReadOnly = state.rightReadOnly
+        state.synchronizeScroll
+        val searchResult = if (input.search?.isVisible == Some(true))
+            input.search?.current ?: None
+        else
+            None
+        val panes = resizable(state.sizes.binding()) {
+            withHandle = true
+            clip = true
+            if (mode != MarkdownEditorMode.Wysiwyg)
+                panel(
+                    mdSourcePaneKey,
+                    mdSourceEditor(
+                        MdSourceProps(
+                            state.editor,
+                            input.sourceStyle,
+                            input.options.sourceOptions(),
+                            input.fonts,
+                            FocusOptions(
+                                handle = Some(state.sourceFocus),
+                                visibility = FocusVisibility.Always
+                            ),
+                            { _ -> Unit },
+                            Some(owner),
+                            highlights = input.controller.current?.sourceHighlights,
+                            searchResult = searchResult,
+                            folding = input.folding,
+                            syntax = input.controller.current?.sourceSyntax
+                        )
+                    )
+                ) {
+                    minimum = if (mode == MarkdownEditorMode.SideBySide)
+                        input.options.sourceMinimum
+                    else
+                        0.0
+                }
+            if (mode != MarkdownEditorMode.Source)
+                panel(
+                    mdRichPaneKey,
+                    mdRichEditor(
+                        MdRichProps(
+                            input.controller,
+                            input.richStyle,
+                            input.options.richOptions(),
+                            input.options.readOnly ||
+                                (mode == MarkdownEditorMode.SideBySide && rightReadOnly),
+                            input.fonts,
+                            FocusOptions(
+                                handle = Some(state.richFocus),
+                                visibility = FocusVisibility.Always
+                            ),
+                            { _ -> Unit },
+                            input.openLink,
+                            input.source,
+                            input.images,
+                            input.documentUri,
+                            Some(owner),
+                            searchResult,
+                            input.folding
+                        )
+                    )
+                ) {
+                    minimum = if (mode == MarkdownEditorMode.SideBySide)
+                        input.options.richMinimum
+                    else
+                        0.0
+                }
+        }
+        return element(
+            MdEditorShellProps(input, owner),
+            { current, childScope -> MdEditorShell(current, childScope) },
+            [panes],
+            key = ViewKey.Number(generation)
+        )
+    }
+}
+
+private class MdEditorShell(val props: Props<MdEditorShellProps>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val shortcuts = scope.resource { ShortcutScope(scope.input) }
+    public override fun onMount() {
+        update()
+    }
+    public override fun update(): UiInvalidation {
+        props.value.mount.update(props.value.input)
+        scope.input.enabled = props.value.input.options.enabled
+        val bindings = ArrayList<ShortcutBinding>()
+        for (binding in mdSearchBindings(props.value.input.search, false))
+            bindings.add(binding)
+        for (binding in mdNavigationBindings(props.value.input.navigation, false))
+            bindings.add(binding)
+        shortcuts.bindings = bindings.toArray()
+        return UiInvalidation.Scene
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val metrics = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(metrics, Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.children()
+    }
+    public override fun onUnmount() {
+        props.value.mount.close()
+    }
+}

@@ -1,0 +1,211 @@
+package scoop.ui
+
+import scoop.surface.*
+import scoop.window.*
+
+/** First or last available item used as a keyboard focus target. */
+public enum ItemFocusEdge {
+    /** First available navigation item. */
+    First,
+    /** Last available navigation item. */
+    Last
+}
+
+/** Resolves one keyed item through its ordinary mounted focus targets. */
+public class LazyFocus internal constructor(
+    internal val node: MountedNode,
+    internal val viewport: ScrollViewport,
+    private val items: LazyChildren,
+    initial: LazyFocusOptions
+) : Closeable {
+    private val input = node.scope.input
+    private var current = initial
+    private var closed = false
+    private var recent: ViewKey? = None
+    private var registration: Closeable? = None
+    private var observation: Closeable? = None
+
+    init {
+        checkLazyFocusOptions(initial)
+        registration = Some(input.addDefaultAction { context, event -> navigate(context, event) })
+        try {
+            observation = Some(input.observeActivity { remember() })
+        } catch (failure: Throwable) {
+            registration?.close()
+            throw failure
+        }
+    }
+
+    internal val active: Boolean
+        get() = !closed && node.active && node.root.isOpen && viewport.active && !input.isClosed
+    internal val available: Boolean get() = active && node.scope.forChildren().isFocusAllowed
+    internal val usesItems: Boolean get() = active && current.navigation != ItemNavigation.None
+    internal val count: Long get() = items.count
+    /**
+     * Behavior and appearance settings for this component.
+     *
+     * @throws IllegalStateException If item focus is no longer mounted.
+     * @throws IllegalArgumentException If the assigned options request grid navigation; lazy focus
+     *   uses a linear layout.
+     */
+    public var options: LazyFocusOptions
+        get() {
+            node.root.checkThread()
+            return current
+        }
+        set(value) {
+            node.root.checkThread()
+            checkFocusMutation()
+            if (!active) throw IllegalStateException(Some("item focus is no longer mounted"))
+            checkLazyFocusOptions(value)
+            if (value != current) {
+                node.root.focus.cancel(this)
+                current = value
+            }
+        }
+    /** Whether this resource has been closed. */
+    public val isClosed: Boolean
+        get() {
+            node.root.checkThread()
+            return closed || !viewport.active || input.isClosed
+        }
+    /** Whether an asynchronous request is still in progress. */
+    public val isPending: Boolean
+        get() {
+            node.root.checkThread()
+            return active && node.root.focus.isPending(this)
+        }
+    /** The item still requiring preparation; exact target reveal continues after this becomes None. */
+    public val pendingItem: ViewKey?
+        get() {
+            node.root.checkThread()
+            return if (active) node.root.focus.itemToPrepare(this) else None
+        }
+    /**
+     * Requests keyboard focus for this target.
+     *
+     * @throws IllegalArgumentException If key is positional; item focus needs an explicit key.
+     * @throws IllegalStateException If the caller is not the resource's owning thread.
+     */
+    public fun requestFocus(key: ViewKey, edge: ItemFocusEdge = ItemFocusEdge.First): Boolean {
+        node.root.checkThread()
+        checkFocusMutation()
+        requireUi(key != ViewKey.Position, "item focus requires an explicit key")
+        return node.root.focus.request(this, key, edge)
+    }
+    /**
+     * Selects a real descendant after the requested item has an accepted layout.
+     *
+     * @throws IllegalArgumentException If key is positional; item focus needs an explicit key.
+     * @throws IllegalStateException If the caller is not the resource's owning thread.
+     */
+    public fun requestFocus(key: ViewKey, target: () -> FocusHandle?): Boolean {
+        node.root.checkThread()
+        checkFocusMutation()
+        requireUi(key != ViewKey.Position, "item focus requires an explicit key")
+        return node.root.focus.request(this, key, ItemFocusEdge.First, Some(target))
+    }
+    /**
+     * Cancels the outstanding request.
+     *
+     * @throws IllegalStateException If the caller is not the resource's owning thread.
+     */
+    public fun cancelRequest() {
+        node.root.checkThread()
+        checkFocusMutation()
+        node.root.focus.cancel(this)
+    }
+    internal fun pendingIndex(): Long? {
+        val key = pendingItem ?: return None
+        return items.indexOf(key)
+    }
+    internal fun entry(key: ViewKey): LazyItemEntry? = items.entry(key)
+    internal fun keyAt(index: Long): ViewKey = items.keyAt(index)
+    internal fun indexOf(key: ViewKey): Long? = items.indexOf(key)
+    internal fun focusedEntry(): LazyItemEntry? = items.focusedEntry()
+    internal fun entryContaining(node: MountedNode): LazyItemEntry? = items.entryContaining(node)
+    internal fun preferredKey(): ViewKey? {
+        when (focusedEntry()) {
+            case Some(val entry) -> return Some(entry.key)
+            case None -> {}
+        }
+        when (recent) {
+            case Some(val key) -> if (items.indexOf(key) != None) return Some(key)
+            case None -> {}
+        }
+        return if (count > 0L) Some(items.keyAt(0L)) else None
+    }
+    private fun primary(item: LazyItemEntry): FocusTarget? {
+        for (target in focusOrder(item.node))
+            if (target.acceptsTab) return Some(target)
+        return None
+    }
+    private fun remember() {
+        if (!active) return
+        when (focusedEntry()) {
+            case Some(val entry) -> recent = Some(entry.key)
+            case None -> {}
+        }
+    }
+    private fun navigate(context: RoutedEventContext, event: InputEvent) {
+        if (!available) return
+        val key = when (event) {
+            case Keyboard(val value) -> value
+            else -> return
+        }
+        val modifiers = key.modifiers
+        if (key.state !=
+            ElementState.Pressed ||
+            key.synthetic ||
+            modifiers.control ||
+            modifiers.alt ||
+            modifiers.shift ||
+            modifiers.superKey ||
+            modifiers.function
+        )
+            return
+        when (current.navigation) {
+            case Roving(val direction, val loop) -> {
+                val step = navigationStep(
+                    current.layout,
+                    direction ?: node.layoutDirection,
+                    key.logicalKey
+                ) ?:
+                    return
+                val entry = focusedEntry() ?: return
+                val target = primary(entry) ?: return
+                if (!target.area.hasFocus) return
+                context.consume()
+                node.root.focus.navigate(this, entry, step, loop)
+            }
+
+            else -> {}
+        }
+    }
+    internal fun sourceChanged() {
+        when (recent) {
+            case Some(val key) -> if (items.indexOf(key) == None) recent = None
+            case None -> {}
+        }
+        val key = node.root.focus.itemKey(this) ?: return
+        if (items.indexOf(key) == None) node.root.focus.cancel(this)
+    }
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the resource's owning thread.
+     */
+    public override fun close() {
+        node.root.checkThread()
+        checkFocusMutation()
+        if (closed) return
+        closed = true
+        node.root.focus.cancel(this)
+        node.lazyFocus = None
+        var failure = cleanupUi(None) { registration?.close() }
+        registration = None
+        failure = cleanupUi(failure) { observation?.close() }
+        observation = None
+        throwUi(failure)
+    }
+}

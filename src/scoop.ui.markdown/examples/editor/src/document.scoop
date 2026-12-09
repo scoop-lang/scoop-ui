@@ -1,0 +1,194 @@
+package scoop.examples.markdown.editor
+
+import scoop.markdown.MarkdownDocument
+import scoop.markdown.MarkdownSnapshot
+import scoop.platform.env.currentDirectory
+import scoop.platform.fs.*
+import scoop.ui.state
+import scoop.ui.markdown.*
+import scoop.url.url
+
+private struct EditorFileLocation(val path: Path, val uri: String)
+
+/** A document owns its text and location across opening, editing and saving. */
+internal class EditorDocument(
+    text: String = "",
+    file: Path? = None,
+    private val untitledName: String = "未命名",
+    private val draftRoot: Path? = None
+) : Closeable {
+    val editor = MarkdownEditorState(MarkdownDocument.fromText(text))
+    private var baseline: String? = if (file != None) Some(text) else None
+    private val attachments = EditorAttachments()
+    private val assetBase: Path?
+        get() = when (file) {
+            case Some(val path) -> path.parent;
+            case None -> folder?.directory
+        }
+    private val draftUri = state("")
+    private var folder: EditorDraftFolder? = None
+    private var draftedRevision: Long? = None
+    private val location = state<EditorFileLocation?>(
+        when (file) {
+            case Some(val path) -> Some(editorFileLocation(path))
+            case None -> None
+        }
+    )
+    val file: Path? get() = location.value?.path
+    val uri: String get() = location.value?.uri ?: draftUri.value
+    val name: String
+        get() {
+            val current = file ?: return untitledName
+            return current.fileName?.display() ?: untitledName
+        }
+    val displayPath: String get() = file?.display() ?: "尚未保存到文件"
+    val canReuse: Boolean
+        get() = file ==
+            None &&
+            !editor.isDirty &&
+            !editor.isComposing &&
+            editor.snapshot.byteLength ==
+            0L
+
+    fun openIntoEmpty(source: Path, text: String) {
+        if (!canReuse)
+            throw IllegalStateException(
+                Some("Only an unchanged untitled empty document can be reused")
+            )
+        val next = editorFileLocation(source)
+        editor.document.reset(text)
+        editor.markSaved(editor.snapshot.revision)
+        baseline = Some(text)
+        location.value = Some(next)
+    }
+
+    fun save(destination: Path, overwrite: EditorDiskConflict? = None): EditorDiskConflict? {
+        val next = editorFileLocation(destination)
+        editor.acceptComposition()
+        val snapshot = editor.snapshot
+        val source = snapshot.toMarkdown()
+        val expected = when (overwrite) {
+            case Some(val conflict) -> {
+                if (conflict.path != next.path)
+                    throw IllegalArgumentException(Some("Save conflict belongs to another file"))
+                conflict.observed
+            }
+
+            case None -> if (file == Some(next.path)) baseline else editorDiskText(next.path)
+        }
+        val copies = attachments
+            .relocate(assetBase, next.path.parent!!, snapshot)
+        var saved = false
+        try {
+            val changed = editorWriteFile(next.path, source) {
+                val current = editorDiskText(next.path)
+                if (current == expected) None else Some(EditorDiskConflict(next.path, current))
+            }
+            when (changed) {
+                case Some(val conflict) -> return Some(conflict);
+                case None -> Unit
+            }
+            saved = true
+        } finally {
+            if (!saved) copies.rollback()
+        }
+        baseline = Some(source)
+        location.value = Some(next)
+        editor.markSaved(snapshot.revision)
+        if (!editor.isDirty) discardDraft()
+        return None
+    }
+
+    fun reload() {
+        val path = file ?: throw IllegalStateException(Some("Document has no file"))
+        val text = path.readText()
+        editor.document.reset(text)
+        editor.markSaved(editor.snapshot.revision)
+        baseline = Some(text)
+        discardDraft()
+    }
+
+    fun importImages(request: MarkdownImageImport): Array<MarkdownImportedImage> {
+        val base = (file?.parent ?: None) ?: draftFolder().directory
+        val images = attachments.importImages(base, request)
+        if (file == None)
+            draftUri.value = editorFileLocation(base.resolve(Path.fromString("draft.md"))).uri
+        return images
+    }
+
+    fun exportDraftImages(directory: Path, snapshot: MarkdownSnapshot): EditorAssetCopies =
+        if (file == None)
+            attachments.relocate(assetBase, directory, snapshot)
+        else
+            EditorAssetCopies()
+
+    fun writeDraft() {
+        if (!editor.isDirty || draftRoot == None) return
+        val snapshot = editor.snapshot
+        if (draftedRevision == Some(snapshot.revision)) return
+        val active = draftFolder()
+        active.write(name, file, baseline, snapshot.toMarkdown())
+        draftedRevision = Some(snapshot.revision)
+    }
+
+    internal fun draftFolder(): EditorDraftFolder {
+        when (folder) {
+            case Some(val existing) -> return existing;
+            case None -> Unit
+        }
+        val root = draftRoot ?: throw IllegalStateException(Some("No document recovery directory"))
+        val created = EditorDraftFolder.create(root)
+        folder = Some(created)
+        return created
+    }
+
+    fun restore(draft: EditorRecoveredDraft, asCopy: Boolean = false) {
+        discardDraft()
+        baseline = if (asCopy) None else draft.baseline
+        location.value = when (if (asCopy) None else draft.file) {
+            case Some(val path) -> Some(editorFileLocation(path))
+            case None -> None
+        }
+        editor.document.reset(draft.text)
+        folder = Some(draft.folder)
+        if (asCopy)
+            attachments
+                .relocate(draft.file?.parent ?: None, draft.folder.directory, editor.snapshot)
+        if (file == None)
+            draftUri.value = editorFileLocation(
+                draft.folder.directory.resolve(Path.fromString("draft.md"))
+            )
+                .uri
+        draftedRevision = if (asCopy) None else Some(editor.snapshot.revision)
+        if (asCopy) writeDraft()
+    }
+
+    fun discardDraft() {
+        folder?.discard()
+        folder = None
+        draftUri.value = ""
+        draftedRevision = None
+    }
+
+    public override fun close() {
+        folder?.close()
+        editor.close()
+    }
+}
+
+internal fun editorAbsolutePath(path: Path): Path = currentDirectory()
+    .resolve(path)
+    .normalizeLexically()
+
+internal fun editorFileUri(path: Path): String = editorFileLocation(path).uri
+
+private fun editorFileLocation(path: Path): EditorFileLocation {
+    val absolute = editorAbsolutePath(path)
+    val uri = url {
+        scheme = Some("file")
+        host("")
+        path(editorUrlPath(absolute))
+    }
+        .toString()
+    return EditorFileLocation(absolute, uri)
+}

@@ -1,0 +1,233 @@
+package scoop.ui.text
+
+import scoop.graphics.Size
+import scoop.graphics.text.*
+import scoop.platform.concurrent.Thread
+import scoop.test.*
+import scoop.tests.textfonts.testSansBytes
+import scoop.ui.*
+
+private class UnbuiltInline(scope: ComponentScope): Component(scope) {
+    public override fun render(): View = empty()
+}
+
+@Test
+private class UiTextCacheTest {
+    @Test
+    fun `inline binding validates occurrence keys without constructing components`() {
+        val content =
+            styledText {
+                this.inlineObject(InlineKey.Text("a"), "A")
+                this.inlineObject(InlineKey.Number(1L), "B")
+            }
+        val view =
+            component<UnbuiltInline>(
+                { _ -> throw IllegalStateException(Some("must stay lazy")) }
+            )
+        val first = inlineView(InlineKey.Text("a"), view)
+        val second = inlineView(InlineKey.Number(1L), view)
+        assertEquals(2L, inlineChildren(content, [second, first]).size)
+        assertFailsWith<IllegalArgumentException> { inlineChildren(content, [first]) }
+        assertFailsWith<IllegalArgumentException> { inlineChildren(content, [first, first]) }
+        assertFailsWith<IllegalArgumentException> {
+            inlineChildren(content, [first, inlineView(InlineKey.Text("other"), view)])
+        }
+        assertFailsWith<IllegalArgumentException> { inlineChildren(styledText(), [first]) }
+    }
+
+    @Test
+    fun `unchanged paragraph inputs reuse layout and metric changes retire the old snapshot`() {
+        adapterFonts().use {
+            fonts ->
+            val key = InlineKey.Text("image")
+            val content =
+                styledText {
+                    this.text("A ")
+                    this.inlineObject(key, "image")
+                    style {
+                        this.families = ["UI Test"]
+                        this.fontSize = 20.0
+                    }
+                }
+            ParagraphCache().use {
+                cache ->
+                val first =
+                    cache.update(
+                        fonts,
+                        content,
+                        paragraphStyle(),
+                        Some(160.0),
+                        [InlineMetrics(key, Size(20.0, 24.0))]
+                    )
+                val same =
+                    cache.update(
+                        fonts,
+                        content,
+                        paragraphStyle(),
+                        Some(160.0),
+                        [InlineMetrics(key, Size(20.0, 24.0))]
+                    )
+                assertSame(first, same)
+                assertEquals(1L, cache.generation)
+                val larger =
+                    cache.update(
+                        fonts,
+                        content,
+                        paragraphStyle(),
+                        Some(160.0),
+                        [InlineMetrics(key, Size(36.0, 24.0))]
+                    )
+                assertTrue(first.isClosed)
+                assertEquals(2L, cache.generation)
+                assertEquals(36.0, larger.inlineObjects[0L].box!!.rect.width)
+                val unwrapped =
+                    cache.update(
+                        fonts,
+                        content,
+                        paragraphStyle(),
+                        None,
+                        [InlineMetrics(key, Size(36.0, 24.0))]
+                    )
+                assertTrue(larger.isClosed)
+                assertEquals(3L, cache.generation)
+                assertTrue(unwrapped.size.width < 160.0)
+                cache.close()
+                assertTrue(unwrapped.isClosed)
+                assertFalse(fonts.isClosed)
+                assertFailsWith<IllegalStateException> { cache.layout }
+            }
+        }
+    }
+
+    @Test
+    fun `plain text alternates widths and drops the least recent native layout`() {
+        adapterFonts()
+            .use { fonts ->
+                val content = styledText { this.text("two widths") }
+                ParagraphCache()
+                    .use { cache ->
+                        val natural = cache.update(fonts, content, paragraphStyle(), None, [])
+                        val narrow = cache.update(fonts, content, paragraphStyle(), Some(30.0), [])
+                        assertSame(
+                            natural,
+                            cache.update(fonts, content, paragraphStyle(), None, [])
+                        )
+                        val wide = cache.update(fonts, content, paragraphStyle(), Some(160.0), [])
+                        assertTrue(narrow.isClosed)
+                        assertFalse(wide.isClosed)
+                        assertSame(
+                            natural,
+                            cache.update(fonts, content, paragraphStyle(), None, [])
+                        )
+                        cache.close()
+                        assertTrue(natural.isClosed)
+                        assertTrue(wide.isClosed)
+                    }
+            }
+    }
+
+    @Test
+    fun `failed paragraph or layout replacement keeps the previous cache usable`() {
+        adapterFonts().use {
+            fonts -> ParagraphCache().use {
+                cache ->
+                val content =
+                    styledText {
+                        this.text("Original")
+                        style {
+                            this.families = ["UI Test"]
+                            this.fontSize = 18.0
+                        }
+                    }
+                val first = cache.update(fonts, content, paragraphStyle(), Some(200.0), [])
+                assertFailsWith<IllegalArgumentException> {
+                    cache.update(
+                        fonts,
+                        content,
+                        paragraphStyle { this.maxLines = Some(0L) },
+                        Some(200.0),
+                        []
+                    )
+                }
+                val invalid = styledText { this.inlineObject(InlineKey.Number(4L), "missing") }
+                assertFailsWith<IllegalArgumentException> {
+                    cache.update(fonts, invalid, paragraphStyle(), Some(200.0), [])
+                }
+                assertSame(first, cache.layout)
+                assertEquals(1L, cache.generation)
+                assertFalse(first.isClosed)
+                assertSame(first, cache.update(fonts, content, paragraphStyle(), Some(200.0), []))
+                val replacement =
+                    styledText {
+                        this.text("Replacement")
+                        this.style = content.style
+                    }
+                val next = cache.update(fonts, replacement, paragraphStyle(), Some(200.0), [])
+                assertTrue(first.isClosed)
+                assertSame(replacement, next.content)
+                fonts.register(testSansBytes, "UI Other")
+                val afterFont = cache.update(fonts, replacement, paragraphStyle(), Some(200.0), [])
+                assertTrue(next.isClosed)
+                assertEquals(3L, cache.generation)
+                assertFalse(afterFont.isClosed)
+            }
+        }
+    }
+
+    @Test
+    fun `public paragraph host has an explicit owner and idempotent close`() {
+        val host = ParagraphHost()
+        assertFalse(host.isClosed)
+        Thread.start {
+            assertFailsWith<IllegalStateException> { host.isClosed }
+            assertFailsWith<IllegalStateException> { host.close() }
+        }.use { thread -> thread.join() }
+        host.close()
+        host.close()
+        assertTrue(host.isClosed)
+    }
+
+    @Test
+    fun `an accepted editor layout survives cache replacement until its last frame owner closes`() {
+        adapterFonts().use {
+            fonts ->
+            val cache = ParagraphCache()
+            val content =
+                styledText {
+                    this.text("first second third")
+                    style {
+                        this.families = ["UI Test"]
+                        this.fontSize = 20.0
+                    }
+                }
+            val old = cache.update(fonts, content, paragraphStyle(), Some(180.0), [])
+            val accepted = cache.retainLayout()
+            val retainedAgain = cache.retainLayout()
+            val next = cache.update(fonts, content, paragraphStyle(), Some(65.0), [])
+            assertFalse(old.isClosed)
+            assertTrue(next.lines.size > old.lines.size)
+            assertTrue(accepted.layout.caret(TextPosition(0L)) != None)
+            cache.close()
+            assertTrue(next.isClosed)
+            assertFalse(old.isClosed)
+            accepted.close()
+            accepted.close()
+            assertFalse(old.isClosed)
+            assertTrue(retainedAgain.layout.caret(TextPosition(0L)) != None)
+            retainedAgain.close()
+            assertTrue(old.isClosed)
+            assertFailsWith<IllegalStateException> { accepted.layout }
+        }
+    }
+}
+
+private fun adapterFonts(): FontCollection {
+    val fonts = FontCollection(false)
+    try {
+        fonts.register(testSansBytes, "UI Test")
+        return fonts
+    } catch (error: Throwable) {
+        fonts.close()
+        throw error
+    }
+}

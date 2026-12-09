@@ -1,0 +1,156 @@
+package scoop.window.asyncio.hmos
+
+import scoop.asyncio.host.*
+import scoop.platform.io.standardError
+import scoop.platform.io.writeLine
+import scoop.window.WindowException
+import scoop.window.WindowErrorKind
+
+/** Borrows the NAPI main thread's uv_loop_t to observe the asyncio epoll descriptor. */
+public class HarmonyEventLoopHost @Unsafe public constructor(
+    private val loop: Ptr<Unit>
+) : EventLoopHost {
+    /** Whether the caller is on the native application's owning thread. */
+    public override fun isCurrentThread(): Boolean {
+        @Unsafe {
+            return nativeMainThread()
+        }
+    }
+
+    /**
+     * Registers native readiness and retains the callback until the watch is removed.
+     *
+     * @throws IllegalStateException If the caller is not the native application's owning thread.
+     * @throws IllegalArgumentException If notification is a Windows event instead of a readable
+     *   descriptor.
+     * @throws scoop.window.WindowException If the native readiness watch cannot be installed.
+     */
+    @Unsafe
+    public override fun watch(
+        notification: EventLoopNotification,
+        ready: () -> Unit
+    ): EventLoopWatch {
+        if (!isCurrentThread())
+            throw IllegalStateException(Some("Harmony event loop requires the NAPI main thread"))
+        val descriptor = when (notification) {
+            case ReadableDescriptor(val value) -> value
+            case WindowsEvent(_) ->
+                throw IllegalArgumentException(
+                    Some("Harmony event loop requires a descriptor")
+                )
+        }
+        val watch = HarmonyWatch(ready)
+        watch.install(loop, descriptor)
+        return watch
+    }
+}
+
+private class HarmonyWatch(private val ready: () -> Unit) : EventLoopWatch {
+    private var pointer: Ptr<Unit>? = None
+    private var notification: ForeignCallback<(Ptr<Unit>) -> Int>? = None
+    private var observer: ForeignCallback<(Ptr<Unit>, Int) -> Int>? = None
+    private var removal: ForeignCallback<(Ptr<Unit>) -> Int>? = None
+    private var removing = false
+
+    @Unsafe
+    fun install(loop: Ptr<Unit>, descriptor: Int) {
+        val notification = foreignCallback<(Ptr<Unit>) -> Int>(
+            {
+                ready();
+                0
+            }, 0, ForeignCallbackMode.Reusable
+        )
+        val observer = foreignCallback<(Ptr<Unit>, Int) -> Int>(
+            { stage: Int ->
+                observe(stage);
+                0
+            }, 0, ForeignCallbackMode.Reusable
+        )
+        this.notification = Some(notification)
+        this.observer = Some(observer)
+        val result = nativeWatch(
+            loop, descriptor, notification.function, notification.context,
+            observer.function, observer.context
+        )
+        if (result.status != 0) {
+            releaseForeignCallback(notification)
+            releaseForeignCallback(observer)
+            this.notification = None
+            this.observer = None
+            throw WindowException(
+                "install Harmony asyncio watch", WindowErrorKind.NativeFailure,
+                Some(result.status.toLong()), Some("libuv")
+            )
+        }
+        pointer = result.pointer
+    }
+
+    /** Stops native readiness delivery and calls onRemoved after the watch is detached. */
+    public override fun remove(onRemoved: () -> Unit) {
+        if (removing) return
+        removing = true
+        @Unsafe {
+            val callback = foreignCallback<(Ptr<Unit>) -> Int>(
+                {
+                    pointer = None;
+                    onRemoved();
+                    0
+                }, 0, ForeignCallbackMode.OneShot
+            )
+            removal = Some(retainForeignCallback(callback))
+            nativeRemove(pointer!!, callback.function, callback.context)
+        }
+    }
+
+    private fun observe(stage: Int) {
+        @Unsafe {
+            val callback = if (stage == 0) notification!! else removal!!
+            when (foreignCallbackFailure(callback)) {
+                case Some(val error) -> report(error)
+                case None -> {}
+            }
+            if (stage == 1) {
+                releaseForeignCallback(removal!!)
+                releaseForeignCallback(notification!!)
+                // The current observer invocation keeps its own lease until it returns.
+                releaseForeignCallback(observer!!)
+                removal = None
+                notification = None
+                observer = None
+            }
+        }
+    }
+
+    private fun report(error: Throwable) {
+        try {
+            val message = if (error is Exception)
+                error.message ?: "callback failed"
+            else
+                "callback failed"
+            standardError.writeLine("scoop.window.asyncio HarmonyEventLoopHost: " + message)
+        } catch (_: Throwable) {}
+    }
+}
+
+@CLayout
+private struct Created(val pointer: Ptr<Unit>?, val status: Int)
+
+@Extern(name = "scoop_window_io_hmos_main_thread")
+private fun nativeMainThread(): Boolean
+
+@Extern(name = "scoop_window_io_hmos_watch")
+private fun nativeWatch(
+    loop: Ptr<Unit>,
+    descriptor: Int,
+    ready: FunPtr<(Ptr<Unit>) -> Int>,
+    readyContext: Ptr<Unit>,
+    observe: FunPtr<(Ptr<Unit>, Int) -> Int>,
+    observerContext: Ptr<Unit>
+): Created
+
+@Extern(name = "scoop_window_io_hmos_remove")
+private fun nativeRemove(
+    pointer: Ptr<Unit>,
+    removed: FunPtr<(Ptr<Unit>) -> Int>,
+    context: Ptr<Unit>
+)

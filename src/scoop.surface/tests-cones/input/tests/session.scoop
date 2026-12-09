@@ -1,0 +1,232 @@
+package scoop.tests.surface.input
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.test.*
+import scoop.tests.surface.*
+import scoop.time.Duration
+import scoop.window.*
+
+@Test
+private class NativeInputTest {
+    @Test(useProcess = true)
+    fun `native input retains its view while regions switch composition and close`() {
+        val probe = InputSession()
+        val application =
+            Application(applicationOptions { this.lastWindowPolicy = LastWindowPolicy.Exit })
+        SurfaceHost { host, active, event -> probe.event(host, active, event) }.use {
+            host -> try {
+                application.run(host)
+                assertTrue(probe.finished)
+                assertEquals("A", probe.firstText.surroundingText)
+                assertEquals("A", probe.secondText.surroundingText)
+                assertEquals(2, probe.downs)
+                assertEquals(2, probe.ups)
+                assertTrue(probe.oldDisabled)
+                assertTrue(probe.frames >= 2)
+                assertEquals(AnimationState.Closed, probe.motion!!.state)
+                assertFalse(probe.animationFinished)
+                assertTrue(probe.view!!.restored())
+                assertTrue(host.isClosed)
+            } finally {
+                probe.close()
+            }
+        }
+    }
+}
+
+private enum InputPhase {
+    Frames, FirstEnabled, Preedit, Switching, SecondEdit, Done
+}
+
+private class InputSession: Closeable {
+    var phase = InputPhase.Frames
+    var window: Window? = None
+    var surfaceWindow: SurfaceWindow? = None
+    var view: ViewProbe? = None
+    var first: InputArea? = None
+    var second: InputArea? = None
+    var motion: Animatable<Double>? = None
+    var firstText = TextInputState("", Utf8Selection(0L, 0L))
+    var secondText = TextInputState("", Utf8Selection(0L, 0L))
+    var frames = 0
+    var downs = 0
+    var ups = 0
+    var oldDisabled = false
+    var finished = false
+    var animationFinished = false
+
+    fun event(host: SurfaceHost, application: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                val native =
+                    application.createWindow(
+                        windowAttributes {
+                            this.title = "Scoop region input"
+                            this.size = LogicalSize(320.0, 220.0)
+                        }
+                    )
+                window = Some(native)
+                native.setWindowLevel(WindowLevel.AlwaysOnTop)
+                native.requestFocus()
+                view = Some(observeWindow(native))
+                val attached = host.attach(native) { frame -> paint(frame) }
+                surfaceWindow = Some(attached)
+                first =
+                    Some(
+                        attached.createArea(textInput = true) {
+                            area,
+                            input -> receive(area, input, true)
+                        }
+                    )
+                second =
+                    Some(
+                        attached.createArea(textInput = true) {
+                            area,
+                            input -> receive(area, input, false)
+                        }
+                    )
+                first!!.setCaret(Some(Rect(12.0, 34.0, 2.0, 18.0)))
+                second!!.setCaret(Some(Rect(12.0, 34.0, 2.0, 18.0)))
+                val value = attached.animations.value(0.0)
+                motion = Some(value)
+                value.animateTo(
+                    100.0,
+                    AnimationSpec.Tween(Duration.seconds(60L)),
+                    onFinished = Some { _ -> animationFinished = true }
+                )
+                application.setControlFlow(
+                    ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(30L))
+                )
+            }
+            case AboutToWait -> {
+                if (phase == InputPhase.Frames && frames >= 2 && window!!.isFocused) {
+                    assertTrue(motion!!.value > 0.0)
+                    phase = InputPhase.FirstEnabled
+                    application.setControlFlow(
+                        ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(5L))
+                    )
+                    assertTrue(first!!.requestFocus())
+                    assertTrue(view!!.button(10.0, 10.0, true))
+                    assertTrue(view!!.button(10.0, 10.0, false))
+                }
+            }
+            case NewEvents(StartCause.Deadline) -> {
+                val stage =
+                    when (phase) {
+                        case Frames -> "frames"
+                        case FirstEnabled -> "first enabled"
+                        case Preedit -> "preedit"
+                        case Switching -> "switching"
+                        case SecondEdit -> "second edit"
+                        case Done -> "done"
+                    }
+                fail(
+                    Some(
+                        "native Surface input deadline expired: stage=" +
+                            stage +
+                            ", frames=" +
+                            frames.toString() +
+                            ", focused=" +
+                            window!!.isFocused.toString() +
+                            ", downs=" +
+                            downs.toString() +
+                            ", ups=" +
+                            ups.toString() +
+                            ", oldDisabled=" +
+                            oldDisabled.toString()
+                    )
+                )
+            }
+            case Exiting -> finished = phase == InputPhase.Done
+            else -> {}
+        }
+    }
+
+    private fun paint(frame: FrameContext) {
+        frames += 1
+        frame.canvas.clear(Color.White)
+        frame.canvas.drawRect(Rect(0.0, 0.0, 200.0, 80.0), Paint(Color(0.8, 0.9, 1.0)))
+        frame.place(first!!, Rect(0.0, 0.0, 200.0, 80.0))
+        val ended =
+            frame.withState {
+                child ->
+                assertEquals(frame.time, child.time)
+                assertEquals(frame.size, child.size)
+                assertTrue(frame.window === child.window)
+                child.canvas.translate(0.0, 100.0)
+                child.canvas.drawRect(Rect(0.0, 0.0, 200.0, 80.0), Paint(Color(0.9, 0.8, 1.0)))
+                child.place(second!!, Rect(0.0, 0.0, 200.0, 80.0))
+                child
+            }
+        assertFailsWith<IllegalStateException> { ended.canvas.save() }
+    }
+
+    private fun receive(context: RoutedEventContext, event: InputEvent, isFirst: Boolean) {
+        val area = context.currentTarget.area!!
+        when (event) {
+            case Pointer(InputPointerEvent.Button(val pointer, _, ElementState.Pressed, _)) -> {
+                downs += 1
+                assertEquals(Point(10.0, 10.0), context.localPosition!!)
+                assertTrue(area.requestFocus())
+            }
+            case Pointer(InputPointerEvent.Button(_, _, ElementState.Released, _)) -> ups += 1
+            case TextInput(TextInputEvent.Enabled(_)) -> {
+                if (isFirst) {
+                    assertEquals(InputPhase.FirstEnabled, phase)
+                    assertTrue(view!!.caretMatches(12.0, 34.0, 2.0, 18.0))
+                    phase = InputPhase.Preedit
+                    assertTrue(view!!.preedit())
+                } else {
+                    assertTrue(oldDisabled)
+                    // The first receiver owns the commit queued before its Disabled event.
+                    assertEquals("A", firstText.surroundingText)
+                    assertEquals("", secondText.surroundingText)
+                    assertTrue(view!!.caretMatches(12.0, 134.0, 2.0, 18.0))
+                    phase = InputPhase.SecondEdit
+                    assertTrue(view!!.button(10.0, 110.0, true))
+                    assertTrue(view!!.button(10.0, 110.0, false))
+                    assertTrue(view!!.commitText())
+                }
+            }
+            case TextInput(TextInputEvent.Disabled(_)) -> {
+                if (isFirst)
+                    oldDisabled = true
+            }
+            case TextInput(TextInputEvent.Edit(val batch)) -> {
+                if (isFirst) {
+                    firstText = firstText.apply(batch)
+                    if (phase == InputPhase.Preedit) {
+                        assertEquals("中😀", firstText.surroundingText)
+                        phase = InputPhase.Switching
+                        // The commit is queued before changing the logical focus.
+                        assertTrue(view!!.commitText())
+                        assertTrue(second!!.requestFocus())
+                    }
+                } else {
+                    assertEquals(InputPhase.SecondEdit, phase)
+                    secondText = secondText.apply(batch)
+                    phase = InputPhase.Done
+                    surfaceWindow!!.close()
+                    assertEquals(SurfaceWindowState.Closing, surfaceWindow!!.state)
+                    assertTrue(first!!.isClosed && second!!.isClosed)
+                    window!!.requestDestroy()
+                }
+            }
+            else -> {}
+        }
+        return
+    }
+
+    public override fun close() {
+        when (surfaceWindow) {
+            case Some(val value) -> value.close();
+            case None -> {}
+        }
+        when (view) {
+            case Some(val value) -> value.close();
+            case None -> {}
+        }
+    }
+}

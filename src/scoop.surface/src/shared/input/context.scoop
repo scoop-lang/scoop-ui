@@ -1,0 +1,259 @@
+package scoop.surface
+
+import scoop.graphics.Point
+import scoop.graphics.native.CanvasGeometry
+import scoop.window.InputTime
+
+internal class RouteFlags(
+    val cancelable: Boolean,
+    val scroll: ScrollConsumption? = None,
+    val gesture: InputGestureRoute? = None,
+    val contact: InputContactRoute? = None,
+    val movement: ContactConsumption? = None
+) {
+    var stopped = false
+    var prevented = false
+    var remainder: RouteRemainder? = None
+}
+
+/** A synchronous delivery borrow; propagation and default cancellation are independent. */
+public class RoutedEventContext internal constructor(
+    private val owner: InputRouter,
+    private val destination: InputScope,
+    private val receiver: InputScope,
+    private val stage: RoutedPhase,
+    private val stamp: InputTime,
+    private val position: Point?,
+    private val geometry: CanvasGeometry?,
+    private val flags: RouteFlags
+) {
+    private var active = true
+    /**
+     * Target item, field, or view for this operation.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public val target: InputScope
+        get() {
+            checkActive()
+            return destination
+        }
+    /**
+     * Scope whose handler is currently receiving the event.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public val currentTarget: InputScope
+        get() {
+            checkActive()
+            return receiver
+        }
+    /**
+     * Current stage of routed event delivery.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public val phase: RoutedPhase
+        get() {
+            checkActive()
+            return stage
+        }
+    /**
+     * Monotonic time associated with this frame or input event.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public val time: InputTime
+        get() {
+            checkActive()
+            return stamp
+        }
+    /**
+     * Event position in the receiving area's coordinates, when available.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public val localPosition: Point?
+        get() {
+            checkActive()
+            return position
+        }
+    /**
+     * Whether propagation or the default action can be cancelled for this delivery.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public val cancelable: Boolean
+        get() {
+            checkActive()
+            return flags.cancelable
+        }
+    /**
+     * Whether later routed handlers have been stopped for this event.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public val propagationStopped: Boolean
+        get() {
+            checkActive()
+            return flags.stopped
+        }
+    /**
+     * Whether the event's default action has been cancelled.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public val defaultPrevented: Boolean
+        get() {
+            checkActive()
+            return flags.prevented
+        }
+    /**
+     * Remaining source-unit displacement; the event itself keeps its original delta.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public val scrollRemaining: InputScrollDelta?
+        get() {
+            checkActive()
+            return when (flags.scroll) {
+                case Some(val scroll) -> Some(scroll.remaining)
+                case None -> None
+            }
+        }
+    /**
+     * Applies a local portion, then returns the unconsumed displacement to source units.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public fun consumeScroll(
+        lineStep: Double,
+        onRemainder: ((Point) -> Point)? = None,
+        apply: (Point) -> Point
+    ) {
+        checkActive()
+        if (stage != RoutedPhase.Default)
+            throw IllegalStateException(Some("scroll consumption requires the default phase"))
+        val scroll = flags.scroll ?: throw IllegalStateException(Some("event is not a wheel"))
+        if (!flags.prevented) {
+            scroll.consume(lineStep, geometry, position, apply)
+            when (onRemainder) {
+                case Some(val action) -> {
+                    val delivery = RouteDelivery(receiver, position, geometry)
+                    flags.remainder = Some(
+                        RouteRemainder(delivery) {
+                            scroll
+                                .consume(
+                                    lineStep,
+                                    delivery.geometry,
+                                    delivery.position,
+                                    action,
+                                    true
+                                )
+                        }
+                    )
+                }
+
+                case None -> {}
+            }
+        }
+    }
+    /**
+     * Remaining window-logical movement after the contact owner opens this delivery.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public val contactRemaining: Point?
+        get() {
+            checkActive()
+            return if (owner.contactDeliveryAllowed(flags.contact, receiver))
+                when (flags.movement) {
+                    case Some(val movement) -> movement.remaining
+                    case None -> None
+                }
+            else
+                None
+        }
+    /**
+     * The contact owner opens movement sharing; ancestors consume only its remainder.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public fun consumeContactMovement(
+        onRemainder: ((Point) -> Point)? = None,
+        apply: (Point) -> Point
+    ) {
+        checkActive()
+        if (stage != RoutedPhase.Default)
+            throw IllegalStateException(Some("contact consumption requires the default phase"))
+        val movement = flags.movement ?:
+            throw IllegalStateException(Some("event is not a contact movement"))
+        if (!flags.prevented && owner.contactDeliveryAllowed(flags.contact, receiver)) {
+            movement.consume(receiver, geometry, apply)
+            when (onRemainder) {
+                case Some(val action) -> {
+                    val delivery = RouteDelivery(receiver, position, geometry)
+                    flags.remainder = Some(
+                        RouteRemainder(delivery) {
+                            movement.consume(delivery.scope, delivery.geometry, action, true)
+                        }
+                    )
+                }
+
+                case None -> {}
+            }
+        }
+    }
+    /**
+     * Stops later routed handlers when this delivery is cancelable; the default action is independent.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public fun stopPropagation() {
+        checkActive()
+        if (flags.cancelable) flags.stopped = true
+    }
+    /**
+     * Cancels the default action when this delivery is cancelable; other handlers can still run.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public fun preventDefault() {
+        checkActive()
+        if (flags.cancelable) flags.prevented = true
+    }
+    /**
+     * Stops propagation and cancels the default action when this delivery is cancelable.
+     *
+     * @throws IllegalStateException If the delivery has ended or the caller is not the window's owning
+     *   thread.
+     */
+    public fun consume() {
+        checkActive()
+        if (flags.cancelable) {
+            flags.stopped = true
+            flags.prevented = true
+        }
+    }
+    private fun checkActive() {
+        owner.checkThread()
+        if (!active) throw IllegalStateException(Some("routed event context has ended"))
+    }
+    internal fun end() {
+        active = false
+    }
+}

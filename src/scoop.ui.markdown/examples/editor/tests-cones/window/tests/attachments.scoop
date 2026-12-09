@@ -1,0 +1,160 @@
+package scoop.examples.markdown.editor
+
+import scoop.markdown.*
+import scoop.platform.fs.*
+import scoop.test.*
+import scoop.tests.window.*
+import scoop.text.*
+import scoop.ui.markdown.*
+import scoop.window.*
+
+@Extern(name = "scoop_markdown_test_file_drop")
+private fun nativeFileDrop(view: Ptr<Unit>, bytes: Ptr<UInt8>, length: Long): Int
+
+@Extern(name = "scoop_markdown_test_drop_result")
+internal fun nativeFileDropResult(): Int
+
+@Extern(name = "scoop_markdown_test_clipboard_image")
+private fun nativePrepareImage(): Boolean
+
+internal fun editorAttachmentStep(p: EditorFeatureProbe, app: ActiveApplication) {
+    val doc = p.root.document
+    when (p.phase) {
+        case 0 ->
+            p
+                .next {
+                    @Unsafe {
+                        p.clipboard = saveNativeClipboard();
+                        assertTrue(nativePrepareImage())
+                    }
+                    val png = p.window.clipboard.readPng()!!
+                    for (name in ["a", "b"]) {
+                        val dir = p.directory.resolve(Path.fromString(name))
+                        dir.createDirectories()
+                        dir.resolve(Path.fromString("photo.png")).writeAllBytes(png)
+                    }
+                    editorProbeText(p, "正文")
+                }
+        case 1 ->
+            p
+                .next {
+                    val ok = editorProbeView(p.window) { view ->
+                        @Unsafe {
+                            return@editorProbeView p
+                                .directory
+                                .decodeUtf8()
+                                .withUtf8Bytes { bytes, length ->
+                                    @Unsafe {
+                                        return@withUtf8Bytes nativeFileDrop(view, bytes, length)
+                                    }
+                                }
+                        }
+                    }
+                    assertEquals(
+                        0,
+                        ok,
+                        Some("drop stages: 1 offer, 2 prepare, 3 receive; " + p.root.message.value)
+                    )
+                }
+        case 2 ->
+            p
+                .next {
+                    @Unsafe {
+                        assertEquals(0, nativeFileDropResult(), Some(p.root.message.value))
+                    }
+                    assertTrue(doc.editor.snapshot.toMarkdown().contains("assets/photo-2.png"))
+
+                    assertTrue(doc.editor.undo())
+                    assertEquals("正文", doc.editor.snapshot.toMarkdown())
+
+                    assertTrue(doc.editor.redo())
+                    @Unsafe {
+                        assertTrue(nativePrepareImage())
+                    }
+
+                    val result = editorProbeView(p.window) { view ->
+                        @Unsafe {
+                            return@editorProbeView "v"
+                                .withUtf8Bytes { bytes, length ->
+                                    @Unsafe {
+                                        return@withUtf8Bytes nativeEditorKey(
+                                            view,
+                                            9,
+                                            bytes,
+                                            length,
+                                            8
+                                        )
+                                    }
+                                }
+                        }
+                    }
+                    assertEquals(0, result)
+                }
+
+        case 3 -> {
+            val file = p.directory.resolve(Path.fromString("saved.md"))
+            doc.save(file)
+            assertTrue(
+                p.directory.resolve(Path.fromString("assets/截图.png")).exists(),
+                Some(file.readText())
+            )
+            assertTrue(file.readText().contains("%E6%88%AA"))
+            @Unsafe {
+                assertEquals(0, restoreNativeClipboard(p.clipboard!!))
+            }
+            p.clipboard = None
+            p
+                .next {
+                    val reopen = p.directory.resolve(Path.fromString("reopened.md"))
+                    reopen.writeText(file.readText())
+                    p.documents.open(reopen, Some(p.root))
+                    p.second = p.documents.findFile(reopen)
+                }
+        }
+
+        case 4 ->
+            p
+                .next {
+                    val owner = p.second!!.root!!
+                    val requests = ArrayList<MarkdownImageRequest>()
+                    for (node in owner.parser.current!!.source.nodes()) {
+                        when (node.content) {
+                            case MarkdownContent.Image(val link) ->
+                                requests
+                                    .add(
+                                        MarkdownImageRequest(
+                                            MarkdownImageKind.Resource, link.destination.text, owner
+                                                .document
+                                                .uri, 640.0
+                                        )
+                                    )
+                            else -> Unit
+                        }
+                    }
+                    assertEquals(3L, requests.size)
+                    p.imageRequests = requests.toArray()
+                    p.images = Some(owner.images.bind())
+                    p.images!!.show(p.imageRequests)
+                }
+
+        case 5 -> {
+            for (request in p.imageRequests) {
+                val loaded = p
+                    .images!!
+                    .snapshot(request)
+                    .use { image ->
+                        when (image.status) {
+                            case Ready(_) -> true
+                            case Pending(_) -> false
+                            case Failed(val error, _) -> throw error
+                            case MissingRenderer -> fail(Some("Missing image renderer"))
+                        }
+                    }
+                if (!loaded) return
+            }
+            p.finish(app)
+        }
+
+        else -> fail(Some("Unexpected attachment phase"))
+    }
+}

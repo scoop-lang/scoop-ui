@@ -1,0 +1,93 @@
+package scoop.tests.surface.errors
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.test.*
+import scoop.tests.surface.*
+import scoop.time.Duration
+import scoop.window.*
+
+@Test
+private class SurfaceErrorTest {
+    @Test(useProcess = true)
+    fun `paint and content cleanup failures preserve errors and close every root and lease`() {
+        val application = Application()
+        val probe = ErrorProbe()
+        val host = SurfaceHost { owner, active, event -> probe.event(owner, active, event) }
+        try {
+            val error = assertFailsWith<ResourceUseException> { application.run(host) }
+            assertTrue(containsFailure(error, probe.primary))
+            assertTrue(containsFailure(error, probe.firstCleanup))
+            assertTrue(containsFailure(error, probe.secondCleanup))
+            assertTrue(host.isClosed)
+            assertEquals(2, probe.destroyed)
+            assertTrue(probe.painted)
+            assertTrue(probe.view!!.restored())
+            assertEquals(2L, probe.contents.size)
+            for (content in probe.contents) {
+                assertEquals(1, content.closeCalls)
+                assertTrue(content.image.isClosed)
+            }
+            assertFalse(application.proxy().post { _ -> fail() })
+        } finally {
+            host.close()
+            probe.view?.close()
+        }
+    }
+}
+
+private class ErrorProbe {
+    val primary = IllegalArgumentException(Some("painter failed"))
+    val firstCleanup = IllegalStateException(Some("first content cleanup failed"))
+    val secondCleanup = IllegalStateException(Some("second content cleanup failed"))
+    val contents = ArrayList<FailingContent>()
+    var view: ViewProbe? = None
+    var destroyed = 0
+    var painted = false
+    fun event(host: SurfaceHost, application: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                val first =
+                    application.createWindow(
+                        windowAttributes {
+                            this.title = "Scoop Surface error"
+                            this.size = LogicalSize(320.0, 180.0)
+                        }
+                    )
+                first.setWindowLevel(WindowLevel.AlwaysOnTop)
+                first.requestFocus()
+                view = Some(observeWindow(first))
+                val firstContent =
+                    FailingContent(firstCleanup) {
+                        frame ->
+                        painted = true
+                        frame.canvas.saveLayer(0.5)
+                        frame.canvas.clear(Color.Black)
+                        throw primary
+                    }
+                firstContent.retire = { assertFalse(view!!.restored()) }
+                contents.add(firstContent)
+                host.attach(first, firstContent)
+                val secondContent = FailingContent(secondCleanup) { _ -> fail() }
+                contents.add(secondContent)
+                host.attach(
+                    application.createWindow(windowAttributes { this.visible = false }),
+                    secondContent
+                )
+                val rejectedCleanup = IllegalStateException(Some("rejected content cleanup failed"))
+                val rejected = FailingContent(rejectedCleanup) { _ -> fail() }
+                val failure = assertFailsWith<ResourceUseException> { host.attach(first, rejected) }
+                assertTrue(containsFailure(failure, rejectedCleanup))
+                assertEquals(1, rejected.closeCalls)
+                assertTrue(rejected.image.isClosed)
+                application.setControlFlow(
+                    ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(5L))
+                )
+            }
+            case Window(_, WindowEvent.Destroyed) -> destroyed += 1
+            case NewEvents(StartCause.Deadline) -> fail(Some("Surface error test deadline expired"))
+            else -> {}
+        }
+    }
+}

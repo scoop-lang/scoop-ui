@@ -1,0 +1,129 @@
+package scoop.ui
+
+import scoop.surface.AnimationReadObserver
+import scoop.collections.HashMap
+
+private val stateSequence = AtomicLong(0L)
+
+internal struct StateSignalId(val value: Long) : Equals<StateSignalId>, Hash {
+    public override operator fun equals(other: StateSignalId): Boolean = value == other.value
+    public override fun hash(): Long = value.hash()
+}
+
+/** The same signal invalidates a window node or an application root. */
+internal interface StateInvalidationTarget {
+    fun stateChanged(invalidation: UiInvalidation)
+}
+
+internal class StateSignal {
+    val id = StateSignalId(stateSequence.fetchAdd(1L, MemoryOrder.Relaxed))
+    private val observers = ArrayList<StateSubscription>()
+
+    fun subscribe(node: StateInvalidationTarget): StateSubscription {
+        val subscription = StateSubscription(Some(this), Some(node), observers.size)
+        observers.add(subscription)
+        return subscription
+    }
+    fun remove(subscription: StateSubscription) {
+        val index = subscription.index
+        val last = observers.size - 1L
+        if (index != last) {
+            val moved = observers[last]
+            observers[index] = moved
+            moved.index = index
+        }
+        observers.removeAt(last)
+    }
+    fun changed(invalidation: UiInvalidation = UiInvalidation.None) {
+        for (observer in observers.toArray()) {
+            when (observer.node) {
+                case Some(val node) -> {
+                    node.stateChanged(invalidation)
+                }
+
+                case None -> {}
+            }
+        }
+    }
+}
+
+/** Closing a binding removes it without searching its source's other observers. */
+internal class StateSubscription(
+    private var source: StateSignal?,
+    var node: StateInvalidationTarget?,
+    var index: Long
+) : Closeable {
+    public override fun close() {
+        val owner = source ?: return
+        owner.remove(this)
+        source = None
+        node = None
+        index = -1L
+    }
+}
+
+internal class DependencyCollector {
+    val sources = HashMap<StateSignalId, StateSignal>()
+    fun read(source: StateSignal) {
+        sources[source.id] = source
+    }
+}
+
+internal fun replaceStateDependencies(
+    target: StateInvalidationTarget,
+    dependencies: HashMap<StateSignalId, StateSubscription>,
+    collector: DependencyCollector
+) {
+    val next = collector.sources
+    val removed = ArrayList<StateSignalId>()
+    for (entry in dependencies) {
+        if (!next.containsKey(entry.key)) {
+            entry.value.close()
+            removed.add(entry.key)
+        }
+    }
+    for (id in removed)
+        dependencies.remove(id)
+    for (entry in next)
+        if (!dependencies.containsKey(entry.key))
+            dependencies[entry.key] = entry.value.subscribe(target)
+}
+
+internal class UiEvaluation(
+    val collector: DependencyCollector? = None,
+    val preparing: Boolean = false,
+    val frameReads: FrameReads? = None,
+    val measurement: MountedNode? = None
+)
+
+/** Returns no evaluation during preparation so setup reads do not become reactive dependencies of an unfinished component. */
+internal fun currentEvaluation(): UiEvaluation? {
+    val current = contextOrNone<UiEvaluation>() ?: return None
+    return if (current.preparing) None else Some(current)
+}
+
+internal fun <T> evaluateUi(
+    collector: DependencyCollector?,
+    frameReads: FrameReads? = None,
+    measurement: MountedNode? = None,
+    block: () -> T
+): T {
+    val evaluation = UiEvaluation(collector, frameReads = frameReads, measurement = measurement)
+    val observer: AnimationReadObserver = frameReads ?: IgnoreAnimationReads
+    context(evaluation) {
+        context(observer) {
+            return block()
+        }
+    }
+}
+
+/** Item preparation is a lifecycle boundary, even when requested by a layout callback. */
+internal fun <T> prepareUi(block: () -> T): T {
+    val evaluation = UiEvaluation(preparing = true)
+    val observer: AnimationReadObserver = IgnoreAnimationReads
+    context(evaluation) {
+        context(observer) {
+            return block()
+        }
+    }
+}

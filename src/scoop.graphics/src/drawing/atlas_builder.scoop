@@ -1,0 +1,167 @@
+package scoop.graphics
+
+/** A builder is borrowed for one buildImageAtlas callback on its canvas owner thread. */
+public class ImageAtlasBuilder internal constructor(
+    private val canvas: Canvas,
+    private val limit: Int
+) {
+    private val pages = ArrayList<Image>()
+    private val regions = ArrayList<ImageRegion>()
+    private val pending = ArrayList<AtlasTile>()
+    private var nextX = 0
+    private var nextY = 0
+    private var rowHeight = 0
+    private var width = 0
+    private var height = 0
+    private var drawing = false
+
+    private fun available() {
+        canvas.resource.get()
+        if (drawing)
+            throw IllegalStateException(Some("atlas builder has an active drawing callback"))
+    }
+
+    /**
+     * Copies the region to a packed page, retaining the source until the copy is complete.
+     *
+     * @throws IllegalArgumentException If drawing values or resources are incompatible with this
+     *   canvas or graphics backend.
+     */
+    public fun add(region: ImageRegion) {
+        available()
+        requireGraphics(canvas.isCompatible(region), "incompatible atlas source")
+        append(region.onPage(region.page.retained()))
+    }
+
+    /** Runs draw once, synchronously, on transparent independent pixels. */
+    public fun add(pixelWidth: Int, pixelHeight: Int, draw: (Canvas) -> Unit) {
+        available()
+        val image = canvas
+            .createSurface(pixelWidth, pixelHeight)
+            .use { surface ->
+                drawing = true
+                try {
+                    surface
+                        .draw { tile ->
+                            tile.clear(Color.Transparent);
+                            draw(tile)
+                        }
+                } finally {
+                    drawing = false
+                }
+                surface.snapshot()
+            }
+        append(image.region())
+    }
+
+    /**
+     * Packs images with a one-pixel border when they fit. Oversized images receive a separate page;
+     * failed insertion releases the input page.
+     */
+    private fun append(region: ImageRegion) {
+        val w = region.source.width
+        val h = region.source.height
+        val padded = w <= limit - 2 && h <= limit - 2
+        try {
+            if (!padded) {
+                flush()
+            } else {
+                if (nextX + w + 2 > limit) {
+                    nextX = 0
+                    nextY += rowHeight
+                    rowHeight = 0
+                }
+                if (nextY + h + 2 > limit) flush()
+            }
+            val border = if (padded) 1 else 0
+            val tile = AtlasTile(region, PixelRect(nextX + border, nextY + border, w, h), padded)
+            pending.add(tile)
+            nextX += w + 2 * border
+            if (h + 2 * border > rowHeight) rowHeight = h + 2 * border
+            if (nextX > width) width = nextX
+            height = nextY + rowHeight
+            if (!padded) flush()
+        } catch (error: Throwable) {
+            region.page.close()
+            throw error
+        }
+    }
+
+    private fun flush() {
+        if (pending.size == 0L) return
+        val image = canvas
+            .createSurface(width, height)
+            .use { surface ->
+                surface
+                    .draw { page ->
+                        page.clear(Color.Transparent)
+                        for (tile in pending) {
+                            @Unsafe {
+                                graphicsResult(
+                                    packRegion(
+                                        page.resource.get(), tile.region.page.resource.get(),
+                                        tile.region.source.rect(), tile.destination.x, tile
+                                            .destination
+                                            .y, tile.padded
+                                    ),
+                                    "pack atlas region"
+                                )
+                            }
+                        }
+                    }
+                surface.snapshot()
+            }
+        pages.add(image)
+        for (tile in pending) {
+            regions.add(ImageRegion(image, tile.destination, !tile.padded, tile.padded))
+            tile.region.page.close()
+        }
+        pending.clear()
+        nextX = 0
+        nextY = 0
+        rowHeight = 0
+        width = 0
+        height = 0
+    }
+    internal fun finish(): ImageAtlas {
+        flush()
+        return ImageAtlas(pages, regions)
+    }
+    internal fun discard() {
+        for (tile in pending)
+            tile.region.page.close()
+        for (page in pages)
+            page.close()
+        pending.clear()
+        pages.clear()
+        regions.clear()
+    }
+}
+
+private struct AtlasTile(val region: ImageRegion, val destination: PixelRect, val padded: Boolean)
+
+internal fun buildAtlas(canvas: Canvas, configure: ImageAtlasBuilder.() -> Unit): ImageAtlas {
+    @Unsafe {
+        val builder = ImageAtlasBuilder(canvas, atlasLimit(canvas.resource.get()))
+        try {
+            builder.configure()
+            return builder.finish()
+        } catch (error: Throwable) {
+            builder.discard();
+            throw error
+        }
+    }
+}
+
+@Extern(name = "scoop_graphics_atlas_limit")
+private fun atlasLimit(canvas: Ptr<Unit>): Int
+
+@Extern(name = "scoop_graphics_pack_region")
+private fun packRegion(
+    canvas: Ptr<Unit>,
+    image: Ptr<Unit>,
+    source: Rect,
+    x: Int,
+    y: Int,
+    gutter: Boolean
+): Int

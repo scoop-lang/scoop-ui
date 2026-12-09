@@ -1,0 +1,335 @@
+package scoop.ui
+
+import scoop.graphics.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.surface.AnimationSpec
+import scoop.time.Duration
+
+/**
+ * Observable scroll position, independent of a particular mount.
+ *
+ * @throws IllegalArgumentException If an initialOffset coordinate is not finite.
+ */
+public class ScrollState public constructor(initialOffset: Point = Point(0.0, 0.0)) {
+    private val thread = currentThreadId()
+    private val signal = StateSignal()
+    private val subscriptions = ArrayList<ScrollIntentSubscription>()
+    private val notifications = ArrayList<ScrollIntent>()
+    private var notifying = false
+    private var viewportOwner: ScrollViewport? = None
+    private var initialized = false
+    internal var current = ScrollSnapshot(Point(0.0, 0.0), Size(0.0, 0.0), Size(0.0, 0.0))
+    internal var request = ScrollRequest.Position(initialOffset)
+    internal var revision = if (initialOffset == Point(0.0, 0.0)) 0UL else 1UL
+    internal var publishedRevision = revision
+
+    init {
+        checkScrollPoint(initialOffset)
+    }
+
+    private fun observeState() {
+        checkUiThread(thread)
+        when (currentEvaluation()) {
+            case Some(val evaluation) -> evaluation.collector?.read(signal)
+            case None -> {}
+        }
+    }
+    internal fun checkMutation() {
+        checkUiThread(thread)
+        when (currentEvaluation()) {
+            case Some(_) ->
+                throw IllegalStateException(
+                    Some("scroll state cannot change during render, measure, scene or draw")
+                )
+            case None -> {}
+        }
+    }
+    /** Current immutable snapshot of the component's state. */
+    public val snapshot: ScrollSnapshot
+        get() {
+            observeState();
+            return current
+        }
+    /** Offset from the reference position, in logical units. */
+    public val offset: Point get() = snapshot.offset
+    /** Content displayed in the scrollable viewport. */
+    public val viewport: Size get() = snapshot.viewport
+    /** Content displayed inside this element. */
+    public val content: Size get() = snapshot.content
+    /** Upper bound of the allowed value range. */
+    public val maximum: Point get() = snapshot.maximum
+    /** Whether a completed layout has supplied a scroll snapshot. */
+    public val hasSnapshot: Boolean
+        get() {
+            observeState()
+            return initialized
+        }
+    /**
+     * Change counter for the latest scroll position request.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val requestRevision: ULong
+        get() {
+            checkUiThread(thread)
+            return revision
+        }
+    /**
+     * Whether a scroll position request is awaiting layout.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val hasPositionRequest: Boolean
+        get() {
+            checkUiThread(thread)
+            return revision != 0UL
+        }
+    /** Whether the handle is attached to a mounted component. */
+    public val isAttached: Boolean
+        get() {
+            observeState();
+            return viewportOwner?.active ?: false
+        }
+    /** Whether the scroll position is being animated. */
+    public val isAnimating: Boolean
+        get() {
+            observeState();
+            return viewportOwner?.moving ?: false
+        }
+    /** An explicit animateTo request, including its wait for the first accepted layout. */
+    public val hasPositionAnimation: Boolean
+        get() {
+            observeState()
+            return viewportOwner?.positioning ?: false
+        }
+
+    /**
+     * Registers an observer for application intents.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun observeIntent(handler: (ScrollIntent) -> Unit): Closeable {
+        checkMutation()
+        val value = ScrollIntentSubscription(this, handler)
+        subscriptions.add(value)
+        return value
+    }
+    internal fun removeSubscription(value: ScrollIntentSubscription) {
+        var index = 0L
+        while (index < subscriptions.size) {
+            if (subscriptions[index] === value) {
+                subscriptions.removeAt(index)
+                return
+            }
+            index += 1L
+        }
+    }
+    internal fun notifyIntent(value: ScrollIntent) {
+        notifications.add(value)
+        if (notifying) return
+        notifying = true
+        var failure: Throwable? = None
+        try {
+            var index = 0L
+            while (index < notifications.size) {
+                val event = notifications[index]
+                index += 1L
+                for (subscription in subscriptions.toArray())
+                    if (!subscription.closed)
+                        failure = cleanupUi(failure) { subscription.handler(event) }
+            }
+        } finally {
+            notifications.clear()
+            notifying = false
+        }
+        throwUi(failure)
+    }
+    private fun notifyRequest(origin: ScrollOrigin, token: ULong) {
+        notifyIntent(
+            when (origin) {
+                case User -> ScrollIntent.User(token)
+                case Programmatic -> ScrollIntent.Programmatic(token)
+            }
+        )
+    }
+    /** Requests the specified scroll position. */
+    public fun scrollTo(offset: Point, origin: ScrollOrigin = ScrollOrigin.Programmatic) {
+        position(offset, origin)
+    }
+    internal fun position(offset: Point, origin: ScrollOrigin = ScrollOrigin.Programmatic): ULong {
+        checkMutation()
+        checkScrollPoint(offset)
+        return change(ScrollRequest.Position(offset), origin)
+    }
+    /**
+     * Requests a scroll movement relative to the current position.
+     *
+     * @throws IllegalArgumentException If a position or displacement coordinate is not finite.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun scrollBy(delta: Point, origin: ScrollOrigin = ScrollOrigin.Programmatic): Point {
+        checkMutation()
+        checkScrollPoint(delta)
+        val base = if (viewportOwner?.moving ?: false)
+            current.offset
+        else if (initialized)
+            plan(current.viewport, current.content, current.padding).offset
+        else
+            when (request) {
+                case Position(val value) -> value
+                case Reveal(_, _, _) -> current.offset
+            }
+        val next = Point(base.x + delta.x, base.y + delta.y)
+        checkScrollPoint(next)
+        val bounded = if (initialized)
+            clampScroll(next, current.viewport, current.content)
+        else
+            base
+        val consumed = Point(bounded.x - base.x, bounded.y - base.y)
+        change(ScrollRequest.Position(next), origin)
+        return consumed
+    }
+    /** Routed input preserves the current held edge; explicit position requests cancel it. */
+    internal fun consumeInput(delta: Point, notify: Boolean = true): Point {
+        checkMutation()
+        checkScrollPoint(delta)
+        val base = plan(current.viewport, current.content, current.padding).offset
+        val next = Point(base.x + delta.x, base.y + delta.y)
+        checkScrollPoint(next)
+        val bounded = clampScroll(next, current.viewport, current.content)
+        if (!notify && bounded == base) return Point(0.0, 0.0)
+        request = ScrollRequest.Position(bounded)
+        if (notify) revision += 1UL
+        val token = revision
+        viewportOwner?.requestFrame()
+        if (notify) notifyRequest(ScrollOrigin.User, token)
+        return Point(bounded.x - base.x, bounded.y - base.y)
+    }
+    /**
+     * Requests scrolling so the specified content is visible.
+     *
+     * @throws IllegalArgumentException If a rectangle has a negative size or a coordinate, size, or
+     *   endpoint is not finite.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun reveal(
+        rect: Rect,
+        horizontal: ScrollAlignment = ScrollAlignment.Nearest,
+        vertical: ScrollAlignment = ScrollAlignment.Nearest,
+        origin: ScrollOrigin = ScrollOrigin.Programmatic
+    ) {
+        checkMutation()
+        checkScrollRect(rect)
+        change(ScrollRequest.Reveal(rect, horizontal, vertical), origin)
+    }
+    /**
+     * Registers a target that a layout will resolve through ScrollAdjustment.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun beginLayoutRequest(origin: ScrollOrigin = ScrollOrigin.Programmatic): ULong {
+        checkMutation()
+        return change(ScrollRequest.Position(current.offset), origin)
+    }
+    /**
+     * Animates the current value toward the requested target.
+     *
+     * @throws IllegalStateException If the operation is requested in a state that does not permit it.
+     * @throws IllegalArgumentException If a position or displacement coordinate is not finite.
+     */
+    public fun animateTo(
+        offset: Point,
+        spec: AnimationSpec = AnimationSpec.Tween(Duration.milliseconds(300L)),
+        origin: ScrollOrigin = ScrollOrigin.Programmatic
+    ) {
+        checkMutation()
+        checkScrollPoint(offset)
+        val owner = viewportOwner ?:
+            throw IllegalStateException(Some("smooth scrolling requires an attached viewport"))
+        val token = owner.animateTo(offset, spec)
+        notifyRequest(origin, token)
+    }
+    /**
+     * Cancels the active animation while keeping its current value.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun cancelAnimation() {
+        checkMutation()
+        viewportOwner?.cancelAnimation()
+    }
+    private fun change(next: ScrollRequest, origin: ScrollOrigin): ULong {
+        viewportOwner?.cancelAnimation()
+        request = next
+        revision += 1UL
+        val token = revision
+        viewportOwner?.requestFrame()
+        notifyRequest(origin, token)
+        return token
+    }
+    internal fun plan(
+        viewport: Size,
+        content: Size,
+        padding: ScrollPadding = ScrollPadding()
+    ): ScrollSnapshot {
+        val dx = padding.left - current.padding.left
+        val dy = padding.top - current.padding.top
+        val preserve = if (initialized) revision == publishedRevision else revision == 0UL
+        val next = when (request) {
+            case Position(val point) ->
+                if (preserve) ScrollRequest.Position(Point(point.x + dx, point.y + dy)) else request
+            case Reveal(_, _, _) -> request
+        }
+        return resolveScroll(
+            next,
+            Point(current.offset.x + dx, current.offset.y + dy),
+            viewport,
+            content,
+            padding
+        )
+    }
+
+    internal fun publish(
+        value: ScrollSnapshot,
+        settle: Boolean,
+        acceptedRevision: ULong = revision
+    ) {
+        val changed = current != value || !initialized
+        current = value
+        publishedRevision = acceptedRevision
+        initialized = true
+        if (settle) request = ScrollRequest.Position(value.offset)
+        if (changed) signal.changed()
+    }
+    internal fun changed() {
+        signal.changed()
+    }
+    internal fun checkBinding() {
+        checkMutation()
+        when (viewportOwner) {
+            case Some(_) -> throw IllegalStateException(Some("scroll state already has a viewport"))
+            case None -> {}
+        }
+    }
+    internal fun attach(owner: ScrollViewport) {
+        viewportOwner = Some(owner)
+        signal.changed()
+    }
+    internal fun detach(owner: ScrollViewport) {
+        when (viewportOwner) {
+            case Some(val value) ->
+                if (value === owner) {
+                    viewportOwner = None
+                    signal.changed()
+                }
+            case None -> {}
+        }
+    }
+}

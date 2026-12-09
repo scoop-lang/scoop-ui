@@ -1,0 +1,222 @@
+package scoop.tests.ui.scrollarea
+
+import scoop.graphics.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.test.*
+import scoop.tests.surface.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.ui.style.macos.macosTheme
+import scoop.window.*
+
+@Test
+private class ScrollAreaTest {
+    @Test(useProcess = true)
+    fun `native nested scrolling bars keyboard and reveal keep geometry focus and content lifetime coherent`() {
+        val probe = AreaProbe()
+        try {
+            UiHost { host, active, event -> probe.event(host, active, event) }.use {
+                host -> Application(
+                    applicationOptions { this.lastWindowPolicy = LastWindowPolicy.Exit }
+                ).run(host)
+            }
+            assertTrue(probe.finished)
+            assertFalse(probe.outer.isAttached)
+            assertFalse(probe.inner.isAttached)
+            assertFalse(probe.alternate.isAttached)
+            assertEquals(1, probe.mounts)
+            assertEquals(1, probe.unmounts)
+            assertTrue(probe.view!!.restored())
+            val count = probe.outerIntents.size
+            probe.outer.scrollTo(Point(0.0, 0.0))
+            assertEquals(count, probe.outerIntents.size)
+        } finally {
+            probe.behaviorWaiter?.close()
+            probe.frames?.close()
+            probe.view?.close()
+        }
+    }
+}
+
+internal class AreaProbe {
+    val behavior = state(scrollbarBehavior { preset = ScrollbarPreset.Static })
+    var behaviorPhase = 0
+    var placementPhase = 0
+    var placementIntent = 0L
+    var behaviorWaiter: WindowDeadline? = None
+    var idleFrames = 0
+    var expectedJump = 0.0
+    val styled = state(false)
+    val direction = state(LayoutDirection.Ltr)
+    val visibility = state(FocusVisibility.Automatic)
+    val bars = state(ScrollbarVisibility.Auto)
+    val axes = state(ScrollAxes.Both)
+    val enabled = state(true)
+    val zero = state(false)
+    val replace = state(false)
+    val alternate = ScrollState(Point(30.0, 40.0))
+    val current: ScrollState get() =
+        if (replace.value)
+            alternate
+        else
+            outer
+    var ringPixel = -1L
+    var cornerPixel = -1L
+    val outer = ScrollState()
+    val inner = ScrollState()
+    val outerFocus = FocusHandle()
+    val innerFocus = FocusHandle()
+    val leafFocus = FocusHandle()
+    val theme = ThemeSource(macosTheme())
+    val generation = state(0)
+    var window: Window? = None
+    var view: ViewProbe? = None
+    var frames: FrameProbe? = None
+    var ui: UiWindow? = None
+    var innerArea: InputArea? = None
+    var leafArea: InputArea? = None
+    var passes = 0
+    var renders = 0
+    var contentRenders = 0
+    var mounts = 0
+    var unmounts = 0
+    var committed = -1
+    var phase = 0
+    var waiting = false
+    var finished = false
+    var retryFocus = false
+    var preventWheel = false
+    var preventRelease = false
+    var childKeys = 0
+    var leafClicks = 0
+    var outsidePixel = -1L
+    var baselineRenders = 0
+    var baselineContent = 0
+    var previousOffset = Point(0.0, 0.0)
+    val outerIntents = ArrayList<ScrollIntent>()
+    val innerIntents = ArrayList<ScrollIntent>()
+    var boundaryIntents = 0L
+    var blockedIntents = 0L
+
+    fun event(host: UiHost, active: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                val native =
+                    active.createWindow(
+                        windowAttributes {
+                            this.title = "Scoop scroll area"
+                            this.size = LogicalSize(320.0, 180.0)
+                        }
+                    )
+                window = Some(native)
+                behaviorWaiter =
+                    Some(
+                        native.createDeadline {
+                            assertTrue(
+                                active.proxy().post {
+                                    _ ->
+                                    behaviorPhase += 1;
+                                    waiting = false
+                                }
+                            )
+                        }
+                    )
+                view = Some(observeWindow(native))
+                frames = Some(observeFrames(native))
+                native.setWindowLevel(WindowLevel.AlwaysOnTop)
+                native.requestFocus()
+                ui = host.attach(native, { mount -> AreaScene(this, scope = mount) })
+                active.setControlFlow(
+                    ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(30L))
+                )
+            }
+            case AboutToWait -> {
+                if (phase == 0 && passes > 0 && !window!!.isFocused && !retryFocus) {
+                    retryFocus = true
+                    window!!.requestFocus()
+                }
+                if (
+                    phase <
+                        52 &&
+                        !waiting &&
+                        committed ==
+                        generation.value &&
+                        window!!.isFocused &&
+                        !frames!!.snapshot().required
+                )
+                    advanceArea(this, active)
+            }
+            case NewEvents(StartCause.Deadline) -> fail(
+                Some(
+                    f"scroll area timeout phase=${this @AreaProbe.phase}, passes=${
+                        this @AreaProbe.passes
+                    }"
+                )
+            )
+            case Window(_, WindowEvent.Destroyed) -> {
+                finished = phase == 52;
+                active.requestExit()
+            }
+            else -> {}
+        }
+    }
+    fun input(active: ActiveApplication, action: () -> Unit) {
+        waiting = true
+        action()
+        assertTrue(
+            active.proxy().post {
+                _ ->
+                phase += 1;
+                waiting = false
+            }
+        )
+    }
+    fun click(x: Double, y: Double) {
+        assertTrue(moveSurfacePointer(window!!, x, y))
+        assertTrue(view!!.button(x, y, true))
+        assertTrue(view!!.button(x, y, false))
+    }
+    fun key(code: Int) {
+        assertTrue(sendSurfaceKey(window!!, code, true))
+        assertTrue(sendSurfaceKey(window!!, code, false))
+    }
+    fun bar(): ScrollbarGeometry {
+        val snapshot = current.snapshot
+        val source = theme.current.value
+        val drawn = source.scrollbarMetrics().thickness
+        val input = behavior.value
+        var thickness =
+            input.minimumHitThickness ?:
+                if (drawn > 12.0)
+                    drawn
+                else
+                    12.0
+        for (value in [input.idleWidth, input.hoverWidth, input.dragWidth])
+            when (value) {
+                case Some(val width) -> if (width > thickness)
+                    thickness = width
+                case None -> {}
+            }
+        return source.scrollbarGeometry(
+            Rect(
+                if (direction.value == LayoutDirection.Rtl)
+                    0.0
+                else
+                    200.0 - thickness,
+                0.0,
+                thickness,
+                120.0 - thickness
+            ),
+            ScrollbarVisual(
+                Orientation.Vertical,
+                snapshot.offset.y / snapshot.maximum.y,
+                snapshot.viewport.height / snapshot.content.height
+            )
+        )
+    }
+    fun at(rect: Rect): Point =
+        Point(20.0 + rect.x + rect.width / 2.0, 20.0 + rect.y + rect.height / 2.0)
+}

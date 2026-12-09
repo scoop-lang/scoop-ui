@@ -1,0 +1,227 @@
+package scoop.graphics
+
+import scoop.platform.concurrent.currentThreadId
+
+/** Half-open source bounds in integer image pixels. */
+public struct PixelRect(
+    /** Horizontal coordinate in physical pixels. */
+    val x: Int,
+    /** Vertical coordinate in physical pixels. */
+    val y: Int,
+    /** Width in physical pixels. */
+    val width: Int,
+    /** Height in physical pixels. */
+    val height: Int
+) {
+    internal fun rect(): Rect = Rect(
+        x.toDouble(),
+        y.toDouble(),
+        width.toDouble(),
+        height.toDouble()
+    )
+}
+
+/** A borrowed portion of an Image, ImageAtlas or FrameSequence. */
+public class ImageRegion internal constructor(
+    internal val page: Image,
+    internal val source: PixelRect,
+    internal val whole: Boolean,
+    internal val padded: Boolean
+) {
+    /** Width of the backing image or surface in physical pixels. */
+    public val pixelWidth: Int
+        get() {
+            page.resource.getForClose();
+            return source.width
+        }
+    /** Height of the backing image or surface in physical pixels. */
+    public val pixelHeight: Int
+        get() {
+            page.resource.getForClose();
+            return source.height
+        }
+    internal fun onPage(image: Image): ImageRegion = ImageRegion(image, source, whole, padded)
+}
+
+/** Owns the backing pages of an ordered collection of sprites. */
+public class ImageAtlas internal constructor(
+    private val pages: ArrayList<Image>,
+    private val regions: ArrayList<ImageRegion>
+) : Closeable {
+    private val thread = currentThreadId()
+    private var closed = false
+    /** Whether this graphics resource has been released. */
+    public val isClosed: Boolean get() = closed
+    /**
+     * Number of image regions in the atlas.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val size: Long
+        get() {
+            checkOpen();
+            return regions.size
+        }
+    /**
+     * Total pixels in the distinct backing pages, including packing gutters.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val pagePixelCount: Long
+        get() {
+            checkOpen()
+            var pixels = 0L
+            for (page in pages)
+                pixels += page.width.toLong() * page.height.toLong()
+            return pixels
+        }
+    /**
+     * Returns the image region or frame at the specified zero-based index.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public operator fun get(index: Long): ImageRegion {
+        checkOpen();
+        return regions[index]
+    }
+    private fun checkOpen() {
+        if (thread != currentThreadId() || closed)
+            throw IllegalStateException(Some("image atlas is not available"))
+    }
+    /**
+     * Releases this graphics resource; existing independent owners keep their own resources.
+     *
+     * @throws IllegalStateException If the caller is not the image atlas's creating thread.
+     */
+    public override fun close() {
+        if (thread != currentThreadId())
+            throw IllegalStateException(Some("image atlas requires its owner thread"))
+        if (!closed) {
+            closed = true
+            for (page in pages)
+                page.close()
+            pages.clear()
+            regions.clear()
+        }
+    }
+    /** Factories for creating image atlas values. */
+    public companion object {
+        /** Takes an independent reference to the source image. */
+        public fun fromImage(image: Image, sources: Array<PixelRect>): ImageAtlas {
+            image.resource.get()
+            val pages = ArrayList<Image>()
+            val regions = ArrayList<ImageRegion>(sources.size)
+            if (sources.size > 0L) {
+                val page = image.retained()
+                try {
+                    for (source in sources)
+                        regions.add(page.region(source))
+                    pages.add(page)
+                } catch (error: Throwable) {
+                    page.close();
+                    throw error
+                }
+            }
+            return ImageAtlas(pages, regions)
+        }
+    }
+}
+
+/** One sprite placed by an affine transform from its local source-pixel coordinates. */
+public struct SpriteDraw(
+    /** Image pixels referenced by this sprite or frame. */
+    val region: ImageRegion,
+    /** Transform applied to this sprite before drawing. */
+    val transform: Transform = Transform()
+)
+
+@CLayout
+private struct NativeSprite(val source: Rect, val transform: Transform)
+
+private fun batchable(sprite: SpriteDraw, sampling: ImageSampling): Boolean {
+    val t = sprite.transform
+    return t.a ==
+        t.d &&
+        t.b ==
+        -t.c &&
+        (sampling == ImageSampling.Nearest || sprite.region.padded || sprite.region.whole)
+}
+
+internal fun drawAtlasSprites(
+    canvas: Canvas,
+    sprites: Array<SpriteDraw>,
+    sampling: ImageSampling,
+    opacity: Double
+) {
+    val pointer = canvas.resource.get()
+    checkOpacity(opacity)
+    var i = 0L
+    while (i < sprites.size) {
+        val first = sprites[i]
+        val image = first.region.page
+        var end = i + 1L
+        if (batchable(first, sampling)) {
+            while (
+                end <
+                    sprites.size &&
+                    sprites[end].region.page ===
+                    image &&
+                    batchable(sprites[end], sampling)
+            )
+                end += 1L
+        }
+        if (end - i > 1L) {
+            val start = i
+            val native = Array<NativeSprite>(end - start) { offset ->
+                val sprite = sprites[start + offset]
+                checkTransform(sprite.transform)
+                NativeSprite(sprite.region.source.rect(), sprite.transform)
+            }
+            @Unsafe {
+                native
+                    .withDataPointer { items, count ->
+                        @Unsafe {
+                            graphicsResult(
+                                drawBatch(
+                                    pointer, image.resource.get(), items, count,
+                                    sampling == ImageSampling.Linear, opacity
+                                ),
+                                "draw atlas sprites"
+                            )
+                        }
+                    }
+            }
+        } else {
+            canvas.save()
+            try {
+                canvas.concat(first.transform)
+                canvas
+                    .drawImage(
+                        first.region,
+                        Rect(
+                            0.0, 0.0, first.region.source.width.toDouble(),
+                            first.region.source.height.toDouble()
+                        ),
+                        sampling,
+                        opacity
+                    )
+            } finally {
+                canvas.restore()
+            }
+        }
+        i = end
+    }
+}
+
+@Extern(name = "scoop_graphics_draw_sprites")
+private fun drawBatch(
+    canvas: Ptr<Unit>,
+    image: Ptr<Unit>,
+    sprites: Ptr<NativeSprite>,
+    count: Long,
+    linear: Boolean,
+    opacity: Double
+): Int

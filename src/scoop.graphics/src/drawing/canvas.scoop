@@ -1,0 +1,689 @@
+package scoop.graphics
+
+import scoop.graphics.native.GpuDevice
+import scoop.graphics.native.canvasGpuDevice
+
+/** A canvas borrowed by a render callback. Every operation checks the active scope and owner. */
+public class Canvas internal constructor(private val handle: GraphicsResource) {
+    private var borrowed = false
+    internal val resource: GraphicsResource
+        get() {
+            if (borrowed) throw IllegalStateException(Some("canvas has an active child scope"))
+            return handle
+        }
+    /**
+     * Includes the target DPI root; useful for choosing a raster grid.
+     *
+     * @throws IllegalArgumentException If the backend reports a nonfinite transform or invalid
+     *   geometry.
+     */
+    public val pixelTransform: Transform
+        get() {
+            @Unsafe
+            {
+                val result = canvasPixelTransform(resource.get())
+                checkTransform(result)
+                return result
+            }
+        }
+    /**
+     * Conservative local bounds, not an exact path clip or hit-test result.
+     *
+     * @throws IllegalArgumentException If the backend reports a nonfinite transform or invalid
+     *   geometry.
+     */
+    public val localClipBounds: Rect?
+        get() {
+            @Unsafe
+            {
+                val result = canvasClipBounds(resource.get())
+                if (result.found == 0) return None
+                checkRect(result.rect)
+                return Some(result.rect)
+            }
+        }
+    /**
+     * Records in an independent local coordinate system, clipped to bounds.
+     *
+     * @throws IllegalArgumentException If drawing values or resources are incompatible with this
+     *   canvas or graphics backend.
+     */
+    public fun recordDrawing(bounds: Rect, block: (Canvas) -> Unit): Drawing {
+        checkRect(bounds)
+        val pointer = resource.get()
+        borrowed = true
+        try {
+            return recordGraphics(pointer, bounds, block)
+        } finally {
+            borrowed = false
+        }
+    }
+    /**
+     * Replays recorded drawing commands on this canvas.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If drawing values or resources are incompatible with this
+     *   canvas or graphics backend.
+     */
+    public fun drawDrawing(drawing: Drawing) {
+        @Unsafe
+        {
+            graphicsResult(
+                canvasDrawing(resource.get(), drawing.resource.get()),
+                "draw incompatible drawing"
+            )
+        }
+    }
+    /** Reports whether the graphics resource can be drawn on this canvas's target. */
+    public fun isCompatible(drawing: Drawing): Boolean {
+        @Unsafe
+        {
+            return drawingCompatible(resource.get(), drawing.resource.get())
+        }
+    }
+    /** Reports whether the graphics resource can be drawn on this canvas's target. */
+    public fun isCompatible(image: Image): Boolean {
+        @Unsafe
+        {
+            return imageCompatible(resource.get(), image.resource.get())
+        }
+    }
+    /** Reports whether the graphics resource can be drawn on this canvas's target. */
+    public fun isCompatible(region: ImageRegion): Boolean = isCompatible(region.page)
+
+    /** Builds immutable pages using this canvas' backend. */
+    public fun buildImageAtlas(configure: ImageAtlasBuilder.() -> Unit): ImageAtlas = withState {
+        child
+        ->
+        buildAtlas(child, configure)
+    }
+
+    /**
+     * Draws one isolated sprite, including at a filtered or transformed edge.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If a drawing coordinate, destination rectangle, or opacity is
+     *   invalid or the image is incompatible with the canvas.
+     */
+    public fun drawImage(
+        region: ImageRegion,
+        destination: Rect,
+        sampling: ImageSampling = ImageSampling.Linear,
+        opacity: Double = 1.0
+    ) {
+        if (region.whole) {
+            drawImage(region.page, destination, sampling, opacity)
+            return
+        }
+        checkRect(destination)
+        checkOpacity(opacity)
+        @Unsafe {
+            graphicsResult(
+                canvasImageRegion(
+                    resource.get(), region.page.resource.get(),
+                    region.source.rect(), destination, if (sampling == ImageSampling.Nearest)
+                        0
+                    else
+                        1,
+                    opacity, !region.padded
+                ),
+                "draw image region"
+            )
+        }
+    }
+
+    /** Draws in input order, combining eligible consecutive sprites on the same page. */
+    public fun drawSprites(
+        sprites: Array<SpriteDraw>,
+        sampling: ImageSampling = ImageSampling.Linear,
+        opacity: Double = 1.0
+    ) {
+        drawAtlasSprites(this, sprites, sampling, opacity)
+    }
+
+    /** Creates an independent surface on the same backend without reading pixels. */
+    public fun createSurface(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        scale: Double = 1.0
+    ): OffscreenSurface = createOffscreen(resource.get(), pixelWidth, pixelHeight, scale)
+    /** Retains this GPU context and its native queue. Raster canvases return None. */
+    public fun gpuDevice(): GpuDevice? = canvasGpuDevice(resource.get())
+    /**
+     * Borrows a child canvas and restores all state, including on exceptional exit.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     */
+    public fun <T> withState(block: (Canvas) -> T): T {
+        val pointer = resource.get()
+        @Unsafe
+        {
+            val child = Canvas(ownedGraphics(canvasScope(pointer), "scope canvas"))
+            borrowed = true
+            try {
+                return block(child)
+            } finally {
+                try {
+                    child.handle.close()
+                } finally {
+                    borrowed = false
+                }
+            }
+        }
+    }
+    /**
+     * Replaces all canvas pixels with the supplied color.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If a color component is not finite or outside 0..1.
+     */
+    public fun clear(color: Color) {
+        checkColor(color)
+        @Unsafe
+        {
+            graphicsResult(canvasClear(resource.get(), color), "clear canvas")
+        }
+    }
+    /**
+     * Saves the current transform and clip state.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If the graphics backend rejects the current device, canvas, or
+     *   render-target state.
+     */
+    public fun save() {
+        @Unsafe
+        {
+            graphicsResult(
+                canvasSave(resource.get(), 1.0, false, None, 0, false, Rect(0.0, 0.0, 0.0, 0.0)),
+                "save canvas"
+            )
+        }
+    }
+    /**
+     * Filters the group on restore; optional source bounds guide allocation without adding a clip.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If drawing values or resources are incompatible with this
+     *   canvas or graphics backend.
+     */
+    public fun saveLayer(
+        opacity: Double = 1.0,
+        filter: ImageFilter? = None,
+        blendMode: BlendMode = BlendMode.SrcOver,
+        bounds: Rect? = None
+    ) {
+        checkOpacity(opacity)
+        when (bounds) {
+            case Some(val value) -> checkRect(value)
+            case None -> {}
+        }
+        @Unsafe
+        {
+            val pointer = when (filter) {
+                case Some(val value) -> Some(value.resource.get())
+                case None -> None
+            }
+            graphicsResult(
+                canvasSave(
+                    resource.get(),
+                    opacity,
+                    true,
+                    pointer,
+                    blendMode.nativeCode(),
+                    bounds != None,
+                    bounds ?: Rect(0.0, 0.0, 0.0, 0.0)
+                ),
+                "save layer"
+            )
+        }
+    }
+    /**
+     * Starts with the current layer's prior pixels, optionally filtering that backdrop first.
+     * Restore interpolates premultiplied RGBA between the prior pixels and the completed group.
+     * Bounds guide allocation without clipping; include all drawing and backdrop sample ranges.
+     * Use saveLayer for a transparent, isolated group instead.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If drawing values or resources are incompatible with this
+     *   canvas or graphics backend.
+     */
+    public fun saveBackdropLayer(
+        opacity: Double = 1.0,
+        backdrop: ImageFilter? = None,
+        bounds: Rect? = None
+    ) {
+        checkOpacity(opacity)
+        when (bounds) {
+            case Some(val value) -> checkRect(value)
+            case None -> {}
+        }
+        @Unsafe
+        {
+            val pointer = when (backdrop) {
+                case Some(val value) -> Some(value.resource.get())
+                case None -> None
+            }
+            graphicsResult(
+                canvasSaveBackdrop(
+                    resource.get(),
+                    opacity,
+                    pointer,
+                    bounds != None,
+                    bounds ?: Rect(0.0, 0.0, 0.0, 0.0)
+                ),
+                "save incompatible backdrop layer"
+            )
+        }
+    }
+    /**
+     * Restores the most recently saved transform and clip state.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If the graphics backend rejects the current device, canvas, or
+     *   render-target state.
+     */
+    public fun restore() {
+        @Unsafe
+        {
+            graphicsResult(canvasRestore(resource.get()), "restore without matching save")
+        }
+    }
+    /**
+     * Applies the transform after the canvas's current transform.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If a transform component is not finite or the backend rejects
+     *   the resulting transformation.
+     */
+    public fun concat(transform: Transform) {
+        checkTransform(transform)
+        @Unsafe
+        {
+            graphicsResult(canvasConcat(resource.get(), transform), "canvas transform overflow")
+        }
+    }
+    /** Adds a translation in logical units to the canvas transform. */
+    public fun translate(x: Double, y: Double) {
+        concat(Transform.translation(x, y))
+    }
+    /** Adds horizontal and vertical scaling to the canvas transform. */
+    public fun scale(x: Double, y: Double) {
+        concat(Transform.scale(x, y))
+    }
+    /** Adds a clockwise rotation in radians to the canvas transform. */
+    public fun rotate(radians: Double) {
+        concat(Transform.rotation(radians))
+    }
+    /**
+     * Hard clipping avoids fractional coverage seams between adjacent image tiles.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If geometry contains a negative size or radius or a nonfinite
+     *   coordinate.
+     */
+    public fun clipRect(rect: Rect, antiAlias: Boolean = true) {
+        checkRect(rect)
+        @Unsafe
+        {
+            graphicsResult(canvasClipRect(resource.get(), rect, antiAlias), "clip rectangle")
+        }
+    }
+    /**
+     * Intersects the current clip with the supplied path.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If drawing values or resources are incompatible with this
+     *   canvas or graphics backend.
+     */
+    public fun clipPath(path: Path) {
+        @Unsafe
+        {
+            graphicsResult(canvasClipPath(resource.get(), path.resource.get()), "clip path")
+        }
+    }
+    /**
+     * Filters the current layer's prior pixels within the antialiased output outline.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If drawing values or resources are incompatible with this
+     *   canvas or graphics backend.
+     */
+    public fun drawBackdrop(outline: Path, filter: ImageFilter) {
+        @Unsafe {
+            graphicsResult(
+                canvasBackdrop(
+                    resource.get(),
+                    outline.resource.getForClose(),
+                    filter.resource.getForClose()
+                ),
+                "draw incompatible backdrop filter"
+            )
+        }
+    }
+    /**
+     * Replaces prior pixels by mask alpha inside local bounds; subsequent drawing is unaffected.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If drawing values or resources are incompatible with this
+     *   canvas or graphics backend.
+     */
+    public fun drawBackdrop(bounds: Rect, filter: ImageFilter, mask: Shader) {
+        checkRect(bounds)
+        @Unsafe {
+            graphicsResult(
+                canvasBackdropMask(
+                    resource.get(), bounds, filter.resource.getForClose(), mask
+                        .resource
+                        .getForClose()
+                ),
+                "draw incompatible masked backdrop"
+            )
+        }
+    }
+    /** Draws the rectangle using the supplied paint and optional shader. */
+    public fun drawRect(rect: Rect, paint: Paint = Paint(), shader: Shader? = None) {
+        shape(0, rect, paint, shader)
+    }
+    /** Draws an oval inside the supplied rectangle. */
+    public fun drawOval(rect: Rect, paint: Paint = Paint(), shader: Shader? = None) {
+        shape(1, rect, paint, shader)
+    }
+    /** Draws a rectangle with the supplied corner radii. */
+    public fun drawRoundRect(
+        rect: Rect,
+        radiusX: Double,
+        radiusY: Double,
+        paint: Paint = Paint(),
+        shader: Shader? = None
+    ): Unit = drawRoundRect(rect, CornerRadii.all(Size(radiusX, radiusY)), paint, shader)
+    /**
+     * Draws a rectangle with the supplied corner radii.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If geometry contains a negative size or radius or a nonfinite
+     *   coordinate.
+     */
+    public fun drawRoundRect(
+        rect: Rect,
+        radii: CornerRadii,
+        paint: Paint = Paint(),
+        shader: Shader? = None
+    ) {
+        val outline = RoundedOutline(rect, radii).normalized()
+        val corners = outline.radii
+        val pointer = resource.get()
+        paint
+            .withNative(pointer, shader) { value ->
+                @Unsafe
+                {
+                    graphicsResult(
+                        canvasRoundRect(
+                            pointer,
+                            rect,
+                            cornerPoint(corners.topLeft),
+                            cornerPoint(corners.topRight),
+                            cornerPoint(corners.bottomRight),
+                            cornerPoint(corners.bottomLeft),
+                            value
+                        ),
+                        "draw rounded rectangle"
+                    )
+                }
+            }
+    }
+    /**
+     * Draws a circle at the supplied center and radius.
+     *
+     * @throws IllegalArgumentException If center is not finite, radius is negative or not finite, or
+     *   the resulting bounds cannot be represented.
+     */
+    public fun drawCircle(
+        center: Point,
+        radius: Double,
+        paint: Paint = Paint(),
+        shader: Shader? = None
+    ) {
+        checkPoint(center);
+        checkScalar(radius)
+        requireGraphics(radius >= 0.0, "negative circle radius")
+        drawOval(
+            Rect(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0),
+            paint,
+            shader
+        )
+    }
+    /**
+     * Draws a line between the supplied endpoints.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If an endpoint is not finite or paint or shader values are
+     *   invalid.
+     */
+    public fun drawLine(start: Point, end: Point, paint: Paint, shader: Shader? = None) {
+        checkPoint(start);
+        checkPoint(end)
+        val pointer = resource.get()
+        paint
+            .withNative(pointer, shader) { value ->
+                @Unsafe
+                {
+                    graphicsResult(canvasLine(pointer, start, end, value), "draw line")
+                }
+            }
+    }
+    /**
+     * Draws the path using the supplied paint and optional shader.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If drawing values or resources are incompatible with this
+     *   canvas or graphics backend.
+     */
+    public fun drawPath(path: Path, paint: Paint = Paint(), shader: Shader? = None) {
+        val pointer = resource.get()
+        val shape = path.resource.get()
+        paint
+            .withNative(pointer, shader) { value ->
+                @Unsafe
+                {
+                    graphicsResult(canvasPath(pointer, shape, value), "draw path")
+                }
+            }
+    }
+    /**
+     * Draws the image into the destination rectangle using the requested filtering and opacity.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If a drawing coordinate, destination rectangle, or opacity is
+     *   invalid or the image is incompatible with the canvas.
+     */
+    public fun drawImage(
+        image: Image,
+        destination: Rect,
+        sampling: ImageSampling = ImageSampling.Linear,
+        opacity: Double = 1.0
+    ) {
+        checkRect(destination);
+        checkOpacity(opacity)
+        @Unsafe
+        {
+            graphicsResult(
+                canvasImage(
+                    resource.get(),
+                    image.resource.get(),
+                    destination,
+                    if (sampling == ImageSampling.Nearest) 0 else 1,
+                    opacity
+                ),
+                "draw image"
+            )
+        }
+    }
+    /**
+     * Linear sampling may use neighboring source pixels, including a tile's gutter.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If a rectangle or opacity is invalid or source extends outside
+     *   the image.
+     */
+    public fun drawImageRegion(
+        image: Image,
+        source: Rect,
+        destination: Rect,
+        sampling: ImageSampling = ImageSampling.Linear,
+        opacity: Double = 1.0
+    ) {
+        checkRect(source)
+        checkRect(destination)
+        checkOpacity(opacity)
+        requireGraphics(
+            source.x >=
+                0.0 &&
+                source.y >=
+                0.0 &&
+                source.x +
+                source.width <=
+                image.width.toDouble() &&
+                source.y +
+                source.height <=
+                image.height.toDouble(),
+            "image source rectangle is out of bounds"
+        )
+        @Unsafe
+        {
+            graphicsResult(
+                canvasImageRegion(
+                    resource.get(),
+                    image.resource.get(),
+                    source,
+                    destination,
+                    if (sampling == ImageSampling.Nearest) 0 else 1,
+                    opacity, false
+                ),
+                "draw image region"
+            )
+        }
+    }
+    private fun shape(kind: Int, rect: Rect, paint: Paint, shader: Shader?) {
+        checkRect(rect)
+        val pointer = resource.get()
+        paint
+            .withNative(pointer, shader) { value ->
+                @Unsafe
+                {
+                    graphicsResult(canvasShape(pointer, kind, rect, value), "draw shape")
+                }
+            }
+    }
+}
+
+internal fun checkOpacity(value: Double) {
+    requireGraphics(value.isFinite() && value >= 0.0 && value <= 1.0, "invalid opacity")
+}
+
+@CLayout
+private struct NativeClipBounds(val found: Int, val rect: Rect)
+
+@Extern(name = "scoop_graphics_canvas_pixel_transform")
+private fun canvasPixelTransform(canvas: Ptr<Unit>): Transform
+
+@Extern(name = "scoop_graphics_canvas_clip_bounds")
+private fun canvasClipBounds(canvas: Ptr<Unit>): NativeClipBounds
+
+@Extern(name = "scoop_graphics_canvas_drawing")
+private fun canvasDrawing(canvas: Ptr<Unit>, drawing: Ptr<Unit>): Int
+
+@Extern(name = "scoop_graphics_drawing_compatible")
+private fun drawingCompatible(canvas: Ptr<Unit>, drawing: Ptr<Unit>): Boolean
+
+@Extern(name = "scoop_graphics_image_compatible")
+private fun imageCompatible(canvas: Ptr<Unit>, image: Ptr<Unit>): Boolean
+
+@Extern(name = "scoop_graphics_canvas_image_region")
+private fun canvasImageRegion(
+    canvas: Ptr<Unit>,
+    image: Ptr<Unit>,
+    source: Rect,
+    destination: Rect,
+    sampling: Int,
+    opacity: Double,
+    strict: Boolean
+): Int
+
+@Extern(name = "scoop_graphics_canvas_clear")
+private fun canvasClear(canvas: Ptr<Unit>, color: Color): Int
+
+@Extern(name = "scoop_graphics_canvas_scope")
+private fun canvasScope(canvas: Ptr<Unit>): Ptr<Unit>?
+
+@Extern(name = "scoop_graphics_canvas_save")
+private fun canvasSave(
+    canvas: Ptr<Unit>,
+    opacity: Double,
+    layer: Boolean,
+    filter: Ptr<Unit>?,
+    blend: Int,
+    hasBounds: Boolean,
+    bounds: Rect
+): Int
+
+@Extern(name = "scoop_graphics_canvas_restore")
+private fun canvasRestore(canvas: Ptr<Unit>): Int
+
+@Extern(name = "scoop_graphics_canvas_save_backdrop")
+private fun canvasSaveBackdrop(
+    canvas: Ptr<Unit>,
+    opacity: Double,
+    backdrop: Ptr<Unit>?,
+    hasBounds: Boolean,
+    bounds: Rect
+): Int
+
+@Extern(name = "scoop_graphics_canvas_concat")
+private fun canvasConcat(canvas: Ptr<Unit>, transform: Transform): Int
+
+@Extern(name = "scoop_graphics_canvas_clip_rect")
+private fun canvasClipRect(canvas: Ptr<Unit>, rect: Rect, antiAlias: Boolean): Int
+
+@Extern(name = "scoop_graphics_canvas_clip_path")
+private fun canvasClipPath(canvas: Ptr<Unit>, path: Ptr<Unit>): Int
+
+@Extern(name = "scoop_graphics_canvas_shape")
+private fun canvasShape(canvas: Ptr<Unit>, kind: Int, rect: Rect, paint: Ptr<Unit>): Int
+
+@Extern(name = "scoop_graphics_canvas_round_rect")
+private fun canvasRoundRect(
+    canvas: Ptr<Unit>,
+    rect: Rect,
+    topLeft: Point,
+    topRight: Point,
+    bottomRight: Point,
+    bottomLeft: Point,
+    paint: Ptr<Unit>
+): Int
+
+@Extern(name = "scoop_graphics_canvas_line")
+private fun canvasLine(canvas: Ptr<Unit>, start: Point, end: Point, paint: Ptr<Unit>): Int
+
+@Extern(name = "scoop_graphics_canvas_path")
+private fun canvasPath(canvas: Ptr<Unit>, path: Ptr<Unit>, paint: Ptr<Unit>): Int
+
+@Extern(name = "scoop_graphics_canvas_image")
+private fun canvasImage(
+    canvas: Ptr<Unit>,
+    image: Ptr<Unit>,
+    rect: Rect,
+    sampling: Int,
+    opacity: Double
+): Int
+
+@Extern(name = "scoop_graphics_canvas_backdrop")
+private fun canvasBackdrop(canvas: Ptr<Unit>, path: Ptr<Unit>, filter: Ptr<Unit>): Int
+
+@Extern(name = "scoop_graphics_canvas_backdrop_mask")
+private fun canvasBackdropMask(
+    canvas: Ptr<Unit>,
+    bounds: Rect,
+    filter: Ptr<Unit>,
+    mask: Ptr<Unit>
+): Int

@@ -1,0 +1,220 @@
+package scoop.surface
+
+import scoop.graphics.*
+import scoop.graphics.native.*
+import scoop.collections.HashMap
+
+internal class AreaPlacement(
+    val area: InputArea,
+    val geometry: CanvasGeometry,
+    val localCaret: Rect?,
+    val caretRevision: Long?,
+    val visibleCaret: Rect?
+) {
+    // The accepted scene and a candidate frame may own the same immutable placement.
+    private var owners = 1
+    fun retain() {
+        owners += 1
+    }
+    fun release() {
+        owners -= 1
+        if (owners == 0) geometry.close()
+    }
+}
+
+/** Shares only immutable identities and slots, never a previous frame's geometry. */
+internal class AreaIndex(placements: Array<AreaPlacement>) {
+    private val ids = Array<InputAreaId>(placements.size) { index -> placements[index].area.id }
+    private val slots = HashMap<InputAreaId, Long>()
+    init {
+        for (index in 0L..<ids.size)
+            slots[ids[index]] = index
+    }
+    fun find(area: InputArea): Long? = slots[area.id]
+    fun matches(placements: Array<AreaPlacement>): Boolean {
+        if (ids.size != placements.size) return false
+        for (index in 0L..<ids.size)
+            if (ids[index] != placements[index].area.id) return false
+        return true
+    }
+}
+
+/** Owns one published set of independent native geometry snapshots. */
+internal class AreaScene(
+    val placements: Array<AreaPlacement>,
+    private val indexed: AreaIndex
+) : Closeable {
+    private var closed = false
+    fun indexFor(next: Array<AreaPlacement>): AreaIndex = if (indexed.matches(next))
+        indexed
+    else
+        AreaIndex(next)
+    fun sameHits(other: AreaScene): Boolean {
+        if (placements.size != other.placements.size) return false
+        var index = 0L
+        while (index < placements.size) {
+            val before = placements[index]
+            val after = other.placements[index]
+            if (before !==
+                after &&
+                (before.area !== after.area || !before.geometry.hasSameHitGeometry(after.geometry))
+            )
+                return false
+            index += 1L
+        }
+        return true
+    }
+    fun find(area: InputArea): AreaPlacement? {
+        val index = indexed.find(area) ?: return None
+        return Some(placements[index])
+    }
+    public override fun close() {
+        if (closed) return
+        closed = true
+        var failure: Throwable? = None
+        for (placement in placements)
+            failure = cleanupFailure(failure) { placement.release() }
+        throwFailure(failure)
+    }
+}
+
+/** A frame transaction owns snapshots until they are transferred at successful submission. */
+internal class InputFrame(val owner: InputRouter, private val stamp: Long) : Closeable {
+    private val placements = ArrayList<AreaPlacement>()
+    var decorations: DecorationFrame? = None
+    private var ended = false
+    fun place(canvas: Canvas, area: InputArea, shape: Rect) {
+        check(area)
+        val accepted = owner.scene.placements
+        val index = placements.size
+        if (index < accepted.size) {
+            val previous = accepted[index]
+            if (previous.area ===
+                area &&
+                previous.localCaret ==
+                area.caret &&
+                previous.caretRevision ==
+                area.caretRevision &&
+                previous.geometry.matchesRectangle(canvas, shape)
+            ) {
+                placements.add(previous)
+                previous.retain()
+                area.placementStamp = stamp
+                return
+            }
+        }
+        @Unsafe
+        {
+            append(canvas, area, captureGeometry(canvas, shape)) { child -> child.clipRect(shape) }
+        }
+    }
+    fun place(canvas: Canvas, area: InputArea, shape: Path) {
+        check(area)
+        @Unsafe
+        {
+            append(canvas, area, captureGeometry(canvas, shape)) { child -> child.clipPath(shape) }
+        }
+    }
+    fun checkOpen() {
+        owner.checkOpen()
+        if (ended) throw IllegalStateException(Some("input frame has ended"))
+        if (owner.placementStamp != stamp)
+            throw IllegalStateException(Some("input frame has been superseded"))
+    }
+    private fun check(area: InputArea) {
+        checkOpen()
+        requireInput(area.owner === owner, "input area belongs to another window")
+        area.checkOpen()
+        requireInput(area.placementStamp != stamp, "area placed twice in one frame")
+    }
+    private fun append(
+        canvas: Canvas,
+        area: InputArea,
+        geometry: CanvasGeometry,
+        clip: (Canvas) -> Unit
+    ) {
+        try {
+            val local = area.caret
+            val visible = when (local) {
+                case Some(val rect) ->
+                    canvas
+                        .withState { child ->
+                            clip(child)
+                            @Unsafe
+                            {
+                                return@withState captureGeometry(child, rect)
+                                    .use { caret -> caret.visibleBounds }
+                            }
+                        }
+                case None -> None
+            }
+            val placement = AreaPlacement(area, geometry, local, area.caretRevision, visible)
+            placements.add(placement)
+            area.placementStamp = stamp
+        } catch (error: Throwable) {
+            throwFailure(cleanupFailure(Some(error)) { geometry.close() });
+            throw error
+        }
+    }
+    fun take(): AreaScene {
+        checkOpen()
+        val current = placements.toArray()
+        val result = AreaScene(current, owner.scene.indexFor(current))
+        ended = true
+        placements.clear()
+        return result
+    }
+    public override fun close() {
+        owner.checkThread()
+        decorations?.close()
+        decorations = None
+        if (ended) return
+        ended = true
+        var failure: Throwable? = None
+        for (placement in placements)
+            failure = cleanupFailure(failure) { placement.release() }
+        placements.clear()
+        throwFailure(failure)
+    }
+}
+
+internal fun InputRouter.path(scope: InputScope, boundary: InputScope = inputRoot): Array<
+    InputScope
+> {
+    val result = ArrayList<InputScope>()
+    var reached = false
+    var next: InputScope? = Some(scope)
+    while (true) {
+        val current = next ?: return if (reached) result.toArray() else []
+        if (current.closed || !current.accepts) return []
+        if (!reached) {
+            when (current.area) {
+                case Some(val area) -> {
+                    val placement = scene.find(area) ?: return []
+                    if (placement.geometry.toLocal(Point(0.0, 0.0)) == None) return []
+                }
+
+                case None -> {}
+            }
+            result.add(current)
+            if (current === boundary) reached = true
+        }
+        next = current.ancestor
+    }
+}
+
+internal fun InputRouter.hit(point: Point): Array<InputScope> {
+    var index = scene.placements.size
+    while (index > 0L) {
+        index -= 1L
+        val placement = scene.placements[index]
+        if (!placement.area.closed &&
+            !placement.area.ignoreSelf &&
+            placement.geometry.hitTest(point)
+        ) {
+            val result = path(placement.area.scope)
+            if (result.size > 0L) return result
+        }
+    }
+    return []
+}

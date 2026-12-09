@@ -1,0 +1,153 @@
+package scoop.tests.ui.layout
+
+import scoop.graphics.*
+import scoop.graphics.native.withSkiaCanvas
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.FrameSubmission
+import scoop.test.*
+import scoop.tests.graphics.readNativePixel
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.window.*
+
+private class PlaybackProbe {
+    val playing = state(false)
+    var native: Window? = None
+    var started = false
+    var sawLast = false
+    var frames = 0
+    var measures = 0
+    var lastMeasures = 0
+    var quietFrames = 0
+    var deadline: WindowDeadline? = None
+}
+
+@Test
+private class AnimatedImagesWindowTest {
+    @Test(useProcess = true)
+    fun nativeWindowPresentsChangedFramesAndReturnsToIdle() {
+        val probe = PlaybackProbe()
+        val seq = RasterSurface(1, 1)
+            .use { target ->
+                target
+                    .draw { c ->
+                        c
+                            .buildImageAtlas {
+                                add(2, 2) { tile -> tile.clear(Color(1.0, 0.0, 0.0)) }
+                                add(2, 2) { tile -> tile.clear(Color(0.0, 1.0, 0.0)) }
+                            }
+                    }
+                    .use { atlas ->
+                        FrameSequence
+                            .of(
+                                Array<ImageFrame>(2L) { i ->
+                                    ImageFrame(atlas[i], Duration.milliseconds(160L))
+                                }
+                            )
+                    }
+            }
+        seq
+            .use { clip ->
+                UiHost { host, active, event ->
+                    when (event) {
+                        case Resumed -> {
+                            val window = active
+                                .createWindow(windowAttributes { size = LogicalSize(100.0, 65.0) })
+                            probe.native = Some(window)
+                            val timer = window
+                                .createDeadline {
+                                    assertTrue(probe.sawLast)
+                                    if (probe.quietFrames == 0) {
+                                        probe.quietFrames = probe.frames
+                                        probe
+                                            .deadline!!
+                                            .schedule(
+                                                MonotonicTimeSource.now() +
+                                                    Duration.milliseconds(220L)
+                                            )
+                                    } else {
+                                        assertEquals(probe.quietFrames, probe.frames)
+                                        assertEquals(probe.lastMeasures, probe.measures)
+                                        window.requestDestroy()
+                                    }
+                                }
+                            probe.deadline = Some(timer)
+                            timer.schedule(MonotonicTimeSource.now() + Duration.seconds(8L))
+                            host.attach(window, { scope -> PlaybackRoot(scope, probe, clip) })
+                        }
+
+                        case Window(_, WindowEvent.Destroyed) -> active.requestExit()
+                        else -> {}
+                    }
+                }
+                    .use { host -> Application().run(host) }
+                assertTrue(probe.started && probe.sawLast && probe.quietFrames > 0)
+            }
+    }
+}
+
+private class PlaybackRoot(
+    scope: ComponentScope,
+    private val probe: PlaybackProbe,
+    private val clip: FrameSequence
+) : Component(scope) {
+    public override fun render(): View = element(
+        Unit,
+        { _, mount -> PlaybackPanel(mount, probe) },
+        [
+            animatedImageView(clip, Size(16.0, 16.0)) {
+                playing = this @PlaybackRoot.probe.playing.value
+            },
+            imageView(clip[0L].region, Size(16.0, 16.0))
+        ]
+    )
+}
+
+private class PlaybackPanel(scope: ComponentScope, private val probe: PlaybackProbe) :
+    Element<Unit>(scope) {
+    private var pixel = 0L
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        probe.measures += 1
+        for (i in 0L..<2L) {
+            context.measureChild(i, Constraints.tight(Size(16.0, 16.0)))
+            context.placeChild(i, Point(i.toDouble() * 20.0, 0.0))
+        }
+        return LayoutResult(LayoutMetrics(constraints.constrain(Size(40.0, 16.0))), Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        context.children()
+        context
+            .draw { paint ->
+                @Unsafe {
+                    paint
+                        .canvas
+                        .withSkiaCanvas { native ->
+                            @Unsafe {
+                                pixel = readNativePixel(native, 8.0, 8.0)
+                                assertEquals(255L, readNativePixel(native, 28.0, 8.0))
+                            }
+                        }
+                }
+            }
+        context
+            .onFrameComplete { frame ->
+                if (frame.submission == FrameSubmission.Accepted) {
+                    probe.frames += 1
+                    if (!probe.started) {
+                        assertEquals(255L, pixel)
+                        probe.started = true
+                        probe.playing.value = true
+                    } else if (!probe.sawLast && pixel == 65280L) {
+                        probe.sawLast = true
+                        probe.lastMeasures = probe.measures
+                        probe
+                            .deadline!!
+                            .schedule(MonotonicTimeSource.now() + Duration.milliseconds(360L))
+                    }
+                }
+            }
+    }
+}

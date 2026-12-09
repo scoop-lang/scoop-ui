@@ -1,0 +1,242 @@
+package scoop.tests.ui.variable
+
+import scoop.graphics.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.test.*
+import scoop.tests.surface.*
+import scoop.tests.window.sendNativeContactTimed
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.ThemeSource
+import scoop.ui.style.macos.macosTheme
+import scoop.window.*
+import scoop.window.native.*
+
+@Test
+private class VariableListTest {
+    @Test(useProcess = true)
+    fun `variable lists preserve reading keys and resolve explicit positions across data and geometry changes`() {
+        run(false)
+    }
+    @Test(useProcess = true)
+    fun `variable reading anchors survive inertia rebound prepend growth and explicit reveals`() {
+        run(true)
+    }
+    private fun run(motion: Boolean) {
+        val probe = VariableProbe(motion)
+        try {
+            UiHost { host, active, event -> probe.event(host, active, event) }.use {
+                host -> Application(
+                    applicationOptions { this.lastWindowPolicy = LastWindowPolicy.Exit }
+                ).run(host)
+            }
+            assertTrue(probe.finished)
+            assertEquals(1, probe.discarded)
+            assertFalse(probe.scroll.isAttached)
+            assertFalse(probe.handle.value.isAttached)
+            if (!motion)
+                assertTrue(probe.rows.size < 100L)
+            assertEquals(0, probe.alive)
+            assertTrue(probe.peak <= 16)
+            for (row in probe.rows) {
+                assertEquals(1, row.mounts)
+                assertEquals(1, row.unmounts)
+                assertEquals(1, row.disposed)
+            }
+            assertTrue(probe.view!!.restored())
+            assertTrue(probe.corrections > 0)
+            assertTrue(probe.userIntents > 0)
+            assertTrue(probe.readingRenders > 1)
+            assertEquals(None, probe.observed)
+            assertFalse(probe.image.isClosed)
+            val count = probe.intents.size
+            probe.scroll.scrollTo(Point(0.0, 0.0))
+            assertEquals(count, probe.intents.size)
+        } catch (error: Throwable) {
+            println(
+                f"variable motion=${motion}, phase=${probe.phase}, offset=${probe.scroll.offset.y}"
+            )
+            println(
+                f"saved offset=${probe.savedOffset.y}, current key=${probe.readingId()}, peak=${
+                    probe.peak
+                }"
+            )
+            throw error
+        } finally {
+            probe.frames?.close()
+            probe.view?.close()
+            probe.image.close()
+        }
+    }
+}
+
+internal class VariableProbe(val motion: Boolean = false) {
+    val scroll = ScrollState()
+    val theme = ThemeSource(macosTheme())
+    val handle = state(VirtualListHandle())
+    val anchor = state(VirtualListAnchor.KeepVisible)
+    val width = state(160.0)
+    val height = state(60.0)
+    val physics = state(ScrollPhysicsOptions(inertia = ScrollInertiaOptions(false)))
+    val show = state(true)
+    val rows = ArrayList<VariableRecord>()
+    var data: State<ItemSource>? = None
+    var ui: UiWindow? = None
+    var window: Window? = None
+    var scope: ComponentScope? = None
+    var view: ViewProbe? = None
+    var frames: FrameProbe? = None
+    var phase = 0
+    var ticket = 0
+    var committed = -1
+    var passes = 0
+    var presentedRevision = 0UL
+    var queued = 0
+    var received = 0
+    var animatedSteps = false
+    var alive = 0
+    var peak = 0
+    var waiting = false
+    var finished = false
+    var discardNext = false
+    var discarded = 0
+    var lateRequest = false
+    var two: VariableRecord? = None
+    var oldHandle: VirtualListHandle? = None
+    var savedOffset = Point(0.0, 0.0)
+    var savedTop = 0.0
+    var savedCorrections = 0
+    var savedUsers = 0
+    val image = Image.fromRgba(1, 1, [0.toByte(), 100.toByte(), 200.toByte(), 255.toByte()])
+    val intents = ArrayList<ScrollIntent>()
+    var corrections = 0
+    var userIntents = 0
+    var overrideRestore = false
+    var checkpoint: VirtualReadingAnchor? = None
+    var observed: VirtualReadingSnapshot? = None
+    var readingRenders = 0
+
+    fun event(host: UiHost, active: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                data = Some(state<ItemSource>(VariableSource(this)))
+                val native =
+                    active.createWindow(
+                        windowAttributes {
+                            this.title = "Scoop variable virtual list"
+                            this.size = LogicalSize(220.0, 140.0)
+                        }
+                    )
+                window = Some(native)
+                view = Some(observeWindow(native))
+                frames = Some(observeFrames(native))
+                ui = host.attach(native, { mount -> VariableScene(this, scope = mount) })
+                if (motion) {
+                    native.setWindowLevel(WindowLevel.AlwaysOnTop)
+                    native.requestFocus()
+                }
+                active.setControlFlow(
+                    ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(30L))
+                )
+            }
+            case Window(_, WindowEvent.Contact(_)) -> received += 1
+            case AboutToWait -> {
+                if (
+                    (motion || phase < 29) &&
+                        !finished &&
+                        !waiting &&
+                        committed ==
+                        ticket &&
+                        received ==
+                        queued &&
+                        presentedRevision ==
+                        scroll.requestRevision &&
+                        (!motion || window!!.isFocused) &&
+                        (animatedSteps || !frames!!.snapshot().required)
+                ) {
+                    waiting = true
+                    assertTrue(
+                        active.proxy().post {
+                            owner ->
+                            waiting = false
+                            if (
+                                committed ==
+                                    ticket &&
+                                    (animatedSteps || !frames!!.snapshot().required)
+                            )
+                                advanceVariable(this, owner)
+                        }
+                    )
+                }
+            }
+            case Window(_, WindowEvent.Destroyed) -> {
+                if (!motion)
+                    finished = phase == 29
+                active.requestExit()
+            }
+            case NewEvents(StartCause.Deadline) -> fail(
+                Some(
+                    f"variable list timeout phase=${this @VariableProbe.phase}, frames=${
+                        this @VariableProbe.passes
+                    }"
+                )
+            )
+            else -> {}
+        }
+    }
+    fun row(key: Long): VariableRecord {
+        var at = rows.size
+        while (at > 0L) {
+            at -= 1L
+            val row = rows[at]
+            if (row.key == key && row.unmounts == 0)
+                return row
+        }
+        throw IllegalStateException(Some("variable row is not mounted"))
+    }
+    fun changeSource(keys: Array<Long>) {
+        data!!.value = VariableSource(this, Some(keys))
+    }
+    fun next() {
+        phase += 1
+        ticket += 1
+        scope!!.requestFrame()
+    }
+    fun position(key: Long, alignment: ScrollAlignment) {
+        assertTrue(handle.value.scrollToItem(ViewKey.Number(key), alignment))
+        assertTrue(handle.value.isPending)
+        next()
+    }
+    fun assertTop(key: Long, top: Double) {
+        assertFalse(handle.value.isPending)
+        assertEquals(top, row(key).area!!.windowBounds!!.y)
+    }
+    fun readingId(): Long {
+        val reading = handle.value.reading ?: return -1L
+        val value = reading.anchor ?: return -1L
+        return when (value.key) {
+            case Number(val id) -> id
+            else -> -1L
+        }
+    }
+    fun fling(id: Long) {
+        queued += 4
+        @Unsafe
+        {
+            val lease = window!!.acquireNativeWindow()
+            try {
+                when (lease.handle) {
+                    case AppKit(_, val view) -> {
+                        sendNativeContactTimed(view, id, 0, 0, 50.0, 60.0, id * 1000L)
+                        sendNativeContactTimed(view, id, 0, 1, 50.0, 45.0, id * 1000L + 20L)
+                        sendNativeContactTimed(view, id, 0, 1, 50.0, 30.0, id * 1000L + 40L)
+                        sendNativeContactTimed(view, id, 0, 2, 50.0, 30.0, id * 1000L + 40L)
+                    }
+                }
+            } finally {
+                lease.close()
+            }
+        }
+    }
+}

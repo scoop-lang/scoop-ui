@@ -1,0 +1,360 @@
+package scoop.ui.markdown
+
+import scoop.collections.*
+import scoop.graphics.*
+import scoop.graphics.text.TextPosition
+import scoop.markdown.*
+import scoop.math.max
+import scoop.math.min
+import scoop.ui.*
+
+private class MdPreviewMeasurePass(
+    val host: MarkdownPreviewHost,
+    val context: MeasureContext,
+    val model: MarkdownParsedDocument,
+    val presentation: MdRichPresentation?,
+    val width: Double
+) {
+    val measured = HashMap<Long, MdPreviewMeasuredRow>()
+    val keys = HashSet<MdDisplayKey>()
+    var reused = 0L
+    fun row(index: Long): MdPreviewMeasuredRow {
+        when (measured[index]) {
+            case Some(val value) -> return value;
+            case None -> Unit
+        }
+        val row = mdFrameRow(model, presentation, index)
+        val cache = host.caches[row.key] ?: MdPreviewRowCache()
+        host.caches[row.key] = cache
+        val resource = cache.measure(host, context, model, row, width)
+        val value = MdPreviewMeasuredRow(index, row, resource)
+        measured[index] = value
+        keys.add(row.key)
+        host.heights = host.heights.record(index, resource.height)
+        host.visibleHeights = host.visibleHeights.record(index, resource.height)
+        host.foldedHeights = host.heights
+        host.maximumWidth = max(host.maximumWidth, resource.width)
+        if (cache.reused) reused += 1L
+        return value
+    }
+
+    fun adjustment(): ScrollAdjustment? {
+        if (host.visibleHeights.visibleCount == 0L) return None
+        when (alignment()) {
+            case Some(val value) -> return Some(value)
+            case None -> Unit
+        }
+        val anchor = host.anchor ?: return None
+        if (anchor.request !=
+            host.scroll.requestRevision ||
+            (presentation?.changes?.snapshot?.revision ?: model.snapshot.revision) !=
+            host.editor.snapshot.revision
+        )
+            return None
+        val previous = mdFrameRowForKey(model, presentation, anchor.key)
+        val kept = when (previous) {
+            case Some(val index) ->
+                if (host.visibleHeights.extent(index) > 0.0) Some(index) else None
+            case None -> None
+        }
+        val index = mdVisibleIndex(
+            host.visibleHeights,
+            kept ?: mdFrameRowAt(model, presentation, anchor.source.position, anchor.source.bias)
+        )
+        val measured = row(index)
+        val local = when (kept) {
+            case Some(_) -> {
+                if (anchor.cell < measured.resource.cells.size) {
+                    val cell = measured.resource.cells[anchor.cell]
+                    val position = cell.text.display.toDisplay(anchor.text)
+                    val caret = cell.text.layout.caret(position)
+                    cell.origin.y + (caret?.y ?: 0.0)
+                } else
+                    0.0
+            }
+
+            case None -> {
+                val cellIndex = mdFrameColumn(
+                    model,
+                    presentation,
+                    index,
+                    anchor.source.position,
+                    anchor.source.bias
+                )
+                if (cellIndex < measured.resource.cells.size) {
+                    val cell = measured.resource.cells[cellIndex]
+                    val text = measured.row.cells[cellIndex]
+                    val position = cell
+                        .text
+                        .display
+                        .toDisplay(
+                            TextPosition(
+                                text
+                                    .textAt(
+                                        mdFrameCellPosition(
+                                            model,
+                                            presentation,
+                                            index,
+                                            cellIndex,
+                                            anchor.source.position,
+                                            anchor.source.bias
+                                        )
+                                            .byteOffset,
+                                        anchor.source.bias
+                                    )
+                            )
+                        )
+                    cell.origin.y + (cell.text.layout.caret(position)?.y ?: 0.0)
+                } else
+                    0.0
+            }
+        }
+        return Some(
+            ScrollAdjustment(
+                anchor.request,
+                Point(
+                    host.scroll.offset.x,
+                    max(
+                        0.0,
+                        host.options.padding +
+                            host.visibleHeights.prefix(index) +
+                            local +
+                            anchor.delta
+                    )
+                )
+            )
+        )
+    }
+
+    private fun alignment(): ScrollAdjustment? {
+        val value = host.alignment ?: return None
+        if (value.request !=
+            host.scroll.requestRevision ||
+            (presentation?.changes?.snapshot?.revision ?: model.snapshot.revision) !=
+            host.editor.snapshot.revision
+        )
+            return None
+        val anchor = value.anchor
+        val index = mdVisibleIndex(
+            host.visibleHeights,
+            mdFrameRowAt(model, presentation, anchor.source.position, anchor.source.bias)
+        )
+        val measured = row(index)
+        val cellIndex = mdFrameColumn(
+            model,
+            presentation,
+            index,
+            anchor.source.position,
+            anchor.source.bias
+        )
+        if (cellIndex >= measured.resource.cells.size) return None
+        val cell = measured.resource.cells[cellIndex]
+        val text = measured.row.cells[cellIndex]
+        val position = cell
+            .text
+            .display
+            .toDisplay(
+                TextPosition(
+                    text
+                        .textAt(
+                            mdFrameCellPosition(
+                                model,
+                                presentation,
+                                index,
+                                cellIndex,
+                                anchor.source.position,
+                                anchor.source.bias
+                            )
+                                .byteOffset,
+                            anchor.source.bias
+                        )
+                )
+            )
+        val caret = cell.text.layout.caret(position) ?: return None
+        return Some(
+            ScrollAdjustment(
+                value.request,
+                Point(
+                    host.scroll.offset.x,
+                    max(
+                        0.0,
+                        host.options.padding +
+                            host.visibleHeights.prefix(index) +
+                            cell.origin.y +
+                            caret.y +
+                            anchor.fraction *
+                            caret.height
+                    )
+                )
+            )
+        )
+    }
+
+    fun close() {
+        for (entry in measured)
+            entry.value.resource.release()
+    }
+}
+
+internal fun mdMeasurePreview(
+    host: MarkdownPreviewHost,
+    context: MeasureContext,
+    constraints: Constraints
+): MarkdownPreviewMeasurement {
+    val outer = constraints
+        .constrain(Size(constraints.maxWidth ?: 640.0, constraints.maxHeight ?: 480.0))
+    val body = host.scrollbars.viewport(outer, context.layoutDirection)
+    val size = Size(body.width, body.height)
+    val padding = host.options.padding
+    val gutter = mdFoldGutter(mdActiveFolds(host.folding))
+    val available = max(0.0, size.width - padding * 2.0 - gutter)
+    val width = when (host.options.maximumContentWidth) {
+        case Some(val limit) -> min(available, limit)
+        case None -> available
+    }
+    val contentX = when (host.options.maximumContentWidth) {
+        case Some(_) -> max(padding + gutter, (size.width - width) * 0.5)
+        case None -> padding + gutter
+    }
+    val contentInset = contentX - padding - gutter
+    val presentation = host.presentation
+    val model = mdPresentationModel(presentation, host.controller.latest)
+    val estimate = mdPreviewEstimate(host.style, host.options)
+    mdSyncPreviewHeights(host, model, presentation)
+    val widthChanged = host.layoutWidth != width || host.fontRevision != host.fonts.revision
+    if (widthChanged) {
+        host.layoutWidth = width
+        host.fontRevision = host.fonts.revision
+        host.heights = mdHeightRun(
+            presentation?.count ?: (model?.display?.rows?.size ?: 0L),
+            estimate
+        )
+        host.maximumWidth = 0.0
+    }
+    mdSyncPreviewFolds(host, model, presentation)
+    val active = model ?:
+        return MarkdownPreviewMeasurement(
+            LayoutMetrics(outer),
+            None,
+            None,
+            host.visibleHeights,
+            [],
+            host.viewport.layout(size, size),
+            host.scroll.requestRevision,
+            padding,
+            0L,
+            visibleMatches = (host.editorMount?.props?.search ?: None)?.visibleMatches ?: None,
+            folds = host.folded,
+            gutter = gutter,
+            contentBounds = Rect(contentX, padding, width, host.visibleHeights.total)
+        )
+    val pass = MdPreviewMeasurePass(host, context, active, presentation, width)
+    try {
+        when (presentation) {
+            case Some(val local) ->
+                if (local.rowIndex >= 0L && host.visibleHeights.extent(local.rowIndex) > 0.0)
+                    pass.row(local.rowIndex)
+            case None -> Unit
+        }
+        when (host.revealTarget) {
+            case Some(val position) ->
+                if ((presentation?.changes?.snapshot?.revision ?: active.snapshot.revision) ==
+                    host.editor.snapshot.revision
+                ) {
+                    val index = mdFrameRowAt(active, presentation, position)
+                    if (host.visibleHeights.extent(index) > 0.0) pass.row(index)
+                }
+            case None -> Unit
+        }
+        var adjustment = pass.adjustment()
+        var scroll = host
+            .viewport
+            .layout(
+                size,
+                Size(
+                    if (host.options.wrapLongLines && host.options.wrapProse)
+                        size.width
+                    else
+                        max(size.width, host.maximumWidth + padding * 2.0 + gutter + contentInset),
+                    max(size.height, host.visibleHeights.total + padding * 2.0)
+                ),
+                adjustment
+            )
+        while (true) {
+            val before = pass.measured.size
+            val offset = scroll.snapshot.offset
+            var index = host
+                .visibleHeights
+                .indexAt(max(0.0, offset.y - padding - host.options.overscan))
+            val bottom = offset.y + size.height + host.options.overscan
+            while (
+                index <
+                    mdFrameRowCount(active, presentation) &&
+                    host.visibleHeights.prefix(index) +
+                    padding <
+                    bottom
+            ) {
+                pass.row(index)
+                index = host.visibleHeights.nextVisible(index + 1L)
+            }
+            adjustment = pass.adjustment()
+            scroll = host
+                .viewport
+                .layout(
+                    size,
+                    Size(
+                        if (host.options.wrapLongLines && host.options.wrapProse)
+                            size.width
+                        else
+                            max(
+                                size.width,
+                                host.maximumWidth + padding * 2.0 + gutter + contentInset
+                            ),
+                        max(size.height, host.visibleHeights.total + padding * 2.0)
+                    ),
+                    adjustment
+                )
+            if (pass.measured.size == before) break
+        }
+        val rows = ArrayList<MdPreviewMeasuredRow>()
+        for (entry in pass.measured)
+            rows.add(entry.value)
+        val retired = ArrayList<MdDisplayKey>()
+        for (entry in host.caches)
+            if (!pass.keys.contains(entry.key)) retired.add(entry.key)
+        for (key in retired) {
+            host.caches[key]!!.close()
+            host.caches.remove(key)
+        }
+        return MarkdownPreviewMeasurement(
+            LayoutMetrics(outer),
+            model,
+            if ((presentation?.changes?.snapshot?.revision ?: active.snapshot.revision) ==
+                host.editor.snapshot.revision
+            )
+                Some(host.editor.selection)
+            else
+                None,
+            host.visibleHeights,
+            rows.toArray(),
+            scroll,
+            host.scroll.requestRevision,
+            padding,
+            pass.reused,
+            presentation = presentation,
+            inputRevision = host.editor.inputRevision,
+            marked = host.editor.markedRange,
+            searchResult = mdCurrentSearch(
+                host.searchResult,
+                presentation?.changes?.snapshot ?: active.snapshot
+            ),
+            visibleMatches = (host.editorMount?.props?.search ?: None)?.visibleMatches ?: None,
+            folds = host.folded,
+            gutter = gutter,
+            contentBounds = Rect(contentX, padding, width, host.visibleHeights.total)
+        )
+    } catch (failure: Throwable) {
+        pass.close()
+        throw failure
+    }
+}

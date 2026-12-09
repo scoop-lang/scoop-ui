@@ -1,0 +1,62 @@
+# scoop.surface
+
+窗口上的绘图、帧调度和输入区域层。SurfaceHost 将 graphics 目标接到已有 Application／Window，提供按需绘制、动画、精确命中、焦点、事件路由和原生文本输入。
+
+## 主要 API
+
+| 需求 | 入口 |
+| --- | --- |
+| 附着与生命周期 | `SurfaceHost`、`SurfaceWindow`、`SurfaceContent` |
+| 绘制与帧 | `FrameContext`、`FrameCompletion`、`requestFrame` |
+| 输入与焦点 | `InputScope`、`InputArea`、路由阶段、精确几何 |
+| 动画与快捷键 | `AnimationTimeline`、`Animatable`、`ShortcutScope` |
+| 文本与滚动 | IME 区域、caret、滚动与触点残量 |
+
+## 依赖与入门
+
+在应用的 `Cone.toml` 中声明直接使用的库：
+
+```toml
+[dependencies]
+"scoop:scoop.graphics" = "0.1.0"
+"scoop:scoop.window" = "0.1.0"
+"scoop:scoop.surface" = "0.1.0"
+```
+
+以下片段使用公开 API：
+
+```scoop
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.window.*
+
+fun main() {
+    SurfaceHost { host, active, event ->
+        when (event) {
+            case Resumed -> {
+                val window = active.createWindow(windowAttributes { title = "Surface" })
+                host.attach(window) { frame -> frame.canvas.clear(Color(0.2, 0.4, 0.8)) }
+            }
+
+            case Window(_, WindowEvent.CloseRequested) -> active.requestExit()
+            else -> {}
+        }
+    }
+        .use { host -> Application().run(host) }
+}
+```
+
+## 使用约定
+
+SurfaceHost 在运行中的 Application owner 上附着窗口。接管的 SurfaceContent 在 renderer 和 native lease 之前关闭；关闭 Surface 不把业务窗口的所有权转移给调用方之外的对象。
+
+没有帧需求时停止请求，不建立固定刷新循环。绘制、输入区域放置、命中和 caret 共享成功帧的几何；失败或丢弃的帧不发布新的输入坐标。
+
+InputScope 处理传播、默认动作、焦点和接触归属，识别策略由上层控件决定。文本仅由原生 TextInputBatch 更新，不能同时从逻辑按键再插入一份。窗口、GPU 和借用 display 依次完成收尾。
+
+## 示例与参考
+
+- [绘图、拖动与 IME 示例](examples/basics/README.md)
+- [Surface 规范](../../../docs/specs/SCOOP-SURFACE-SPEC.md)
+- [帧调度规范](../../../docs/specs/SCOOP-SURFACE-FRAME-SPEC.md)
+- [声明式 UI](../scoop.ui/README.md)

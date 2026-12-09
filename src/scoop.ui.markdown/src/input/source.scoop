@@ -1,0 +1,221 @@
+package scoop.ui.markdown
+
+import scoop.markdown.*
+import scoop.window.*
+
+private struct MdSourceFragment(val range: MarkdownRange, val input: TextInputState)
+
+private fun mdSourceFragment(
+    editor: MarkdownEditorState,
+    context: Long,
+    revision: Long,
+    region: MarkdownSourceRegion?,
+    initial: Boolean = false
+): MdSourceFragment {
+    editor.storage.checkMutation()
+    if (context < 0L || context > 1152921504606846975L)
+        throw IllegalArgumentException(Some("Invalid Markdown input context size"))
+    if (editor.isComposing && !initial)
+        throw IllegalStateException(
+            Some("Accept the active Markdown composition before relocating input")
+        )
+    val snapshot = editor.snapshot
+    val limit = mdSourceLimit(editor, region)
+    val selected = mdSourceSelection(limit, editor.selection)
+    val range = selected.range
+    val first = if (range.start - limit.start > context) range.start - context else limit.start
+    val last = range.end + (if (limit.end - range.end > context) context else limit.end - range.end)
+    val start = mdResetPosition(snapshot, MarkdownPosition(first)).byteOffset
+    val end = mdResetPosition(snapshot, MarkdownPosition(last)).byteOffset
+    val input = TextInputState(
+        snapshot.read(MarkdownRange(start, end)),
+        Utf8Selection(selected.anchor.byteOffset - start, selected.cursor.byteOffset - start),
+        revision = revision
+    )
+    return MdSourceFragment(MarkdownRange(start, end), input)
+}
+
+/** One source-coordinate native fragment; the mounted host owns the actual input connection. */
+public class MarkdownSourceInput public constructor(
+    /** Borrowed editor whose source and history receive native input batches. */
+    public val editor: MarkdownEditorState,
+    /** Desired UTF-8 context on each side of the native selection. */
+    public val contextBytes: Long = 4096L,
+    /** Optional live source interval; None makes the complete document available. */
+    public val region: MarkdownSourceRegion? = None
+) : Closeable {
+    internal val compositionOwner = MdCompositionOwner { cancelForState() }
+    private var fragment = mdSourceFragment(editor, contextBytes, 0L, region, true)
+    private var sourceRevision = editor.snapshot.revision
+    private var observedInput = editor.inputRevision
+    private var closed = false
+
+    private fun checkRead() {
+        editor.snapshot
+        if (closed) throw IllegalStateException(Some("Markdown input fragment is closed"))
+    }
+
+    /** Original-source byte interval represented by the current native context. */
+    public val sourceRange: MarkdownRange
+        get() {
+            checkRead();
+            return fragment.range
+        }
+    /** Source revision from which this native input context was prepared. */
+    public val documentRevision: Long
+        get() {
+            checkRead();
+            return sourceRevision
+        }
+    /** Current native text context and input revision, independent of screen geometry. */
+    public val inputState: TextInputState
+        get() {
+            checkRead();
+            return fragment.input
+        }
+
+    /** Returns the current native text state with the supplied logical caret geometry. */
+    public fun snapshot(caret: LogicalRect): TextInputState {
+        checkRead()
+        val input = fragment.input
+        return TextInputState(
+            input.surroundingText,
+            input.selection,
+            input.markedRange,
+            caret,
+            input.revision
+        )
+    }
+
+    private fun checkOwner() {
+        when (editor.composition) {
+            case Some(val active) ->
+                if (active.owner !== compositionOwner)
+                    throw IllegalStateException(
+                        Some("Another Markdown input fragment owns the composition")
+                    )
+            case None -> Unit
+        }
+    }
+
+    private fun shouldRecenter(): Boolean {
+        val limit = mdSourceLimit(editor, region)
+        val selected = mdSourceSelection(limit, editor.selection).range
+        val range = fragment.range
+        val margin = contextBytes / 4L
+        return range.byteLength >
+            selected.byteLength +
+            contextBytes *
+            4L ||
+            selected.start <
+            range.start ||
+            selected.end >
+            range.end ||
+            (range.start > limit.start && selected.start - range.start < margin) ||
+            (range.end < limit.end && range.end - selected.end < margin)
+    }
+
+    /** True means the native connection must retire before the new source mapping is used. */
+    public fun synchronize(force: Boolean = false): Boolean {
+        checkRead()
+        editor.storage.checkMutation()
+        checkOwner()
+        if (editor.isComposing) return false
+        val relocate = force || shouldRecenter() || editor.snapshot.revision != sourceRevision
+        if (!relocate && observedInput == editor.inputRevision) return false
+        val revision = fragment.input.revision
+        if (revision == 9223372036854775807L)
+            throw IllegalArgumentException(Some("Markdown input revision overflow"))
+        if (relocate)
+            fragment = mdSourceFragment(editor, contextBytes, revision + 1L, region)
+        else {
+            val selected = mdSourceSelection(mdSourceLimit(editor, region), editor.selection)
+            fragment = MdSourceFragment(
+                fragment.range,
+                TextInputState(
+                    fragment.input.surroundingText,
+                    Utf8Selection(
+                        selected.anchor.byteOffset - fragment.range.start,
+                        selected.cursor.byteOffset - fragment.range.start
+                    ),
+                    revision = revision + 1L
+                )
+            )
+        }
+        sourceRevision = editor.snapshot.revision
+        observedInput = editor.inputRevision
+        return relocate
+    }
+
+    internal fun prepare(batch: TextInputBatch): MdInputPublication? {
+        checkRead()
+        editor.checkEdit()
+        checkOwner()
+        when (region) {
+            case Some(val value) -> {
+                val limit = value.range ?:
+                    throw IllegalStateException(
+                        Some("Markdown source region is no longer active")
+                    )
+                if (editor.selection.range.start <
+                    limit.start ||
+                    editor.selection.range.end >
+                    limit.end
+                )
+                    throw IllegalStateException(
+                        Some("Markdown source selection is outside its region")
+                    )
+            }
+
+            case None -> Unit
+        }
+        if (sourceRevision != editor.snapshot.revision || observedInput != editor.inputRevision)
+            throw IllegalStateException(Some("Markdown input fragment needs synchronization"))
+        return mdPrepareSourceInput(this, fragment.input, batch)
+    }
+
+    /** Validates and applies the complete native batch through one shared source publication. */
+    public fun apply(batch: TextInputBatch): Boolean {
+        val prepared = prepare(batch) ?: return false
+        return publish(prepared)
+    }
+
+    internal fun publish(prepared: MdInputPublication): Boolean {
+        try {
+            return editor.publishInput(prepared)
+        } finally {
+            if (prepared.published) {
+                fragment = MdSourceFragment(
+                    MarkdownRange(
+                        fragment.range.start,
+                        fragment.range.start + prepared.current.surroundingText.byteLength
+                    ),
+                    prepared.current
+                )
+                sourceRevision = editor.snapshot.revision
+                observedInput = editor.inputRevision
+            }
+        }
+    }
+
+    internal fun cancelForState(): Boolean = apply(
+        TextInputBatch(
+            Some(fragment.input.revision),
+            [TextInputOperation.Preedit("", None, TextReplacement.CurrentSelection)]
+        )
+    )
+
+    /** Releases this input adapter's subscriptions and composition ownership, retaining the borrowed editor. */
+    public override fun close() {
+        if (closed) return
+        if (!editor.isClosed) {
+            editor.checkEdit()
+            when (editor.composition) {
+                case Some(val active) ->
+                    if (active.owner === compositionOwner) editor.acceptComposition()
+                case None -> Unit
+            }
+        }
+        closed = true
+    }
+}

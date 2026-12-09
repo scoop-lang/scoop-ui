@@ -1,0 +1,387 @@
+package scoop.ui.component
+
+import scoop.ui.*
+
+/**
+ * Application-owned tree state; bindings remain the only truth for controlled values.
+ *
+ * @throws IllegalArgumentException If an initial expansion or selection key is positional, or a single
+ *   selection contains more than one distinct key.
+ */
+public class TreeState<T> public constructor(
+    data: TreeData<T>,
+    columns: TreeColumns<T>? = None,
+    /** Current selection or the policy used to select items. */
+    public val selection: TreeSelectionMode = TreeSelectionMode.Single,
+    /** Rules for propagating checked state through the tree. */
+    public val checking: TreeChecking = TreeChecking.Off,
+    initialExpandedKeys: Array<ViewKey> = [],
+    initialSelectedKeys: Array<ViewKey> = [],
+    initialExpandAll: Boolean = false,
+    initialExpandParent: Boolean = true,
+    expanded: Binding<Array<ViewKey>>? = None,
+    selected: Binding<Array<ViewKey>>? = None,
+    initialQuery: TreeQuery<T> = TreeQuery<T>(),
+    query: Binding<TreeQuery<T>>? = None,
+    columnState: Binding<TreeColumnState<T>>? = None,
+    private val onExpand: (TreeKeyChange<T>) -> Unit = { _ -> },
+    private val onSelect: (TreeKeyChange<T>) -> Unit = { _ -> },
+    onCheck: (TreeCheckChange<T>) -> Unit = { _ -> },
+    onColumnsChange: (TreeColumnChange<T>) -> Unit = { _ -> },
+    loader: TreeLoader<T>? = None,
+    onLoad: (TreeLoadEvent<T>) -> Unit = { _ -> },
+    onLoadError: (TreeLoadError<T>) -> Unit = { _ -> }
+) : Closeable {
+    private val dataStore = state(data)
+    private val expansion = expanded ?:
+        state(
+            treeInitialExpansion(data, initialExpandedKeys, initialExpandAll, initialExpandParent)
+        )
+            .binding()
+    private val choice = selected ?:
+        state(treeSelectionKeys(initialSelectedKeys, selection)).binding()
+    private val queryInput = query ?: state(initialQuery).binding()
+    private val columnModel = TreeColumnModel(
+        columnState ?: state(TreeColumnState(columns)).binding(),
+        { dataStore.checkMutation() }, onColumnsChange
+    )
+    private val checks = TreeChecks(
+        checking,
+        { dataStore.value },
+        { dataStore.checkMutation() },
+        onCheck
+    )
+    private val loading = TreeLoading(
+        loader, { dataStore.value }, { next -> replaceData(next) },
+        { dataStore.checkMutation() }, onLoad, onLoadError
+    )
+    private val range = TreeRangeSelection()
+    private var expandedMemo: TreeKeySnapshot? = None
+    private var selectedMemo: TreeKeySnapshot? = None
+    private var orderMemo: TreeOrder<T>? = None
+    private var matchMemo: TreeMatches<T>? = None
+    private var projectionMemo: TreeProjectionCache<T>? = None
+
+    init {
+        treeUniqueKeys(expansion.value)
+        treeSelectionKeys(choice.value, selection)
+    }
+
+    /** Data displayed by this component. */
+    public val data: TreeData<T> get() = dataStore.value
+    /** Keys of the currently expanded tree items. */
+    public val expandedKeys: Array<ViewKey> get() = expandedSnapshot().unique
+    /** Keys of the currently selected items. */
+    public val selectedKeys: Array<ViewKey> get() = selectedSnapshot().unique
+    /** Current search or filter query. */
+    public val query: TreeQuery<T> get() = queryInput.value
+    /** Shared column visibility and width state. */
+    public val columnState: TreeColumnState<T> get() = columnModel.value
+    /** Columns in their display order. */
+    public val columns: TreeColumns<T>? get() = columnState.columns
+    /** Columns currently included in the table. */
+    public val visibleColumns: Array<TreeColumn<T>> get() = columnState.visibleColumns
+    /** Current table sort order. */
+    public val sort: TableSort? get() = columnState.sorting
+    /** Keys of the currently checked items. */
+    public val checkedKeys: Array<ViewKey> get() = checks.value.checkedKeys
+    /** Keys of partially checked tree items. */
+    public val halfCheckedKeys: Array<ViewKey> get() = checks.value.halfCheckedKeys
+    /** Checked value associated with this tree item. */
+    public val checkValue: TreeCheckValue get() = checks.value
+    /** Callback that loads an item's children. */
+    public val loader: TreeLoader<T>? get() = loading.loader
+    /** Keys of tree items whose children are being loaded. */
+    public val loadingKeys: Array<ViewKey> get() = loading.loadingKeys
+    /** Keys of tree items whose children have been loaded. */
+    public val loadedKeys: Array<ViewKey> get() = data.loadedKeys
+    /** Reports the current child loading status for a tree item. */
+    public fun loadStatus(key: ViewKey): TreeLoadStatus = loading.status(key)
+    /** Replaces the tree's child loader. */
+    public fun setLoader(value: TreeLoader<T>?) {
+        loading.setLoader(value)
+        synchronizeLoading()
+    }
+    /** Requests loading the children of the specified tree item. */
+    public fun loadChildren(key: ViewKey): Boolean = loading.start(key, false)
+    /** Retries loading the children of a tree item after a failed load. */
+    public fun retryLoad(key: ViewKey): Boolean = loading.start(key, true)
+    /** Cancels the pending child load for the specified tree item. */
+    public fun cancelLoad(key: ViewKey): Boolean = loading.cancel(key)
+    /** Releases this resource. Repeated calls after release have no effect. */
+    public override fun close() {
+        loading.close()
+    }
+    internal fun synchronizeLoading(interactive: Boolean = false) {
+        loading.synchronize(expandedKeys, interactive)
+    }
+    /** Resolves a permitted tree drop destination, or None if the drop is not allowed. */
+    public fun dropTarget(
+        source: ViewKey,
+        target: ViewKey,
+        position: TreeDropPosition
+    ): TreeDrop<T>? = treeDrop(data, source, target, position, sort != None)
+
+    /** Replaces loaded data without pruning application-owned expansion, selection or check keys. */
+    public fun replaceData(value: TreeData<T>) {
+        dataStore.checkMutation()
+        if (dataStore.value !== value) {
+            loading.reconcile(value)
+            dataStore.value = value
+        }
+    }
+    /** Returns the path from a tree root to the named item. */
+    public fun pathTo(key: ViewKey): Array<ViewKey>? = data.pathTo(key)
+    /** Reports whether the specified tree item is expanded. */
+    public fun isExpanded(key: ViewKey): Boolean = expandedSnapshot().lookup.contains(key)
+    /** Reports whether the specified item is selected. */
+    public fun isSelected(key: ViewKey): Boolean = selectedSnapshot().lookup.contains(key)
+    /** Reports whether a tree item is checked, unchecked, or partially checked. */
+    public fun checkState(key: ViewKey): CheckState = checks.state(key)
+    /** Replaces the current search or table query. */
+    public fun setQuery(value: TreeQuery<T>): Boolean {
+        dataStore.checkMutation()
+        if (queryInput.value !== value) queryInput.value = value
+        return queryInput.value === value
+    }
+
+    /** Restores expansion keys, optionally adding known ancestors for this update only. */
+    public fun setExpanded(
+        keys: Array<ViewKey>,
+        expandAncestors: Boolean = false,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean {
+        dataStore.checkMutation()
+        return writeExpansion(treeExpandedAncestors(data, keys, expandAncestors), None, origin)
+    }
+
+    /** Changes an enabled branch and reports whether the controlled binding accepted its state. */
+    public fun setExpanded(
+        key: ViewKey,
+        expanded: Boolean,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean {
+        dataStore.checkMutation()
+        val node = data.node(key) ?: return false
+        if (!node.enabled || !node.expandable) return false
+        if (isExpanded(key) == expanded) return true
+        val next = treeChangedKey(expandedKeys, key, expanded)
+        writeExpansion(next, Some(key), origin)
+        return isExpanded(key) == expanded
+    }
+    /** Changes whether the specified item is selected. */
+    public fun setSelected(
+        keys: Array<ViewKey>,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean {
+        dataStore.checkMutation()
+        val result = writeSelection(keys, None, origin)
+        range.reset()
+        return result
+    }
+    /** Applies a selection gesture in projected row order; focus is only a fallback range anchor. */
+    public fun select(
+        key: ViewKey,
+        action: TreeSelectionAction = TreeSelectionAction.Replace,
+        focused: ViewKey? = None,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean {
+        dataStore.checkMutation()
+        val node = data.node(key) ?: return false
+        if (selection == TreeSelectionMode.None || !node.canSelect) return false
+        if ((action == TreeSelectionAction.Range || action == TreeSelectionAction.AddRange) &&
+            projection.indexOfKey(key) ==
+            None
+        )
+            return false
+        val current = selectedKeys
+        val plan = range
+            .plan(
+                projection, current, key,
+                if (selection == TreeSelectionMode.Single && action != TreeSelectionAction.Toggle)
+                    TreeSelectionAction.Replace
+                else
+                    action,
+                focused,
+                selection
+            )
+        val accepted = writeSelection(plan.keys, Some(key), origin)
+        if (accepted) range.accept(plan, selectedKeys)
+        return accepted
+    }
+    /** Changes the checked state of the specified tree item. */
+    public fun setChecked(
+        key: ViewKey,
+        value: Boolean,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean = checks.set(key, value, origin)
+    /** Restores cascade intents. Use setChecks for independent checked and mixed values. */
+    public fun setCheckedKeys(
+        keys: Array<ViewKey>,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean = checks.replaceCascade(keys, origin)
+    /** Replaces the complete independent check value; cascade mode derives mixed ancestors itself. */
+    public fun setChecks(
+        value: TreeCheckValue,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean = checks.replaceIndependent(value, origin)
+
+    /** Atomically replaces column definitions and retains valid state by id; None restores implicit columns. */
+    public fun replaceColumns(
+        columns: TreeColumns<T>?,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean = columnModel.replace(columns, origin)
+    /** Changes whether the named column is displayed. */
+    public fun setColumnVisible(
+        id: String,
+        visible: Boolean,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean = columnModel.show(id, visible, origin)
+    /** Constrains a logical width to the column's bounds; a controlled binding may reject it. */
+    public fun resizeColumn(
+        id: String,
+        width: Double,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean = columnModel.resize(id, Some(width), origin)
+    /** Removes the width override for the named column. */
+    public fun resetColumnWidth(
+        id: String,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean = columnModel.resize(id, None, origin)
+    /** Replaces the table's current sort keys. */
+    public fun setSort(
+        value: TableSort?,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean = columnModel.sort(value, origin)
+    /** Advances the named column to its next sort direction. */
+    public fun toggleSort(
+        id: String,
+        origin: TreeChangeOrigin = TreeChangeOrigin.Programmatic
+    ): Boolean = columnModel.toggleSort(id, origin)
+
+    /** Memoized visible rows. Selection, checking, visibility and width changes preserve this snapshot. */
+    public val projection: TreeProjection<T>
+        get() {
+            val current = data
+            val expansion = expandedSnapshot()
+            val columnState = this.columnState
+            val definition = columnState.columns
+            var order = orderMemo
+            val sameOrder = when (order) {
+                case Some(val old) -> {
+                    val sameDefinition = when ((old.definition, definition)) {
+                        case(Some(val a), Some(val b)) -> a === b
+                        case(None, None) -> true
+                        else -> false
+                    }
+                    old.data === current && sameDefinition && old.sorting == columnState.sorting
+                }
+
+                case None -> false
+            }
+            if (!sameOrder) {
+                order = Some(TreeOrder(current, definition, columnState.sorting))
+                orderMemo = order
+            }
+            val query = this.query
+            var matches = matchMemo
+            val sameMatches = when (matches) {
+                case Some(val old) -> old.data === current && old.query === query
+                case None -> false
+            }
+            if (!sameMatches) {
+                matches = Some(TreeMatches(current, query))
+                matchMemo = matches
+            }
+            when (projectionMemo) {
+                case Some(val previous) ->
+                    if (previous.order ===
+                        order!! &&
+                        previous.matches ===
+                        matches!! &&
+                        previous.expanded ===
+                        expansion
+                    )
+                        return previous.projection
+                case None -> {}
+            }
+            val result = TreeProjectionCache(order!!, matches!!, expansion)
+            projectionMemo = Some(result)
+            return result.projection
+        }
+
+    private fun expandedSnapshot(): TreeKeySnapshot {
+        val keys = expansion.value
+        when (expandedMemo) {
+            case Some(val old) -> if (old.keys === keys) return old
+            case None -> {}
+        }
+        val result = TreeKeySnapshot(keys)
+        expandedMemo = Some(result)
+        return result
+    }
+    private fun selectedSnapshot(): TreeKeySnapshot {
+        val keys = choice.value
+        when (selectedMemo) {
+            case Some(val old) -> if (old.keys === keys) return old
+            case None -> {}
+        }
+        treeSelectionKeys(keys, selection)
+        val result = TreeKeySnapshot(keys)
+        selectedMemo = Some(result)
+        return result
+    }
+    private fun writeExpansion(
+        keys: Array<ViewKey>,
+        key: ViewKey?,
+        origin: TreeChangeOrigin
+    ): Boolean {
+        dataStore.checkMutation()
+        val before = expandedKeys
+        if (treeKeysEqual(before, keys)) {
+            synchronizeLoading()
+            return true
+        }
+        expansion.value = keys
+        val actual = expandedKeys
+        if (!treeKeysEqual(before, actual))
+            onExpand(TreeKeyChange(key, nodeAt(key), actual, origin))
+        synchronizeLoading()
+        return treeKeysEqual(actual, keys)
+    }
+    private fun writeSelection(
+        keys: Array<ViewKey>,
+        key: ViewKey?,
+        origin: TreeChangeOrigin
+    ): Boolean {
+        val next = treeSelectionKeys(keys, selection)
+        val before = selectedKeys
+        if (treeKeysEqual(before, next)) return true
+        choice.value = next
+        val actual = selectedKeys
+        if (!treeKeysEqual(before, actual))
+            onSelect(TreeKeyChange(key, nodeAt(key), actual, origin))
+        return treeKeysEqual(actual, next)
+    }
+    private fun nodeAt(key: ViewKey?): TreeNode<T>? = when (key) {
+        case Some(val value) -> data.node(value)
+        case None -> None
+    }
+}
+
+internal fun treeSelectionKeys(keys: Array<ViewKey>, mode: TreeSelectionMode): Array<ViewKey> {
+    val unique = treeUniqueKeys(keys)
+    requireComponent(
+        mode != TreeSelectionMode.Single || unique.size <= 1L,
+        "single tree selection accepts at most one key"
+    )
+    return unique
+}
+
+internal fun treeChangedKey(keys: Array<ViewKey>, key: ViewKey, included: Boolean): Array<ViewKey> {
+    val result = ArrayList<ViewKey>()
+    for (value in keys)
+        if (value != key) result.add(value)
+    if (included) result.add(key)
+    return result.toArray()
+}

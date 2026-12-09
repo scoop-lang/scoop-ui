@@ -1,0 +1,172 @@
+package scoop.ui
+
+import scoop.collections.*
+import scoop.graphics.*
+import scoop.graphics.native.*
+
+/** Immutable resolved appearance. Equality includes every input affecting the pixels. */
+public interface SharedImageKey : Equals<SharedImageKey>, Hash {}
+
+private struct SharedLookup(
+    val appearance: SharedImageKey,
+    val placement: RasterPlacement,
+    val variant: Long,
+    val count: Long
+) : Equals<SharedLookup>, Hash {
+    public override operator fun equals(other: SharedLookup): Boolean = appearance ==
+        other.appearance &&
+        placement ==
+        other.placement &&
+        variant ==
+        other.variant &&
+        count ==
+        other.count
+    public override fun hash(): Long = (
+        (
+            (appearance.hash() * 31L + placement.pixelWidth.toLong()) *
+                31L +
+                placement.pixelHeight.toLong()
+        ) *
+            31L +
+            placement.scale.toBits()
+    ) *
+        31L +
+        variant *
+        31L +
+        count
+}
+
+private enum SharedPixels : Closeable {
+    Single(Image), Sheet(ImageAtlas)
+    fun compatible(canvas: Canvas): Boolean = when (this) {
+        case Single(val image) -> canvas.isCompatible(image)
+        case Sheet(val atlas) -> canvas.isCompatible(atlas[0L])
+    }
+    fun draw(canvas: Canvas, bounds: Rect, index: Long) {
+        when (this) {
+            case Single(val image) -> canvas.drawImage(image, bounds, ImageSampling.Nearest)
+            case Sheet(val atlas) -> canvas.drawImage(atlas[index], bounds, ImageSampling.Nearest)
+        }
+    }
+    val bytes: Long
+        get() = when (this) {
+            case Single(val image) -> image.width.toLong() * image.height.toLong() * 4L
+            case Sheet(val atlas) -> atlas.pagePixelCount * 4L
+        }
+    public override fun close() {
+        when (this) {
+            case Single(val image) -> image.close();
+            case Sheet(val atlas) -> atlas.close()
+        }
+    }
+}
+
+private class SharedEntry(
+    val id: Long,
+    val key: SharedLookup,
+    val pixels: SharedPixels,
+    val bytes: Long
+)
+
+/** Host-owned pixel storage; repeated keys may have one entry per incompatible device. */
+internal class SharedImages(private val capacity: Long = 4194304L) : Closeable {
+    private val matches = HashMap<SharedLookup, ArrayList<SharedEntry>>()
+    private val recent = LinkedHashMap<Long, SharedEntry>()
+    private var serial = 0L
+    internal var residentBytes: Long = 0L
+
+    fun draw(
+        canvas: Canvas,
+        key: SharedImageKey,
+        bounds: Rect,
+        index: Long,
+        count: Long,
+        canCreate: (RasterPlacement) -> Boolean = { _ -> true },
+        paint: (Canvas, Long) -> Unit
+    ): Boolean {
+        requireUi(count > 0L && index >= 0L && index < count, "invalid shared image variant")
+        val place = canvas.rasterPlacement(bounds) ?: return false
+        val grouped = place.isGpu && count > 1L
+        val area = place.pixelWidth.toLong() * place.pixelHeight.toLong()
+        if (area > capacity / 4L / (if (grouped) count else 1L)) return false
+        val lookup = SharedLookup(key, place, if (grouped) -1L else index, count)
+        when (matches[lookup]) {
+            case Some(val entries) ->
+                for (entry in entries) {
+                    if (entry.pixels.compatible(canvas)) {
+                        recent.remove(entry.id)
+                        recent.put(entry.id, entry)
+                        entry.pixels.draw(canvas, bounds, index)
+                        return true
+                    }
+                }
+            case None -> {}
+        }
+        if (!canCreate(place)) return false
+        val render = { tile: Canvas, variant: Long ->
+            tile.scale(place.scale, place.scale)
+            tile.translate(-bounds.x, -bounds.y)
+            paint(tile, variant)
+        }
+        val pixels = if (grouped)
+            SharedPixels
+                .Sheet(
+                    canvas
+                        .buildImageAtlas {
+                            for (variant in 0L..<count)
+                                add(place.pixelWidth, place.pixelHeight) { tile ->
+                                    render(tile, variant)
+                                }
+                        }
+                )
+        else
+            SharedPixels
+                .Single(
+                    canvas
+                        .createSurface(place.pixelWidth, place.pixelHeight)
+                        .use { surface ->
+                            surface
+                                .draw { tile ->
+                                    tile.clear(Color.Transparent);
+                                    render(tile, index)
+                                }
+                            surface.snapshot()
+                        }
+                )
+        val bytes = pixels.bytes
+        if (bytes > capacity) {
+            pixels.close();
+            return false
+        }
+        while (residentBytes > capacity - bytes) {
+            val oldest = recent.values.iterator().next()!!
+            recent.remove(oldest.id)
+            val entries = matches[oldest.key]!!
+            for (i in 0L..<entries.size) {
+                if (entries[i] === oldest) {
+                    entries.removeAt(i);
+                    break
+                }
+            }
+            if (entries.size == 0L) matches.remove(oldest.key)
+            residentBytes -= oldest.bytes
+            oldest.pixels.close()
+        }
+        val entry = SharedEntry(serial, lookup, pixels, bytes)
+        serial += 1L
+        val entries = matches[lookup] ?: ArrayList<SharedEntry>()
+        entries.add(entry)
+        matches.put(lookup, entries)
+        recent.put(entry.id, entry)
+        residentBytes += bytes
+        pixels.draw(canvas, bounds, index)
+        return true
+    }
+    public override fun close() {
+        for (entry in recent.values)
+            entry.pixels.close()
+        matches.clear()
+        recent.clear()
+        residentBytes = 0L
+    }
+}

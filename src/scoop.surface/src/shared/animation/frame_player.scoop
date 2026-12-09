@@ -1,0 +1,194 @@
+package scoop.surface
+
+import scoop.graphics.FrameSequence
+import scoop.platform.time.MonotonicInstant
+import scoop.time.Duration
+
+/** Independent discrete playback of borrowed display frames on the owning timeline. */
+public class FramePlayer internal constructor(
+    private val timeline: AnimationTimeline,
+    private val sequence: FrameSequence,
+    private val group: AnimationGroup?
+) : AnimationSource, Closeable {
+    private var serial = 0L
+    private var playback = AnimationState.Idle
+    private var index = 0L
+    private var enabled = true
+    private var started: MonotonicInstant? = None
+    private var elapsed = Duration.ZERO
+    private var next: MonotonicInstant? = None
+    private var finish: MonotonicInstant? = None
+    private val total: Duration? = when (sequence.playCount) {
+        case Some(val count) -> Some(sequence.cycleDuration * count)
+        case None -> None
+    }
+    init {
+        sequence.frameCount
+    }
+    /**
+     * Change counter used to detect a new animation value.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public override val revision: Long
+        get() {
+            timeline.checkThread();
+            return serial
+        }
+    /**
+     * Zero-based index of the frame currently selected for playback.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val frameIndex: Long
+        get() {
+            timeline.checkThread();
+            observeAnimation(this);
+            return index
+        }
+    /**
+     * Shared state used to observe or control this component across renders.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val state: AnimationState
+        get() {
+            timeline.checkThread();
+            observeAnimation(this);
+            return playback
+        }
+    private val visible: Boolean get() = enabled && (group?.isFrameEnabled ?: true)
+    /**
+     * Whether this animation requests frames while active.
+     *
+     * @throws IllegalStateException If the animation or timeline is closed, or the caller is not its
+     *   owning thread.
+     */
+    public var isFrameEnabled: Boolean
+        get() {
+            timeline.checkThread();
+            return enabled
+        }
+        set(value) {
+            checkOpen()
+            if (value == enabled) return
+            enabled = value
+            if (visible) sample(timeline.now())
+            timeline.changed(false)
+        }
+
+    /**
+     * Starts or resumes frame-sequence playback.
+     *
+     * @throws IllegalStateException If the animation or timeline is closed, or the caller is not its
+     *   owning thread.
+     */
+    public fun play() {
+        checkOpen()
+        if (playback == AnimationState.Running) return
+        val now = timeline.now()
+        if (playback != AnimationState.Paused) {
+            elapsed = Duration.ZERO;
+            index = 0L
+        }
+        val first = sequence.sample(elapsed)
+        next = boundary(now, first.nextBoundaryIn)
+        finish = when (total) {
+            case Some(val d) -> boundary(now, Some(d - elapsed));
+            case None -> None
+        }
+        started = Some(now)
+        playback = AnimationState.Running
+        timeline.schedule(this)
+        changed()
+        timeline.changed(false)
+    }
+    /**
+     * Pauses playback at its current value or frame.
+     *
+     * @throws IllegalStateException If the animation or timeline is closed, or the caller is not its
+     *   owning thread.
+     */
+    public fun pause() {
+        checkOpen()
+        if (playback != AnimationState.Running) return
+        val now = timeline.now()
+        sample(now)
+        if (playback == AnimationState.Running) {
+            elapsed += now - started!!
+            stop(AnimationState.Paused)
+        }
+    }
+    /**
+     * Cancels the current pending request, edit, or drag.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public fun cancel() {
+        timeline.checkThread()
+        if (playback == AnimationState.Closed || playback == AnimationState.Cancelled) return
+        if (playback == AnimationState.Running) sample(timeline.now())
+        stop(AnimationState.Cancelled)
+    }
+    private fun stop(status: AnimationState) {
+        playback = status
+        started = None
+        next = None
+        finish = None
+        timeline.unschedule(this)
+        changed()
+        timeline.changed(false)
+    }
+    internal fun sample(time: MonotonicInstant) {
+        if (playback != AnimationState.Running) return
+        val value = sequence.sample(elapsed + (time - started!!))
+        val newFrame = value.index != index
+        index = value.index
+        if (value.finished) {
+            playback = AnimationState.Finished
+            timeline.unschedule(this)
+            started = None
+            next = None
+            finish = None
+        } else
+            next = boundary(time, value.nextBoundaryIn)
+        if (newFrame || value.finished) changed()
+    }
+    internal fun deadline(drawable: Boolean): MonotonicInstant? = if (drawable && visible)
+        next
+    else
+        finish
+    private fun changed() {
+        serial += 1L
+        if (visible) timeline.playerChanged()
+    }
+    private fun checkOpen() {
+        timeline.checkOpen()
+        if (playback == AnimationState.Closed)
+            throw IllegalStateException(Some("frame player is closed"))
+    }
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public override fun close() {
+        timeline.checkThread()
+        if (playback == AnimationState.Closed) return
+        playback = AnimationState.Closed
+        serial += 1L
+        timeline.detached(this)
+        group?.remove(this)
+        timeline.changed(false)
+    }
+}
+
+// A boundary beyond the last representable instant cannot become due on this clock.
+private fun boundary(now: MonotonicInstant, remaining: Duration?): MonotonicInstant? {
+    val distance = remaining ?: return None
+    try {
+        return Some(now + distance)
+    } catch (_: ArithmeticException) {
+        return None
+    }
+}

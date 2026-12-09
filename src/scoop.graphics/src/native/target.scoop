@@ -1,0 +1,136 @@
+package scoop.graphics.native
+
+import scoop.graphics.*
+
+/** A renderer-owned target. Canvas borrows end on every normal and exceptional callback exit. */
+public class RenderTarget internal constructor(
+    internal val resource: GraphicsResource,
+    /** Width of the backing image or surface in physical pixels. */
+    public val pixelWidth: Int,
+    /** Height of the backing image or surface in physical pixels. */
+    public val pixelHeight: Int,
+    /** Physical pixels per logical coordinate unit. */
+    public val scale: Double
+) : Closeable {
+    private var borrowed = false
+    /** Whether this graphics resource has been released. */
+    public val isClosed: Boolean get() = resource.isClosed
+    /**
+     * Borrows a canvas for block and returns its result; the canvas is no longer valid after block
+     * returns.
+     *
+     * @throws Throwable If block throws; the canvas borrow still ends before the failure propagates.
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     */
+    public fun <T> draw(block: (Canvas) -> T): T {
+        val pointer = available()
+        @Unsafe
+        {
+            val canvas = Canvas(ownedGraphics(targetCanvas(pointer, scale), "borrow canvas"))
+            borrowed = true
+            try {
+                return block(canvas)
+            } finally {
+                borrowed = false;
+                canvas.resource.close()
+            }
+        }
+    }
+    /**
+     * Submits recorded GPU work without waiting for completion.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If the graphics backend rejects the current device, canvas, or
+     *   render-target state.
+     */
+    public fun submit() {
+        @Unsafe
+        {
+            graphicsResult(targetSubmit(available(), false), "submit graphics target")
+        }
+    }
+    /** Ends use of this target; already recorded GPU work is safely submitted without presentation. */
+    public fun abort() {
+        submit()
+    }
+    /**
+     * Explicit readback is a synchronization point and returns straight RGBA8.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     * @throws IllegalArgumentException If the graphics backend rejects the current device, canvas, or
+     *   render-target state.
+     */
+    public fun readPixels(): Array<Byte> {
+        val pointer = available()
+        val result = MutableArray<Byte>(pixelBytes(pixelWidth, pixelHeight)) { _ -> 0.toByte() }
+        @Unsafe
+        {
+            result
+                .withDataPointer { bytes, _ ->
+                    @Unsafe
+                    {
+                        graphicsResult(targetRead(pointer, bytes), "read pixels")
+                    }
+                }
+        }
+        return result.toArray()
+    }
+    /**
+     * Returns an independent CPU-readable image; GPU targets perform explicit readback.
+     *
+     * @throws scoop.graphics.GraphicsException If the graphics backend cannot complete the operation.
+     */
+    public fun snapshot(): Image {
+        @Unsafe
+        {
+            return Image(ownedGraphics(targetSnapshot(available()), "snapshot image"))
+        }
+    }
+    internal fun compositeSnapshot(): Image {
+        @Unsafe
+        {
+            return Image(
+                ownedGraphics(targetCompositeSnapshot(available()), "snapshot compositing image")
+            )
+        }
+    }
+    internal fun <T> withExclusive(block: (Ptr<Unit>) -> T): T {
+        val pointer = available()
+        borrowed = true
+        try {
+            return block(pointer)
+        } finally {
+            borrowed = false
+        }
+    }
+    private fun available(): Ptr<Unit> {
+        val pointer = resource.get()
+        if (borrowed) throw IllegalStateException(Some("render target is borrowed"))
+        return pointer
+    }
+    /**
+     * Releases this graphics resource; existing independent owners keep their own resources.
+     *
+     * @throws IllegalStateException If the operation is requested in a state that does not permit it.
+     */
+    public override fun close() {
+        resource.checkThread()
+        if (borrowed) throw IllegalStateException(Some("cannot close a borrowed render target"))
+        resource.close()
+    }
+}
+
+@Extern(name = "scoop_graphics_target_canvas")
+private fun targetCanvas(target: Ptr<Unit>, scale: Double): Ptr<Unit>?
+
+@Extern(name = "scoop_graphics_target_submit")
+internal fun targetSubmit(target: Ptr<Unit>, wait: Boolean): Int
+
+@Extern(name = "scoop_graphics_target_read")
+private fun targetRead(target: Ptr<Unit>, bytes: Ptr<Byte>): Int
+
+@Extern(name = "scoop_graphics_target_snapshot")
+private fun targetSnapshot(target: Ptr<Unit>): Ptr<Unit>?
+
+@Extern(name = "scoop_graphics_target_composite_snapshot")
+private fun targetCompositeSnapshot(target: Ptr<Unit>): Ptr<Unit>?

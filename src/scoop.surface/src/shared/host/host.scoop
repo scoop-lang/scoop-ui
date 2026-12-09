@@ -1,0 +1,220 @@
+package scoop.surface
+
+import scoop.platform.concurrent.currentThreadId
+import scoop.window.*
+
+/** ApplicationHandler wrapper shared by Application.run and runWithAsyncio. */
+public class SurfaceHost public constructor(
+    private val onWindowError: (WindowId, Throwable) -> Unit = { _, error -> throw error },
+    private val handler: (SurfaceHost, ActiveApplication, ApplicationEvent) -> Unit
+) : ApplicationHandler, Closeable {
+    private val thread = currentThreadId()
+    private var closing = false
+    private var callbackDepth = 0
+    private var pendingRetirement = false
+    private var proxy: ApplicationProxy? = None
+    private var renderer: RendererHost? = None
+    private val windows = ArrayList<SurfaceWindow>()
+    /** Whether this resource has been closed. */
+    public val isClosed: Boolean get() = closing && windows.size == 0L
+    /**
+     * Whether the host has started closing its windows.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public val isClosing: Boolean
+        get() {
+            checkThread()
+            return closing
+        }
+    internal val callbackActive: Boolean get() = callbackDepth != 0
+    internal val acceptsShortcuts: Boolean get() = !closing
+    internal var shortcutAction: HostInputAction? = None
+
+    /** Attaches one painter to an open window without replacing its input view. */
+    public fun attach(window: Window, painter: (FrameContext) -> Unit): SurfaceWindow {
+        return attach(window, PainterContent(painter))
+    }
+
+    /**
+     * Takes ownership after the thread check, including on attachment failure.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public fun attach(window: Window, content: SurfaceContent): SurfaceWindow {
+        checkThread()
+        var target: WindowRenderer? = None
+        var attached: SurfaceWindow? = None
+        var sharedFailure = false
+        try {
+            if (closing ||
+                (window.state != WindowState.Open && window.state != WindowState.PendingConfigure)
+            )
+                throw IllegalStateException(Some("Surface host or window is not open"))
+            when (find(window.id)) {
+                case Some(_) -> throw IllegalStateException(Some("window is already attached"))
+                case None -> {}
+            }
+            val mailbox = proxy ?:
+                throw IllegalStateException(Some("attach requires a running Surface host"))
+            val device = when (renderer) {
+                case Some(val value) -> value
+
+                case None -> {
+                    sharedFailure = true
+                    val value = createRendererHost()
+                    sharedFailure = false
+                    renderer = Some(value)
+                    value
+                }
+            }
+            val created = device.create(window, mailbox)
+            target = Some(created)
+            val result = SurfaceWindow(this, window, content, created)
+            attached = Some(result)
+            windows.add(result)
+            result.initialize()
+            return result
+        } catch (error: Throwable) {
+            var failure: Throwable? = Some(error)
+            when (attached) {
+                case Some(val value) -> failure = cleanupFailure(failure) { value.rollbackAttach() }
+
+                case None -> {
+                    failure = cleanupFailure(failure) { content.close() }
+                    when (target) {
+                        case Some(val value) -> failure = cleanupFailure(failure) { value.close() }
+                        case None -> {}
+                    }
+                }
+            }
+            failure = cleanupFailure(failure) { releaseUnusedRenderer() }
+            if (sharedFailure) failure = cleanupFailure(failure) { close() }
+            throwFailure(failure)
+            throw error
+        }
+    }
+
+    /**
+     * Routes the event through this control's handlers.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        checkThread()
+        when (proxy) {
+            case None -> proxy = Some(application.proxy())
+            case Some(_) -> {}
+        }
+        callbackDepth += 1
+        var failure: Throwable? = None
+        try {
+            when (event) {
+                case Window(val id, val _event) -> {
+                    when (find(id)) {
+                        case Some(val window) -> window.event(_event);
+                        case None -> {}
+                    }
+                }
+
+                case AboutToWait -> {
+                    for (window in windows.toArray())
+                        window.refresh()
+                }
+
+                case Exiting -> close()
+                else -> {}
+            }
+            handler(this, application, event)
+        } catch (error: Throwable) {
+            failure = Some(error)
+        }
+        callbackDepth -= 1
+        when (failure) {
+            case Some(_) -> failure = cleanupFailure(failure) { close() }
+            case None -> {}
+        }
+        if (callbackDepth == 0 && pendingRetirement) {
+            pendingRetirement = false
+            for (window in windows.toArray())
+                failure = cleanupFailure(failure) { window.finishClosing() }
+            when (failure) {
+                case Some(_) -> failure = cleanupFailure(failure) { close() }
+                case None -> {}
+            }
+        }
+        throwFailure(failure)
+    }
+    internal fun requestRetirement() {
+        if (callbackActive) pendingRetirement = true
+    }
+    internal fun reportWindowError(id: WindowId, error: Throwable) {
+        if (closing) throw error
+        try {
+            onWindowError(id, error)
+        } catch (reported: Throwable) {
+            val failure: Throwable? = if (reported ===
+                error ||
+                (reported is ResourceUseException && reported.primaryFailure === error)
+            )
+                Some(reported)
+            else
+                Some(ResourceUseException(error, reported))
+            throwFailure(cleanupFailure(failure) { close() })
+        }
+    }
+    internal fun checkThread() {
+        if (thread != currentThreadId())
+            throw IllegalStateException(Some("Surface requires its owner thread"))
+    }
+    private fun find(id: WindowId): SurfaceWindow? {
+        for (window in windows)
+            if (window.nativeWindow.id == id) return Some(window)
+        return None
+    }
+    internal fun detached(window: SurfaceWindow) {
+        var index = 0L
+        while (index < windows.size) {
+            if (windows[index] === window) {
+                windows.removeAt(index);
+                break
+            }
+            index += 1L
+        }
+        releaseUnusedRenderer()
+    }
+    private fun releaseUnusedRenderer() {
+        if (windows.size != 0L) return
+        when (renderer) {
+            case Some(val value) -> {
+                renderer = None
+                try {
+                    value.close()
+                } catch (error: Throwable) {
+                    if (closing) throw error
+                    throwFailure(cleanupFailure(Some(error)) { close() })
+                }
+            }
+
+            case None -> {}
+        }
+    }
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the timeline or window's owning thread.
+     */
+    public override fun close() {
+        checkThread()
+        closing = true
+        var failure: Throwable? = None
+        when (shortcutAction) {
+            case Some(val action) -> failure = cleanupFailure(failure) { action.close() }
+            case None -> {}
+        }
+        for (window in windows.toArray())
+            failure = cleanupFailure(failure) { window.close() }
+        failure = cleanupFailure(failure) { releaseUnusedRenderer() }
+        throwFailure(failure)
+    }
+}

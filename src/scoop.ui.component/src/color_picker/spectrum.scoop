@@ -1,0 +1,277 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.ui.style.Theme
+import scoop.window.*
+import scoop.window.accessibility.*
+
+internal class ColorSpectrumProps(
+    val control: ColorPickerControl,
+    val theme: Theme,
+    val hsv: PickerHsv,
+    val color: Color
+)
+
+private class SpectrumDrag(val initial: Color) {
+    var expected = initial
+}
+
+internal class ColorSpectrum(private val props: Props<ColorSpectrumProps>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val area = scope
+        .createArea(focusable = true) { context, event ->
+            if (context.phase == RoutedPhase.Notification && scope.isMounted) {
+                when (event) {
+                    case FocusChanged(false) -> cancel(DragCancelReason.Explicit);
+                    else -> Unit
+                }
+                scope.requestFrame()
+            }
+        }
+    private val focus = scope.focusTarget(area, props.value.control.props.value.focus)
+    private val semantics = createComponentSemantics(scope, SemanticRole.Group)
+    private var geometry: Size? = None
+    private var gesture: SpectrumDrag? = None
+    private var drag: Drag? = None
+    init {
+        semantics?.bindFocus(Some(focus))
+        drag = Some(
+            scope
+                .drag(
+                    area,
+                    options(),
+                    { _ -> geometry != None && props.value.control.mutable },
+                    { event -> handle(event) }
+                )
+        )
+        scope
+            .resource {
+                area
+                    .scope
+                    .addDefaultAction { context, event ->
+                        when (event) {
+                            case Keyboard(val key) -> keyboard(context, key);
+                            else -> Unit
+                        }
+                    }
+            }
+    }
+    private fun options(): DragOptions = DragOptions(
+        DragAxis.Horizontal,
+        threshold = 0.0,
+        enabled = props.value.control.mutable
+    )
+    private fun handle(event: DragEvent) {
+        when (event) {
+            case Started(val sample) -> {
+                if (!focus.handle.requestFocus(FocusOrigin.Pointer)) {
+                    drag!!.cancel();
+                    return
+                }
+                gesture = Some(SpectrumDrag(props.value.control.props.value.state.value.value))
+                move(sample.position)
+            }
+
+            case Moved(val sample) -> move(sample.position)
+
+            case Ended(val sample) -> {
+                move(sample.position)
+                val active = gesture ?: return
+                gesture = None
+                if (active.initial != active.expected) props.value.control.commit()
+            }
+
+            case Cancelled(_, val reason) -> cancel(reason)
+        }
+    }
+    private fun move(point: Point) {
+        val active = gesture ?: return
+        val input = props.value
+        val model = input.control.props.value.state
+        if (!input.control.mutable || model.value.value != active.expected) {
+            cancel(
+                if (!input.control.mutable)
+                    DragCancelReason.Disabled
+                else
+                    DragCancelReason.ConfigurationChanged
+            )
+            return
+        }
+        val size = geometry ?: return
+        val saturation = upperBound(lowerBound(point.x / size.width, 0.0), 1.0) * 100.0
+        val brightness = (1.0 - upperBound(lowerBound(point.y / size.height, 0.0), 1.0)) * 100.0
+        input.control.change { model.setHsv(model.hue, saturation, brightness) }
+        active.expected = model.value.value
+    }
+    private fun cancel(reason: DragCancelReason) {
+        val active = gesture ?: return
+        gesture = None
+        drag?.cancel()
+        props.value.control.cancel(active.initial, active.expected, reason)
+    }
+    private fun keyboard(context: RoutedEventContext, key: KeyEvent) {
+        if (!area.isFocusActive || !sliderKeyAllowed(key) || !props.value.control.mutable) return
+        if (key.logicalKey == LogicalKey.Named(NamedKey.Escape) && panelPresent(gesture)) {
+            context.consume();
+            cancel(DragCancelReason.Explicit);
+            return
+        }
+        val model = props.value.control.props.value.state
+        val step = if (key.modifiers.shift) 10.0 else 1.0
+        var saturation = model.saturation
+        var brightness = model.brightness
+        when (key.logicalKey) {
+            case Named(NamedKey.ArrowLeft) -> saturation -= step
+            case Named(NamedKey.ArrowRight) -> saturation += step
+            case Named(NamedKey.ArrowUp) -> brightness += step
+            case Named(NamedKey.ArrowDown) -> brightness -= step
+            else -> return
+        }
+        context.consume()
+        cancel(DragCancelReason.Explicit)
+        val nextSaturation = upperBound(lowerBound(saturation, 0.0), 100.0)
+        val nextBrightness = upperBound(lowerBound(brightness, 0.0), 100.0)
+        if (props.value.control.change { model.setHsv(model.hue, nextSaturation, nextBrightness) })
+            props.value.control.commit()
+    }
+    public override fun onUnmount() {
+        cancel(DragCancelReason.Closed);
+        geometry = None
+    }
+    public override fun update(): UiInvalidation {
+        val input = props.value
+        if (panelPresent(gesture) && (!input.control.mutable || input.color != gesture!!.expected))
+            cancel(
+                if (!input.control.mutable)
+                    DragCancelReason.Disabled
+                else
+                    DragCancelReason.ConfigurationChanged
+            )
+        focus.options = input.control.props.value.focus
+        area.scope.enabled = input.control.props.value.enabled
+        drag!!
+            .update(
+                options(),
+                { _ -> geometry != None && props.value.control.mutable },
+                { event -> handle(event) }
+            )
+        when (semantics) {
+            case Some(val handle) ->
+                handle
+                    .update(
+                        ComponentSemantics(
+                            name = Some("Color spectrum"),
+                            description = Some(
+                                "Left and right adjust saturation; up and down adjust brightness."
+                            )
+                        )
+                            .properties(
+                                enabled = input.control.props.value.enabled, readOnly = input
+                                    .control
+                                    .props
+                                    .value
+                                    .readOnly,
+                                value = Some(
+                                    "Saturation " +
+                                        input.hsv.saturation.toString() +
+                                        ", brightness " +
+                                        input.hsv.brightness.toString()
+                                )
+                            )
+                    )
+            case None -> Unit
+        }
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val input = props.value.control.props.value
+        return LayoutResult(
+            LayoutMetrics(constraints.constrain(Size(input.width, input.spectrumHeight))),
+            Unit
+        )
+    }
+    public override fun scene(context: SceneContext, value: Unit) {
+        val input = props.value
+        val size = context.size
+        if (size.width <= 0.0 || size.height <= 0.0) return
+        val bounds = Rect(0.0, 0.0, size.width, size.height)
+        context.place(area, bounds)
+        when (semantics) {
+            case Some(val handle) -> context.semantics(handle, bounds);
+            case None -> Unit
+        }
+        if (!input.control.props.value.enabled)
+            context.saveBackdropLayer(input.theme.tokens.disabledOpacity)
+        context
+            .draw { target ->
+                val canvas = target.canvas
+                val hue = pickerRgb(PickerHsv(input.hsv.hue, 100.0, 100.0), 1.0)
+                canvas
+                    .drawRect(
+                        bounds,
+                        Paint(
+                            gradient = Some(
+                                Gradient
+                                    .linear(
+                                        Point(0.0, 0.0),
+                                        Point(size.width, 0.0),
+                                        [GradientStop(0.0, Color.White), GradientStop(1.0, hue)]
+                                    )
+                            )
+                        )
+                    )
+                canvas
+                    .drawRect(
+                        bounds,
+                        Paint(
+                            gradient = Some(
+                                Gradient
+                                    .linear(
+                                        Point(0.0, 0.0),
+                                        Point(0.0, size.height),
+                                        [
+                                            GradientStop(0.0, Color.Transparent),
+                                            GradientStop(1.0, Color.Black)
+                                        ]
+                                    )
+                            )
+                        )
+                    )
+                val center = Point(
+                    size.width * input.hsv.saturation / 100.0,
+                    size.height * (1.0 - input.hsv.brightness / 100.0)
+                )
+                canvas.drawCircle(center, 7.0, Paint(Color.Black, PaintingStyle.Stroke, 2.0))
+                canvas.drawCircle(center, 5.0, Paint(Color.White, PaintingStyle.Stroke, 2.0))
+                canvas
+                    .drawRect(
+                        bounds,
+                        Paint(input.theme.tokens.palette.border, PaintingStyle.Stroke, 1.0)
+                    )
+                if (area.isFocusVisible)
+                    canvas
+                        .drawRect(
+                            Rect(
+                                2.0,
+                                2.0,
+                                lowerBound(size.width - 4.0, 0.0),
+                                lowerBound(size.height - 4.0, 0.0)
+                            ),
+                            Paint(input.theme.tokens.palette.ring, PaintingStyle.Stroke, 2.0)
+                        )
+            }
+        if (!input.control.props.value.enabled) context.restore()
+        context
+            .onFrameComplete { frame ->
+                if (frame.submission == FrameSubmission.Accepted && scope.isMounted) {
+                    if (geometry != Some(size)) cancel(DragCancelReason.GeometryUnavailable)
+                    geometry = Some(size)
+                }
+            }
+    }
+}

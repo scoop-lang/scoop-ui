@@ -1,0 +1,411 @@
+package scoop.ui.text
+
+import scoop.collections.HashSet
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.surface.*
+import scoop.ui.*
+import scoop.window.*
+
+/**
+ * Read-only directional selection over a real styled paragraph, without an editing document.
+ *
+ * @throws IllegalArgumentException If options are invalid or fonts is closed.
+ * @throws IllegalStateException If the input area is closed or the caller is not its owning thread.
+ */
+public class SelectableTextHost public constructor(
+    internal val scope: ComponentScope,
+    initialFonts: FontCollection,
+    initialContent: StyledText,
+    initialOptions: SelectableTextOptions = SelectableTextOptions()
+) : Closeable {
+    private val thread = currentThreadId()
+    internal val paragraph = ParagraphHost()
+    internal var fonts = initialFonts
+    internal var content = initialContent
+    internal var semanticText: SelectableSemanticText? = None
+    internal val semantics = SemanticTextHost()
+    internal var semanticLayout: SelectableSemanticLayout? = None
+    internal var options = initialOptions
+    internal var closed = false
+    internal val selected = state(EditorSelection(TextPosition(0L), TextPosition(0L)))
+    internal var preferredX: Double? = None
+    internal var changed: (TextPosition, TextPosition) -> Unit = { _, _ -> Unit }
+    internal var actions: Array<SelectableAction> = []
+    internal var decorations: Array<TextRangeDecoration> = []
+    internal var accepted: SelectableFrame? = None
+    internal var staged: SelectableFrame? = None
+    internal var drag: SelectableDrag? = None
+    /** Input area that receives this text host's pointer, keyboard, and composition events. */
+    public val area = scope
+        .createArea(focusable = true) { context, event -> selectableHandle(this, context, event) }
+    /** Keyboard focus and focus indicator options. */
+    public val focus = scope.focusTarget(area)
+    internal val primarySelection = PrimaryTextSelection(scope.nativeWindow)
+    internal val dataSource = createSelectableDragSource(this)
+    internal val contextMenu = TextContextMenu(
+        scope,
+        area,
+        { options.contextMenu },
+        { selectableMenuReady(this) },
+        { command -> execute(command) },
+        false
+    )
+    internal val touchPress = createSelectableContactPress(this)
+    internal val touchHandles = createSelectableSelectionHandles(this)
+    private val activity = area.scope.observeActivity { activityChanged() }
+    private val windowFocus = scope
+        .observeWindow(scope.nativeWindow) { event ->
+            when (event) {
+                case Focused(_) -> {
+                    if (!closed && scope.isMounted && area.scope.activity.hasFocus)
+                        activityChanged()
+                }
+
+                else -> {}
+            }
+        }
+
+    private fun activityChanged() {
+        if (closed || !scope.isMounted) return
+        if (!scope.nativeWindow.isFocused || !area.scope.activity.hasFocus) {
+            dataSource?.cancelCandidate()
+            selectableStopDrag(this)
+        }
+        contextMenu.refresh()
+        scope.requestFrame()
+    }
+
+    init {
+        options.check()
+        requireUi(!fonts.isClosed, "selectable text fonts are closed")
+        area.scope.captureHandler = { context, event -> selectableHandle(this, context, event) }
+        area.scope.defaultAction = { context, event -> selectableHandle(this, context, event) }
+        area.scope.onEventFinished = { event -> selectableFinished(this, event) }
+        area.scope.enabled = options.enabled
+        dataSource?.update()
+        scope.routeChildren(area)
+        refreshMenuCommands()
+    }
+
+    /**
+     * Whether this resource has been closed.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val isClosed: Boolean
+        get() {
+            checkUiThread(thread);
+            return closed
+        }
+    /**
+     * Anchor used to position or retain the visible content.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val anchor: TextPosition
+        get() {
+            checkOpen();
+            return selected.value.anchor
+        }
+    /**
+     * Cursor displayed while the pointer is over this element.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val cursor: TextPosition
+        get() {
+            checkOpen();
+            return selected.value.cursor
+        }
+    /**
+     * Current selection or the policy used to select items.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public val selection: Utf8Selection
+        get() {
+            checkOpen();
+            return Utf8Selection(anchor.byteOffset, cursor.byteOffset)
+        }
+    /**
+     * Borrowed from the last accepted frame.
+     *
+     * @throws IllegalStateException If selectable text has no accepted layout.
+     */
+    public val layout: TextLayout
+        get() {
+            checkOpen();
+            return accepted?.layout ?:
+                throw IllegalStateException(Some("selectable text has no accepted layout"))
+        }
+    /**
+     * Returns the bounds of the current text selection.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun selectionBounds(): Array<TextBox> {
+        checkOpen()
+        val frame = inputFrame() ?: return []
+        val range = selection.range
+        return frame.layout.selection(TextRange(range.start, range.end))
+    }
+    /**
+     * Converts control interaction state into the visual state used by action content.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun actionInteraction(key: String): InteractionState? {
+        checkOpen()
+        for (action in actions)
+            if (action.input.key == key) return Some(action.press.interaction)
+        return None
+    }
+    internal fun checkOpen() {
+        checkUiThread(thread)
+        if (closed || !scope.isMounted)
+            throw IllegalStateException(Some("selectable text host is no longer mounted"))
+    }
+    internal fun inputFrame(): SelectableFrame? {
+        val frame = accepted ?: return None
+        return if (frame.content.text == content.text) Some(frame) else None
+    }
+    /**
+     * Replaces the current input values used by this component or model.
+     *
+     * @throws IllegalArgumentException If selectable text fonts are closed. If text range action key
+     *   repeats.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun update(
+        fonts: FontCollection,
+        content: StyledText,
+        options: SelectableTextOptions = SelectableTextOptions(),
+        focus: FocusOptions = FocusOptions(),
+        actions: Array<TextRangeAction> = [],
+        decorations: Array<TextRangeDecoration> = [],
+        onSelectionChanged: (TextPosition, TextPosition) -> Unit = { _, _ -> Unit }
+    ) {
+        checkOpen()
+        checkFocusMutation()
+        options.check()
+        requireUi(!fonts.isClosed, "selectable text fonts are closed")
+        val bytes = content.text.toByteArray()
+        val keys = HashSet<String>()
+        for (action in actions) {
+            requireUi(keys.add(action.key), "duplicate text range action key")
+            checkEditorRange(bytes, Utf8Range(action.range.start, action.range.end))
+            requireUi(action.range.start < action.range.end, "empty text range action")
+        }
+        for (decoration in decorations) {
+            checkEditorRange(bytes, Utf8Range(decoration.range.start, decoration.range.end))
+            for (color in [decoration.background, decoration.underline])
+                when (color) {
+                    case Some(val value) -> checkSelectableColor(value)
+                    case None -> {}
+                }
+        }
+        this.focus.options = focus
+        val textChanged = this.content.text != content.text
+        if (textChanged || this.fonts !== fonts || this.options.contextMenu != options.contextMenu
+        ) {
+            touchPress.cancel()
+            touchHandles.hide()
+        }
+        if (textChanged ||
+            (contextMenu.hasTarget && this.content.toPlainText() != content.toPlainText())
+        )
+            contextMenu.cancel()
+        if (textChanged) primarySelection.close()
+        this.fonts = fonts
+        if (this.content !== content) semanticText = None
+        this.content = content
+        this.options = options
+        touchPress
+            .update(
+                options.enabled && options.touch.enabled,
+                options.touch.threshold,
+                options.touch.longPressDelay,
+                options.touch.multiTap,
+                options.touch.multiTapInterval
+            )
+        touchHandles.update(options.enabled, options.touch)
+        this.decorations = decorations
+        changed = onSelectionChanged
+        selectableActions(this, actions)
+        if (textChanged || !options.enabled) {
+            selectableStopDrag(this)
+            preferredX = None
+        }
+        if (textChanged) {
+            val current = selected.value
+            val boundaries = editorGraphemeBytes(content.text)
+            publishSelection(
+                EditorSelection(
+                    selectableClamp(boundaries, current.anchor),
+                    selectableClamp(boundaries, current.cursor)
+                )
+            )
+        }
+        if (!closed) {
+            refreshAdmission()
+            scope.requestLayout()
+        }
+    }
+    internal fun refreshAdmission() {
+        if (closed) return
+        val available = when (inputFrame()) {
+            case Some(_) -> options.enabled;
+            case None -> false
+        }
+        // Pending text blocks selection through inputFrame without retiring the existing focus.
+        area.scope.enabled = options.enabled
+        dataSource?.update()
+        refreshMenuCommands()
+        for (action in actions)
+            action.refresh(available, accepted)
+    }
+    /**
+     * Replaces the control's current selection.
+     *
+     * @throws IllegalArgumentException If text selection is invalid.
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun setSelection(anchor: TextPosition, cursor: TextPosition): Boolean {
+        checkOpen()
+        checkFocusMutation()
+        val bytes = content.text.toByteArray()
+        requireUi(
+            editorScalar(bytes, anchor.byteOffset) && editorScalar(bytes, cursor.byteOffset),
+            "invalid text selection"
+        )
+        preferredX = None
+        return publishSelection(EditorSelection(anchor, cursor))
+    }
+    internal fun publishSelection(value: EditorSelection, cancelContacts: Boolean = true): Boolean {
+        if (selected.value == value) return false
+        if (cancelContacts) {
+            touchPress.cancel()
+            touchHandles.hide()
+        }
+        selected.value = value
+        refreshMenuCommands()
+        scope.requestFrame()
+        changed(value.anchor, value.cursor)
+        return true
+    }
+    /**
+     * Executes the requested action if it is available.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun execute(command: TextEditCommand): Boolean {
+        checkOpen()
+        checkFocusMutation()
+        if (!options.enabled ||
+            !scope.nativeWindow.isFocused ||
+            !area.scope.isInputAllowed ||
+            !area.scope.activity.hasFocus
+        )
+            return false
+        selectableStopDrag(this)
+        return selectableCommand(this, command)
+    }
+    /**
+     * Opens Copy and Select All at the current accepted selection or insertion position.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun showContextMenu(): Boolean {
+        checkOpen()
+        checkFocusMutation()
+        return selectableContextMenu(this, None, None)
+    }
+    /**
+     * Measures this node under the supplied constraints.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun measure(
+        context: MeasureContext,
+        constraints: Constraints,
+        settings: ParagraphStyle? = None,
+        inlines: Array<InlineView> = []
+    ): ParagraphMeasurement {
+        checkOpen()
+        return paragraph.measure(context, constraints, fonts, content, settings, inlines)
+    }
+    /**
+     * Adds this element's current drawing and input areas to the scene.
+     *
+     * @throws IllegalStateException If the resource is closed or its current state does not permit
+     *   this operation.
+     */
+    public fun scene(context: SceneContext, measurement: ParagraphMeasurement) {
+        checkOpen()
+        selectableScene(this, context, measurement)
+    }
+    /**
+     * Releases this resource. Repeated calls after release have no effect.
+     *
+     * @throws IllegalStateException If the caller is not the resource's owning thread or cleanup
+     *   attempts a forbidden UI mutation.
+     */
+    public override fun close() {
+        checkUiThread(thread)
+        checkFocusMutation()
+        if (closed) return
+        closed = true
+        semanticText = None
+        selectableStopDrag(this)
+        var failure: Throwable? = None
+        failure = cleanupUi(failure) { semantics.close() }
+        semanticLayout = None
+        failure = cleanupUi(failure) { contextMenu.close() }
+        failure = cleanupUi(failure) { primarySelection.close() }
+        failure = cleanupUi(failure) { touchPress.close() }
+        failure = cleanupUi(failure) { touchHandles.close() }
+        failure = cleanupUi(failure) { dataSource?.close() }
+        failure = cleanupUi(failure) { windowFocus.close() }
+        failure = cleanupUi(failure) { activity.close() }
+        for (action in actions)
+            failure = cleanupUi(failure) { action.close() }
+        actions = []
+        failure = cleanupUi(failure) { focus.close() }
+        failure = cleanupUi(failure) { area.close() }
+        failure = cleanupUi(failure) { staged?.close() }
+        staged = None
+        failure = cleanupUi(failure) { accepted?.close() }
+        accepted = None
+        failure = cleanupUi(failure) { paragraph.close() }
+        throwUi(failure)
+    }
+}
+
+private fun selectableClamp(boundaries: Array<Long>, position: TextPosition): TextPosition {
+    var previous = 0L
+    for (boundary in boundaries) {
+        if (boundary >= position.byteOffset)
+            return TextPosition(
+                if (boundary == position.byteOffset || position.affinity == TextAffinity.Downstream)
+                    boundary
+                else
+                    previous,
+                position.affinity
+            )
+        previous = boundary
+    }
+    return TextPosition(previous, position.affinity)
+}

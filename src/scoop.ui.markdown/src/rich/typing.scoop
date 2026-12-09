@@ -1,0 +1,158 @@
+package scoop.ui.markdown
+
+import scoop.markdown.*
+import scoop.window.*
+import scoop.text.*
+
+/** Recognizes only a direct commit. Ordinary semantic input, paste and composition stay literal. */
+internal fun mdTypingShortcut(
+    input: MarkdownRichInput,
+    batch: TextInputBatch,
+    currentSyntax: () -> ParsedMarkdownRegion?
+): MdRichStructureEdit? {
+    val editor = input.editor
+    val selection = editor.selection
+    if (batch.operations.size !=
+        1L ||
+        !selection.collapsed ||
+        editor.isComposing ||
+        (batch.baseRevision != None && batch.baseRevision != Some(input.inputState.revision))
+    )
+        return None
+    val trigger = when (batch.operations[0L]) {
+        case Commit(val value, TextReplacement.CurrentSelection) -> value
+        else -> return None
+    }
+    val inline = input.content.inlineContent ?: return None
+    if (trigger != "" && !trigger.contains('\n') && inline.isAfterClosingDelimiter(selection.cursor)
+    ) {
+        val syntax = currentSyntax() ?: return None
+        val literal = markdownText(MarkdownWriteOptions(finalNewline = false)) {
+            paragraph { text(trigger) }
+        }
+        val at = selection.cursor.byteOffset
+        val change = syntax
+            .snapshot
+            .prepare(
+                MarkdownEdit(
+                    syntax.snapshot.revision,
+                    [MarkdownReplacement(MarkdownRange(at, at), literal)]
+                )
+            )
+        val caret = at + literal.byteLength
+        return Some(
+            MdRichStructureEdit(
+                change,
+                syntax.region.after(change).parse(),
+                MarkdownRange(caret, caret)
+            )
+        )
+    }
+    if (trigger != " " && trigger != "*" && trigger != "`") return None
+    val end = inline.text.textAt(selection.cursor, selection.cursorBias).byteOffset
+    if (end == 0L || (trigger == " " && end > 6L) || input.codeState() == MarkdownStyleState.On)
+        return None
+    if (trigger == " ") {
+        val marker = mdDisplaySlice(inline.text.text, 0L, end)
+        if (marker != "-" && marker != ">" && marker != "#".repeat(end)) return None
+        val syntax = currentSyntax() ?: return None
+        val node = mdRichBlockAt(syntax, selection.cursor, selection.cursorBias) ?: return None
+        when (node.content) {
+            case MarkdownContent.Paragraph(_) -> Unit
+            else -> return None
+        }
+        val first = inline.text.sourceAt(MarkdownPosition(0L)).byteOffset
+        if (node.children.size == 0L || node.children[0L].range.start != first) return None
+        val replacement = MarkdownReplacement(
+            MarkdownRange(first, selection.cursor.byteOffset),
+            marker + " "
+        )
+        return mdTypedMarkup(syntax, first, [replacement], first + marker.byteLength + 1L, marker)
+    }
+    val text = inline.text.text
+    val bytes = text.toByteArray()
+    val token = trigger.toByteArray()[0L]
+    var close = end
+    while (close > 0L && bytes[close - 1L] == token)
+        close -= 1L
+    val width = end - close + 1L
+    if (width > 2L || mdTypedEscaped(bytes, close)) return None
+    var index = close
+    while (index > 0L) {
+        if (bytes[index - 1L] != token) {
+            index -= 1L
+            continue
+        }
+        val runEnd = index
+        while (index > 0L && bytes[index - 1L] == token)
+            index -= 1L
+        if (runEnd - index != width || runEnd == close || mdTypedEscaped(bytes, index)) continue
+        val syntax = currentSyntax() ?: return None
+        val first = inline.text.sourceAt(MarkdownPosition(index)).byteOffset
+        val bodyStart = inline
+            .text
+            .sourceAt(MarkdownPosition(runEnd), MarkdownBias.Before)
+            .byteOffset
+        val last = selection.cursor.byteOffset
+        val delimiter = trigger.repeat(width)
+        if (trigger == "`") {
+            val body = mdDisplaySlice(text, runEnd, close)
+            if (body.contains('\u{fffc}')) return None
+            val source = markdownText(MarkdownWriteOptions(finalNewline = false)) {
+                paragraph { code(body) }
+            }
+            return mdTypedMarkup(
+                syntax, first, [MarkdownReplacement(MarkdownRange(first, last), source)],
+                first + source.byteLength, delimiter
+            )
+        }
+        val closingStart = if (close == end)
+            last
+        else
+            inline.text.sourceAt(MarkdownPosition(close)).byteOffset
+        val edits = [
+            MarkdownReplacement(MarkdownRange(first, bodyStart), delimiter),
+            MarkdownReplacement(MarkdownRange(closingStart, last), delimiter)
+        ]
+        return mdTypedMarkup(
+            syntax, first, edits,
+            first + width + closingStart - bodyStart + width, delimiter
+        )
+    }
+    return None
+}
+
+private fun mdTypedEscaped(bytes: Array<Byte>, offset: Long): Boolean {
+    var start = offset
+    while (start > 0L && bytes[start - 1L] == 92.toByte())
+        start -= 1L
+    return (offset - start) % 2L != 0L
+}
+
+/** The parser decides delimiter flanking and whether a replacement really starts the requested block. */
+private fun mdTypedMarkup(
+    syntax: ParsedMarkdownRegion,
+    start: Long,
+    edits: List<MarkdownReplacement>,
+    caret: Long,
+    marker: String
+): MdRichStructureEdit? {
+    val change = syntax.snapshot.prepare(MarkdownEdit(syntax.snapshot.revision, edits))
+    val after = syntax.region.after(change).parse()
+    var node = after.nodeAt(MarkdownPosition(start))
+    while (true) {
+        val matches = when (node.content) {
+            case MarkdownContent.Heading(val level, _, _) -> marker == "#".repeat(level.toLong())
+            case MarkdownContent.BlockQuote -> marker == ">"
+            case MarkdownContent.ListItem(_) -> marker == "-"
+            case MarkdownContent.Strong -> marker == "**" && node.range.end == caret
+            case MarkdownContent.Emphasis -> marker == "*" && node.range.end == caret
+            case MarkdownContent.CodeSpan(_) ->
+                (marker == "`" || marker == "``") && node.range.end == caret
+            else -> false
+        }
+        if (matches && node.range.start == start)
+            return Some(MdRichStructureEdit(change, after, MarkdownRange(caret, caret)))
+        node = after.parent(node.id) ?: return None
+    }
+}

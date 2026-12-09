@@ -1,0 +1,312 @@
+package scoop.examples.hmos.gallery
+
+import scoop.examples.ui.shadcn.GalleryScene
+import scoop.graphics.text.FontCollection
+import scoop.ui.*
+import scoop.window.*
+import scoop.window.asyncio.attachHarmonyWindow
+import scoop.window.hmos.*
+
+@CLayout
+private struct HostApi(
+    val loop: Ptr<Unit>,
+    val environment: Ptr<Unit>,
+    val reportError: FunPtr<(Ptr<UInt8>, Long) -> Unit>
+)
+
+@CLayout
+private struct SceneApi(
+    val invoke: FunPtr<(Int, Ptr<Unit>?, Ptr<Unit>) -> Int>,
+    val context: Ptr<Unit>
+)
+
+@CLayout
+private struct Binding(
+    val component: Ptr<Unit>,
+    val context: Ptr<Unit>,
+    val surface: Ptr<Unit>?
+)
+
+@CLayout
+private struct ViewState(
+    val scale: Double,
+    val textScale: Double,
+    val x: Double,
+    val y: Double,
+    val top: Double,
+    val left: Double,
+    val bottom: Double,
+    val right: Double,
+    val width: Int,
+    val height: Int,
+    val foreground: Int,
+    val focused: Int,
+    val dark: Int,
+    val reduced: Int,
+    val rtl: Int,
+    val language: Ptr<UInt8>,
+    val languageLength: Long
+)
+
+@CLayout
+private struct KeyInput(val code: UInt, val pressed: Int, val unicode: UInt, val flags: Int)
+
+@CLayout
+private struct KeyboardInput(
+    val state: Int,
+    val x: Double,
+    val y: Double,
+    val width: Double,
+    val height: Double
+)
+
+private class SceneRoot(private val owner: SceneState, scope: ComponentScope) : Component(scope) {
+    public override fun render(): View = direction(
+        component({ scope -> owner.model.root(scope) }), owner.layoutDirection.value
+    )
+}
+
+private class SceneState(private val host: HostApi) {
+    val model = GalleryScene()
+    val layoutDirection = state(LayoutDirection.Ltr)
+    private var view = HarmonyViewState(1.0)
+    private var binding: Binding? = None
+    private var connection: Closeable? = None
+    private var window: Window? = None
+    private var application: HarmonyApplication? = None
+    private var closing = false
+
+    fun report(error: Throwable) {
+        val primary = if (error is ResourceUseException) error.primaryFailure else error
+        val message = if (primary is Exception)
+            primary.message ?: "Scoop scene failed"
+        else
+            "Scoop scene failed"
+        @Unsafe {
+            message
+                .withUtf8Bytes { bytes, length ->
+                    @Unsafe {
+                        host.reportError(bytes, length)
+                    }
+                }
+        }
+    }
+
+    @Unsafe
+    private fun bindCurrent() {
+        val target = window ?: return
+        val native = binding ?: return
+        if (closing || target.state != WindowState.Open) return
+        application!!
+            .bind(target, native.component, native.context, native.surface, Some(host.environment))
+        application!!.update(target, view)
+    }
+
+    @Unsafe
+    private fun start() {
+        when (connection) {
+            case Some(_) -> return
+            case None -> {}
+        }
+        closing = false
+        val fonts = FontCollection()
+        try {
+            context(model.theme) {
+                val content = UiHost(onRootError = { _, error -> throw error }) {
+                    content,
+                    _,
+                    event
+                    ->
+                    when (event) {
+                        case SceneConnected(val target) -> {
+                            window = Some(target)
+                            model
+                                .bind(
+                                    content
+                                        .attach(
+                                            target,
+                                            { scope -> SceneRoot(this @SceneState, scope) }, fonts =
+                                                Some(fonts)
+                                        )
+                                )
+                        }
+
+                        else -> {}
+                    }
+                }
+                connection = Some(
+                    attachHarmonyWindow(
+                        host.loop,
+                        content,
+                        { app, target ->
+                            application = Some(app)
+                            window = Some(target)
+                            @Unsafe {
+                                bindCurrent()
+                            }
+                        }
+                    ) { failure ->
+                        connection = None
+                        window = None
+                        application = None
+                        closing = false
+                        try {
+                            model.bind(None)
+                            content.close()
+                        } finally {
+                            fonts.close()
+                        }
+                        when (failure) {
+                            case Some(val error) -> {
+                                binding = None;
+                                report(error)
+                            }
+
+                            case None ->
+                                if (binding != None) {
+                                    @Unsafe {
+                                        start()
+                                    }
+                                }
+                        }
+                    }
+                )
+            }
+        } catch (error: Throwable) {
+            fonts.close()
+            throw error
+        }
+    }
+
+    private fun unbind() {
+        binding = None
+        val target = window ?: return
+        if (target.state == WindowState.Open) application?.unbind(target)
+    }
+
+    @Unsafe
+    fun invoke(operation: Int, input: Ptr<Unit>?) {
+        when (operation) {
+            1 -> {
+                binding = Some(input!!.cast<Binding>().load())
+                when (connection) {
+                    case None -> start()
+                    case Some(_) -> bindCurrent()
+                }
+            }
+
+            2 -> {
+                val value = input!!.cast<ViewState>().load()
+
+                layoutDirection.value = if (value.rtl != 0)
+                    LayoutDirection.Rtl
+                else
+                    LayoutDirection.Ltr
+                view = HarmonyViewState(
+                    value.scale, foreground = value.foreground != 0, focused = value.focused != 0,
+                    theme = if (value.dark != 0) Theme.Dark else Theme.Light,
+                    safeAreaInsets = WindowInsets(value.top, value.left, value.bottom, value.right),
+                    textScaleFactor = value.textScale, screenOrigin = PhysicalPosition(
+                        value.x,
+                        value.y
+                    ),
+                    viewport = if (value.width < 0 || value.height < 0)
+                        None
+                    else
+                        Some(PhysicalSize(value.width, value.height)),
+                    reduceMotion = if (value.reduced < 0) None else Some(value.reduced != 0)
+                )
+                if (window?.state == Some(WindowState.Open)) application?.update(window!!, view)
+            }
+
+            3 -> unbind()
+
+            4 -> {
+                unbind()
+                closing = true
+                connection?.close()
+            }
+
+            5 -> {
+                if (window?.state == Some(WindowState.Open) && !closing) {
+                    val value = input!!.cast<KeyInput>().load()
+                    application
+                        ?.dispatchKey(
+                            window!!,
+                            HarmonyKeyInput(
+                                value.code, value.pressed != 0, value.unicode,
+                                control = value.flags.and(1) != 0, shift = value.flags.and(2) != 0,
+                                alt = value.flags.and(4) != 0, superKey = value.flags.and(16) != 0,
+                                capsLock = value.flags.and(32) != 0, numLock = value
+                                    .flags
+                                    .and(64) !=
+                                    0,
+                                scrollLock = value.flags.and(128) != 0
+                            )
+                        )
+                }
+            }
+
+            6 -> {
+                if (window?.state == Some(WindowState.Open) && !closing) {
+                    val value = input!!.cast<KeyboardInput>().load()
+                    val keyboard = when (value.state) {
+                        // Fixed-to-floating transitions only invalidate host geometry.
+                        0 ->
+                            when (val current = window!!.softwareKeyboard) {
+                                case Shown(_) -> SoftwareKeyboardState.Shown(None)
+                                else -> current
+                            }
+                        1 -> SoftwareKeyboardState.Hidden
+                        2 -> SoftwareKeyboardState.Shown(None)
+                        else ->
+                            SoftwareKeyboardState
+                                .Shown(
+                                    Some(
+                                        LogicalRect(
+                                            LogicalPosition(value.x, value.y), LogicalSize(
+                                                value.width,
+                                                value.height
+                                            )
+                                        )
+                                    )
+                                )
+                    }
+                    application?.updateSoftwareKeyboard(window!!, keyboard)
+                }
+            }
+
+            7 -> {
+                val visible = if (window?.state == Some(WindowState.Open) && !closing)
+                    when (window!!.softwareKeyboard) {
+                        case Shown(_) -> 1
+                        else -> 0
+                    }
+                else
+                    0
+                input!!.cast<Int>().store(visible)
+            }
+
+            else -> throw IllegalArgumentException(Some("unknown scene operation"))
+        }
+    }
+}
+
+@Unsafe
+fun appInit(hostApi: Ptr<Unit>, outAppApi: Ptr<Unit>) {
+    val scene = SceneState(hostApi.cast<HostApi>().load())
+    val callback = foreignCallback<(Int, Ptr<Unit>?, Ptr<Unit>) -> Int>(
+        { operation: Int, input: Ptr<Unit>? ->
+            try {
+                @Unsafe {
+                    scene.invoke(operation, input)
+                }
+                1
+            } catch (error: Throwable) {
+                scene.report(error)
+                0
+            }
+        }, 2L, ForeignCallbackMode.Reusable
+    )
+    outAppApi.cast<SceneApi>().store(SceneApi(callback.function, callback.context))
+}

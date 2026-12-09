@@ -1,0 +1,272 @@
+package scoop.ui.markdown
+
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.markdown.*
+import scoop.math.max
+import scoop.math.min
+import scoop.ui.*
+
+internal struct MdPreviewCellResource(val text: MdPreviewText, val origin: Point, val width: Double)
+
+internal struct MdPreviewLabelResource(val layout: TextLayout, val origin: Point, val key: PaintKey)
+
+internal class MdPreviewRowResource(
+    val height: Double,
+    val width: Double,
+    val top: Double,
+    val bottom: Double,
+    val cells: Array<MdPreviewCellResource>,
+    val labels: Array<MdPreviewLabelResource>,
+    val images: MdPreviewImages
+) {
+    private var owners = 1L
+    fun retain(): MdPreviewRowResource {
+        owners += 1L;
+        return this
+    }
+    fun release() {
+        owners -= 1L
+        if (owners == 0L) {
+            for (cell in cells)
+                cell.text.close()
+            for (label in labels)
+                label.layout.close()
+            images.close()
+        }
+    }
+}
+
+internal struct MdPreviewMeasuredRow(
+    val index: Long,
+    val row: MdDisplayRow,
+    val resource: MdPreviewRowResource
+)
+
+/** Current and previous widths share the same immutable row inputs. */
+internal class MdPreviewRowCache : Closeable {
+    private var resource: MdPreviewRowResource? = None
+    private var alternate: MdPreviewRowResource? = None
+    private var alternateWidth = -1.0
+    private var fonts: FontCollection? = None
+    private var fontRevision = -1L
+    private var style: MarkdownPreviewStyle? = None
+    private var options: MarkdownPreviewOptions? = None
+    private var width = -1.0
+    private var direction = TextDirection.Ltr
+    var reused = false
+
+    fun measure(
+        host: MarkdownPreviewHost,
+        context: MeasureContext,
+        model: MarkdownParsedDocument,
+        row: MdDisplayRow,
+        width: Double
+    ): MdPreviewRowResource {
+        val nextFonts = host.fonts
+        val images = mdPreviewImages(host, model, row, width)
+        val nextDirection = context.layoutDirection.textDirection()
+        val sameFonts = when (fonts) {
+            case Some(val old) -> old === nextFonts
+            case None -> false
+        }
+        val sameStyle = when (style) {
+            case Some(val old) -> mdSamePreviewText(old, host.style)
+            case None -> false
+        }
+        val sameInputs = sameFonts &&
+            fontRevision ==
+            nextFonts.revision &&
+            sameStyle &&
+            options?.sameRows(host.options) ==
+            Some(true) &&
+            direction ==
+            nextDirection
+        if (sameInputs) {
+            when (resource) {
+                case Some(val current) ->
+                    if (this.width == width && current.images.same(images)) {
+                        images.close()
+                        reused = true
+                        return current.retain()
+                    }
+                case None -> Unit
+            }
+            when (alternate) {
+                case Some(val other) ->
+                    if (alternateWidth == width && other.images.same(images)) {
+                        images.close()
+                        alternate = resource
+                        alternateWidth = this.width
+                        resource = Some(other)
+                        this.width = width
+                        reused = true
+                        return other.retain()
+                    }
+                case None -> Unit
+            }
+        }
+        reused = false
+        val next = try {
+            mdPreviewBuildRow(host, row, width, nextDirection, images)
+        } catch (failure: Throwable) {
+            images.close()
+            throw failure
+        }
+        alternate?.release()
+        if (sameInputs && this.width != width) {
+            alternate = resource
+            alternateWidth = this.width
+        } else {
+            resource?.release()
+            alternate = None
+            alternateWidth = -1.0
+        }
+        resource = Some(next)
+        fonts = Some(nextFonts)
+        fontRevision = nextFonts.revision
+        style = Some(host.style)
+        options = Some(host.options)
+        this.width = width
+        direction = nextDirection
+        return next.retain()
+    }
+
+    public override fun close() {
+        resource?.release()
+        resource = None
+        alternate?.release()
+        alternate = None
+    }
+}
+
+internal fun mdPreviewBuildRow(
+    host: MarkdownPreviewHost,
+    row: MdDisplayRow,
+    width: Double,
+    direction: TextDirection,
+    images: MdPreviewImages
+): MdPreviewRowResource {
+    val options = host.options
+    val style = host.style
+    val base = mdPreviewBase(style, row.kind)
+    val left = mdPreviewIndent(row, width, options)
+    val available = max(
+        if (options.wrapLongLines) 1.0 else 40.0,
+        width - left
+    )
+    val cells = ArrayList<MdPreviewCellResource>()
+    val labels = ArrayList<MdPreviewLabelResource>()
+    val code = when (row.kind) {
+        case MdDisplayKind.Code(_, _, _) -> true
+        case MdDisplayKind.Source(_, _, _) -> true
+        else -> false
+    }
+    val table = when (row.kind) {
+        case MdDisplayKind.Table(_, _) -> true;
+        else -> false
+    }
+    val prose = when (row.kind) {
+        case MdDisplayKind.Paragraph -> true
+        case MdDisplayKind.Heading(_) -> true
+        else -> false
+    }
+    val top = when (row.kind) {
+        case MdDisplayKind.Code(_, val first, _) -> if (first) 8.0 else 0.0
+        case MdDisplayKind.Source(_, val first, _) -> if (first) 8.0 else 0.0
+        case MdDisplayKind.Heading(_) -> options.paragraphSpacing
+        case MdDisplayKind.Table(_, _) -> 6.0
+        else -> 0.0
+    }
+    val bottom = when (row.kind) {
+        case MdDisplayKind.Code(_, _, val last) -> if (last) 8.0 + options.paragraphSpacing else 0.0
+        case MdDisplayKind.Source(_, _, val last) ->
+            if (last) 8.0 + options.paragraphSpacing else 0.0
+        case MdDisplayKind.Table(_, _) -> 6.0
+        else -> options.paragraphSpacing
+    }
+    val columnWidth = mdPreviewColumnWidth(row, width, options)
+    var height = base.fontSize * (base.lineHeight ?: 1.4)
+    var measuredWidth = left + available
+    try {
+        for (index in 0L..<row.cells.size) {
+            val settings = paragraphStyle {
+                this.direction = direction
+                when (row.kind) {
+                    case MdDisplayKind.Table(val alignments, _) ->
+                        alignment = when (alignments[index]) {
+                            case MarkdownAlignment.Right -> TextAlignment.Right
+                            case MarkdownAlignment.Center -> TextAlignment.Center
+                            case MarkdownAlignment.Left -> TextAlignment.Left
+                            case MarkdownAlignment.None -> TextAlignment.Start
+                        }
+                    else -> Unit
+                }
+            }
+            val inset = if (code || table)
+                if (options.wrapLongLines) min(6.0, columnWidth / 4.0) else 6.0
+            else
+                0.0
+            val text = mdPreviewText(
+                host.fonts,
+                row.cells[index],
+                style,
+                base,
+                settings,
+                if ((code && !options.wrapLongLines) || (prose && !options.wrapProse))
+                    None
+                else
+                    Some(max(1.0, columnWidth - inset * 2.0)),
+                options.tabSize,
+                images,
+                index
+            )
+            val origin = Point(left + index.toDouble() * columnWidth + inset, top)
+            cells.add(MdPreviewCellResource(text, origin, columnWidth))
+            height = max(height, text.layout.size.height)
+            measuredWidth = max(measuredWidth, origin.x + text.layout.size.width + inset)
+        }
+        for (marker in row.markers) {
+            val value = when (marker.task) {
+                case Some(val checked) -> if (checked) "☑" else "☐"
+                case None -> marker.text
+            }
+            val layout = mdPreviewLabel(host.fonts, value, style.text)
+            val baseline = if (cells.size > 0L)
+                cells[0L].text.layout.alphabeticBaseline
+            else
+                layout.alphabeticBaseline
+            labels
+                .add(
+                    MdPreviewLabelResource(
+                        layout,
+                        Point(
+                            (marker.level + 1L).toDouble() *
+                                options.indent -
+                                layout.size.width -
+                                6.0,
+                            top + baseline - layout.alphabeticBaseline
+                        ),
+                        PaintKey()
+                    )
+                )
+        }
+        if (table)
+            measuredWidth = max(measuredWidth, left + columnWidth * row.cells.size.toDouble())
+        return MdPreviewRowResource(
+            height + top + bottom,
+            measuredWidth,
+            top,
+            bottom,
+            cells.toArray(),
+            labels.toArray(),
+            images
+        )
+    } catch (failure: Throwable) {
+        for (cell in cells)
+            cell.text.close()
+        for (label in labels)
+            label.layout.close()
+        throw failure
+    }
+}
