@@ -53,4 +53,4 @@ macOS 提供应用图标、Dock 文字角标与菜单；Windows 提供窗口图�
 - [系统通知示例](examples/notifications/README.md)
 - [Taskbar 与 Dock 规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-DESKTOP-SPEC.md)
 - [系统通知规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-DESKTOP-NOTIFICATION-SPEC.md)
-- [声明式桌面适配](../scoop.ui.component.desktop/README.md)
+- [声明式桌面适配](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.component.desktop/README.md)

@@ -54,4 +54,4 @@ render 描述当前界面，事件动作在执行时读取当前 State。读取�
 - [拖放示例](examples/drop-target/README.md)
 - [UI 规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-SPEC.md)
 - [无障碍规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-ACCESSIBILITY-SPEC.md)
-- [标准控件](../scoop.ui.component/README.md)
+- [标准控件](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.component/README.md)

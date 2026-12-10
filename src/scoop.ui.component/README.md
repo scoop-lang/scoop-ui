@@ -615,7 +615,7 @@ Gallery 可切换 Style、Light／Dark、RTL 和动态偏好。每页包含真�
 
 - [组件规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-COMPONENT-SPEC.md)
 - [主题规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-THEME-SPEC.md)
-- [UI 基础层](../scoop.ui/README.md)
-- [公共主题与样式](../scoop.ui.style/README.md)
-- [原生桌面适配](../scoop.ui.component.desktop/README.md)
-- [原生托盘组件](../scoop.ui.component.tray/README.md)
+- [UI 基础层](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui/README.md)
+- [公共主题与样式](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.style/README.md)
+- [原生桌面适配](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.component.desktop/README.md)
+- [原生托盘组件](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.component.tray/README.md)

@@ -60,4 +60,4 @@ SvgAsset 只保存源码，读取它不解析文档或创建 native 对象。Svg
 ## 示例与参考
 
 - [SVG 规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-GRAPHICS-SVG-SPEC.md)
-- [Lucide 图标资产](../scoop.icons.lucide/README.md)
+- [Lucide 图标资产](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.icons.lucide/README.md)

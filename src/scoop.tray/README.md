@@ -43,5 +43,5 @@ Linux GNU 使用 StatusNotifierItem 与 DBusMenu，需要桌面会话服务和 l
 ## 示例与参考
 
 - [托盘规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-TRAY-SPEC.md)
-- [声明式托盘组件](../scoop.ui.component.tray/README.md)
-- [原生桌面示例](../scoop.ui.component/examples/native-desktop/README.md)
+- [声明式托盘组件](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.component.tray/README.md)
+- [原生桌面示例](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.component/examples/native-desktop/README.md)

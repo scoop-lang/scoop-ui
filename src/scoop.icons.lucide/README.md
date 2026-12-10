@@ -45,5 +45,5 @@ val view = icon(search) {
 
 - [图标清单](icons.txt)
 - [资产许可](LICENSE)
-- [SVG 图形库](../scoop.graphics.svg/README.md)
-- [组件外观](../scoop.ui.component/README.md)
+- [SVG 图形库](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.graphics.svg/README.md)
+- [组件外观](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.component/README.md)
