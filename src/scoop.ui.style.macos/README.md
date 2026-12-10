@@ -4,7 +4,7 @@ macOS Sequoia 15 Aqua／Dark Aqua 风格的自绘主题。轮廓和尺寸使用�
 
 ## 外观
 
-![当前主题的按钮与状态示例](../scoop.ui.component/docs/images/theme-macos.png)
+![当前主题的按钮与状态示例](docs/images/theme-macos.png)
 
 截图来自组件 Gallery；风格通过同一个 ThemeSource 切换。
 
@@ -49,6 +49,6 @@ fun main() {
 
 ## 示例与参考
 
-- [公共主题层](../scoop.ui.style/README.md)
+- [公共主题层](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.style/README.md)
 - [主题规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-THEME-SPEC.md)
-- [可运行 Gallery](../scoop.ui.component/examples/shadcn/README.md)
+- [可运行 Gallery](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.component/examples/shadcn/README.md)

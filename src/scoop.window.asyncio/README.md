@@ -45,4 +45,4 @@ iOS 主线程使用 attachUIKitScene，并在场景断开时关闭连接。HMOS 
 - [窗口标题与应用任务示例](examples/README.md)
 - [异步 I/O 规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-ASYNCIO-SPEC.md)
 - [HMOS 宿主用例](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/tests/hmos-native-app/asyncio/README.md)
-- [窗口库](../scoop.window/README.md)
+- [窗口库](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.window/README.md)

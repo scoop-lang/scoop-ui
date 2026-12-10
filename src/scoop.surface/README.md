@@ -59,4 +59,4 @@ InputScope 处理传播、默认动作、焦点和接触归属，识别策略由
 - [绘图、拖动与 IME 示例](examples/basics/README.md)
 - [Surface 规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-SURFACE-SPEC.md)
 - [帧调度规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-SURFACE-FRAME-SPEC.md)
-- [声明式 UI](../scoop.ui/README.md)
+- [声明式 UI](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui/README.md)

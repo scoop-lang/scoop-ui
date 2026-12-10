@@ -61,5 +61,5 @@ shaping 与字体回退依照目标的 SkParagraph／HarfBuzz／SkUnicode 和系
 ## 示例与参考
 
 - [文字排版规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-GRAPHICS-TEXT-SPEC.md)
-- [UI 文本模型](../scoop.ui/README.md)
-- [绘图基础](../scoop.graphics/README.md)
+- [UI 文本模型](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui/README.md)
+- [绘图基础](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.graphics/README.md)
