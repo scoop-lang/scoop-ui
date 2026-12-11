@@ -54,6 +54,24 @@ SurfaceHost 在运行中的 Application owner 上附着窗口。接管的 Surfac
 
 InputScope 处理传播、默认动作、焦点和接触归属，识别策略由上层控件决定。文本仅由原生 TextInputBatch 更新，不能同时从逻辑按键再插入一份。窗口、GPU 和借用 display 依次完成收尾。
 
+## 原生测试辅助
+
+测试辅助按实际使用的接口分为两个普通 library Cone，groupId 都为 `scoop.tests`：
+
+| Cone | 目录 | 接口与依赖 |
+| --- | --- | --- |
+| `scoop.tests:surface-native` | `test-native` | 原生窗口、输入注入、caret 和帧观察；直接依赖 window 和窗口测试辅助，支持 macOS / Windows。 |
+| `scoop.tests:surface-pixels` | `test-pixels` | `sampleCanvasPixel` 读取真实 Ganesh Canvas；依赖 graphics 和配套 Skia 开发头文件，支持 macOS / Linux GNU。 |
+
+Grid 等只需要 `ViewProbe`、`FrameProbe` 和输入辅助的测试声明 `surface-native`。实际读取 Canvas 像素的测试单独声明 `surface-pixels`；需要两类接口时分别声明两个依赖。源码包保持 `scoop.tests.surface`，依赖坐标负责选择提供所需接口的 Cone。
+
+```toml
+[test-dependencies]
+"scoop.tests:surface-native" = { path = "../scoop-ui/src/scoop.surface/test-native" }
+```
+
+像素测试使用已准备 sysroot 的目标 `include/skia`，与生产 graphics 的 Skia 输入配套。窗口和输入测试的辅助 Cone 不编译像素读取源码。
+
 ## 示例与参考
 
 - [绘图、拖动与 IME 示例](examples/basics/README.md)
