@@ -1,0 +1,1075 @@
+package scoop.ui.terminal
+
+import scoop.graphics.*
+import scoop.graphics.text.FontCollection
+import scoop.platform.system.OperatingSystem
+import scoop.platform.system.operatingSystem
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.terminal.emulator.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.window.*
+import scoop.window.accessibility.*
+
+/** Embeds one active view of the session, optionally focusing it on its first placement. */
+public fun terminalView(
+    session: TerminalEmulatorSession,
+    appearance: TerminalAppearance = TerminalAppearance(),
+    autoFocus: Boolean = false,
+    options: TerminalViewOptions = TerminalViewOptions(),
+    controller: TerminalViewController? = None
+): View = element(
+    TerminalViewProps(session, appearance, autoFocus, options, controller),
+    { props, scope -> TerminalViewElement(props, scope) }
+)
+
+private struct TerminalViewProps(
+    val session: TerminalEmulatorSession,
+    val appearance: TerminalAppearance,
+    val autoFocus: Boolean,
+    val options: TerminalViewOptions,
+    val controller: TerminalViewController?
+)
+
+private class TerminalViewLayout(val frame: TerminalFrame) {
+    val decorations = TerminalSelectionDecorations(frame.geometry)
+}
+
+private class TerminalViewElement(
+    private val props: Props<TerminalViewProps>,
+    scope: ComponentScope
+) : Element<TerminalViewLayout>(scope) {
+    private var session = props.value.session
+    private var controller = props.value.controller ?: TerminalViewController(session)
+    private var ownsController = when (props.value.controller) {
+        case None -> true;
+        case Some(_) -> false
+    }
+    private val viewport: TerminalViewport get() = controller.viewport
+    private var attachment: Disposable? = None
+    private var clipboardAdapter: WindowTerminalClipboardAdapter? = None
+    private var accepted: GridGeometry? = None
+    private var glyphCache: TerminalGlyphCache? = None
+    private var rowCache: TerminalRowCache? = None
+    private val commandSeparators = TerminalCommandSeparators()
+    private var imageCache: TerminalImageCache? = None
+    private var fontSubscription: Closeable? = None
+    private var observedScreen = session.reading.screenRevision
+    private var observedCursor = session.reading.cursor
+    private var observedColors = session.reading.colors
+    private var observedCommands = session.reading.commandVersion
+    private var observedImages = session.reading.images.version
+    private var themeAppearance = props.value.appearance
+    private val screenPaint = PaintKey()
+    private var paintRevision = 0L
+    private var screenPaintRevision = 0L
+    private var screenPaintFrame = -1L
+    private var screenPaintCursor = -1L
+    private var screenPaintBlink = false
+    private var selecting = false
+    private val selectionScroll = TerminalSelectionScroll()
+    private val selectionDeadline = scope.createDeadline { scrollSelection() }
+    private var reported = TerminalMouseButton.NonePressed
+    private var lastMouse: TerminalMouse? = None
+    private val linkGesture = TerminalLinkGesture()
+    private var hovered: TerminalLink? = None
+    private var pointerPoint: Point? = None
+    private var pointerModifiers: Modifiers? = None
+    private var wheelRemainder = 0.0
+    private var horizontalWheelRemainder = 0.0
+    private val area = scope
+        .createArea(focusable = true, textInput = true) { context, event -> route(context, event) }
+    private val focus = scope
+        .focusTarget(area, FocusOptions(handle = props.value.options.focusHandle))
+    private val semantics = scope.semantics(SemanticRole.Text)
+    private var cursorBlinkVisible = true
+    private var textBlinkVisible = true
+    private val cursorBlinkDeadline = scope.createDeadline { blinkCursor() }
+    private val textBlinkDeadline = scope.createDeadline { blinkText() }
+    private var visibleTextBlinks = false
+    private val activitySubscription = scope
+        .observeWindowActivity { activity ->
+            if (!activity.focused || !activity.visible || activity.occluded) {
+                cursorBlinkDeadline.cancel()
+                textBlinkDeadline.cancel()
+                cursorBlinkVisible = true
+                textBlinkVisible = true
+                cancelInteraction()
+                scope.requestFrame()
+            } else {
+                resetCursorBlink()
+                scope.requestFrame()
+            }
+        }
+    private val composition: TerminalComposition = TerminalComposition(
+        scope.nativeWindow, area,
+        { value -> sendUserInput(TerminalInput.Text(value)) },
+        {
+            if (composition.text != "") clearInputSelection()
+            if (scope.isMounted) scope.requestLayout()
+        }
+    )
+
+    private fun clearInputSelection() {
+        if (selecting) area.scope.cancelPointerClaim()
+        selecting = false
+        stopSelectionScroll()
+        controller.clearSelection()
+    }
+
+    private fun sendUserInput(input: TerminalInput) {
+        session.send(input)
+        clearInputSelection()
+    }
+
+    public override fun onMount() {
+        area.scope.defaultAction = area.scope.handler
+        area.scope.onEventFinished = { event -> finishedEvent(event) }
+        semantics.bindFocus(Some(focus))
+        attach()
+        resetCursorBlink()
+        if (props.value.autoFocus) focus.handle.requestFocus()
+    }
+
+    private fun attach() {
+        themeAppearance = props.value.appearance
+        session.setColors(themeAppearance.colorTheme())
+        observedScreen = session.reading.screenRevision
+        observedCursor = session.reading.cursor
+        observedColors = session.reading.colors
+        observedCommands = session.reading.commandVersion
+        observedImages = session.reading.images.version
+        clipboardAdapter?.close()
+        val clipboard = WindowTerminalClipboardAdapter(scope.nativeWindow)
+        clipboardAdapter = Some(clipboard)
+        attachment = Some(session.attach(Some(clipboard)) { if (scope.isMounted) modelChanged() })
+        controller
+            .bind(session) { invalidation ->
+                if (scope.isMounted) {
+                    when (invalidation) {
+                        case Reset -> {
+                            cancelInteraction();
+                            refresh()
+                        }
+
+                        case Layout -> refresh()
+                        case Frame -> scope.requestFrame()
+                    }
+                }
+            }
+        refresh()
+    }
+
+    public override fun update(): UiInvalidation {
+        val appearance = props.value.appearance
+        val handle = props.value.options.focusHandle
+        val rebind = when (handle) {
+            case Some(val value) -> value !== focus.handle
+            case None ->
+                when (focus.options.handle) {
+                    case Some(_) -> true;
+                    case None -> false
+                }
+        }
+        if (rebind) focus.options = FocusOptions(handle = handle)
+        if (appearance.foreground !=
+            themeAppearance.foreground ||
+            appearance.background !=
+            themeAppearance.background ||
+            appearance.cursor !=
+            themeAppearance.cursor ||
+            appearance.palette !==
+            themeAppearance.palette
+        ) {
+            themeAppearance = appearance
+            session.setColors(appearance.colorTheme())
+        }
+        val next = props.value.session
+        val nextController = props.value.controller
+        val controllerChanged = when (nextController) {
+            case Some(val value) -> value !== controller
+            case None -> !ownsController
+        }
+        if (next !== session || controllerChanged) {
+            cancelInteraction()
+            attachment?.dispose()
+            controller.unbind()
+            if (ownsController) controller.close()
+            accepted = None
+            rowCache?.clear()
+            commandSeparators.clear()
+            imageCache?.clear()
+            selecting = false
+            reported = TerminalMouseButton.NonePressed
+            composition.restart()
+            session = next
+            controller = nextController ?: TerminalViewController(next)
+            ownsController = when (nextController) {
+                case None -> true;
+                case Some(_) -> false
+            }
+            attach()
+        }
+        return UiInvalidation.Layout
+    }
+
+    public override fun onUnmount() {
+        cancelInteraction()
+        cursorBlinkDeadline.cancel()
+        textBlinkDeadline.cancel()
+        activitySubscription.close()
+        attachment?.dispose()
+        attachment = None
+        controller.unbind()
+        if (ownsController) controller.close()
+        clipboardAdapter?.close()
+        clipboardAdapter = None
+        accepted = None
+        fontSubscription?.close()
+        fontSubscription = None
+        rowCache?.close()
+        rowCache = None
+        commandSeparators.clear()
+        glyphCache?.release()
+        glyphCache = None
+        imageCache?.close()
+        imageCache = None
+    }
+
+    private fun modelChanged() {
+        val interaction = controller.synchronize()
+        if (interaction.resetInteraction || (selecting && !viewport.dragging)) cancelInteraction()
+        val terminal = session.reading
+        val colorsChanged = observedColors !== terminal.colors
+        observedColors = terminal.colors
+        val commandsChanged = observedCommands != terminal.commandVersion
+        observedCommands = terminal.commandVersion
+        val imagesChanged = observedImages != terminal.images.version
+        observedImages = terminal.images.version
+        val cursor = terminal.cursor
+        val moved = cursor != observedCursor
+        if (moved) resetCursorBlink()
+        observedCursor = cursor
+        updateBlinkSchedules(cursor)
+        val screen = terminal.screenRevision
+        if (screen == observedScreen) {
+            if (colorsChanged || imagesChanged)
+                refresh()
+            else if (commandsChanged || (moved && viewport.atBottom)) scope.requestFrame()
+            return
+        }
+        observedScreen = screen
+        refresh()
+    }
+
+    private fun resetCursorBlink() {
+        cursorBlinkVisible = true
+        cursorBlinkDeadline.cancel()
+    }
+
+    private fun canBlink(): Boolean {
+        if (!scope.isMounted ||
+            !scope.isFrameEnabled ||
+            !area.isFocusActive ||
+            area.visibleBounds ==
+            None ||
+            !scope.nativeWindow.isVisible ||
+            scope.nativeWindow.isOccluded
+        )
+            return false
+        return when (session.state) {
+            case Running -> true
+            case _ -> false
+        }
+    }
+
+    private fun cursorCanBlink(cursor: TerminalCursor): Boolean = canBlink() &&
+        viewport.atBottom &&
+        cursor.visible &&
+        cursor.blink &&
+        area.visibleCaretBounds !=
+        None &&
+        composition.text ==
+        ""
+
+    private fun updateBlinkSchedules(cursor: TerminalCursor, arm: Boolean = false) {
+        val wasCursorVisible = cursorBlinkVisible
+        val wasTextVisible = textBlinkVisible
+        if (cursorCanBlink(cursor)) {
+            if (arm && !cursorBlinkDeadline.isScheduled)
+                cursorBlinkDeadline
+                    .schedule(MonotonicTimeSource.now() + Duration.milliseconds(500L))
+        } else {
+            cursorBlinkDeadline.cancel()
+            cursorBlinkVisible = true
+        }
+        if (canBlink() && visibleTextBlinks) {
+            if (arm && !textBlinkDeadline.isScheduled)
+                textBlinkDeadline.schedule(MonotonicTimeSource.now() + Duration.milliseconds(600L))
+        } else {
+            textBlinkDeadline.cancel()
+            textBlinkVisible = true
+        }
+        if (wasCursorVisible != cursorBlinkVisible || wasTextVisible != textBlinkVisible)
+            scope.requestFrame()
+    }
+
+    private fun blinkCursor() {
+        if (!cursorCanBlink(session.reading.cursor)) return
+        cursorBlinkVisible = !cursorBlinkVisible
+        scope.requestFrame()
+        // Only a successfully presented scene may request another tick.
+    }
+
+    private fun blinkText() {
+        if (!canBlink() || !visibleTextBlinks) return
+        textBlinkVisible = !textBlinkVisible
+        scope.requestFrame()
+    }
+
+    private fun refresh() {
+        controller.synchronize()
+        area.setCaret(None, Some(composition.revision))
+        // The UI root coalesces layout requests until its next eligible frame.
+        scope.requestLayout()
+    }
+
+    private fun refreshSelection() {
+        controller.synchronize()
+        scope.requestFrame()
+    }
+
+    private fun updateSemantics(visible: VisibleText) {
+        semantics
+            .update(
+                SemanticProperties(
+                    name = Some("Terminal"), value = Some(visible.text),
+                    readOnly = true, selection = visible.selection
+                )
+            )
+    }
+
+    private fun glyphs(fonts: FontCollection, appearance: TerminalAppearance): TerminalGlyphCache {
+        val previous = glyphCache
+        when (previous) {
+            case Some(val value) -> if (value.canReuse(fonts, appearance)) return value
+            case None -> {}
+        }
+        val next = TerminalGlyphCache(fonts, appearance)
+        val subscription = try {
+            fonts.observeChanges { _ -> if (scope.isMounted) scope.requestLayout() }
+        } catch (error: Throwable) {
+            next.release()
+            throw error
+        }
+        fontSubscription?.close()
+        fontSubscription = Some(subscription)
+        glyphCache = Some(next)
+        previous?.release()
+        return next
+    }
+
+    private fun rows(glyphs: TerminalGlyphCache): TerminalRowCache {
+        when (rowCache) {
+            case Some(val cache) -> if (cache.canReuse(glyphs)) return cache
+            case None -> {}
+        }
+        rowCache?.close()
+        val cache = TerminalRowCache(glyphs)
+        rowCache = Some(cache)
+        return cache
+    }
+
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        TerminalViewLayout
+    > {
+        val appearance = props.value.appearance
+        val glyphs = glyphs(scope.defaultFonts, appearance)
+        val images = when (imageCache) {
+            case Some(val cache) -> {
+                cache.configure(props.value.options.imageCacheLimits);
+                cache
+            }
+
+            case None -> {
+                val cache = TerminalImageCache(props.value.options.imageCacheLimits)
+                imageCache = Some(cache)
+                cache
+            }
+        }
+        val terminal = session.reading
+        val metrics = glyphs.metrics
+        val size = constraints
+            .constrain(
+                Size(
+                    constraints.maxWidth ?: terminal.columns.toDouble() * metrics.width,
+                    constraints.maxHeight ?: terminal.rows.toDouble() * metrics.height
+                )
+            )
+        val columns = clamp((size.width / metrics.width).toLong(), 0L, 32767L)
+        val rows = clamp((size.height / metrics.height).toLong(), 0L, 32767L)
+        val first = viewport.first
+        val visible = terminal.lines(first, clamp(rows, 0L, terminal.rows))
+        val geometry = GridGeometry(
+            size, metrics, first, visible, columns, rows, terminal.screenRevision,
+            first == terminal.historySize, terminal, scope.nativeWindow.metrics?.scaleFactor ?: 1.0
+        )
+        paintRevision += 1L
+        controller.layoutStarted(paintRevision)
+        val frame = TerminalFrame(
+            geometry, paintRevision, terminal.cursor, composition.revision, appearance, glyphs,
+            false, Some(images), props.value.options.onImageError,
+            Some(rows(glyphs))
+        )
+        try {
+            frame.shape([], composition.text)
+            val layout = TerminalViewLayout(frame)
+            return LayoutResult(LayoutMetrics(size), layout, { frame.close() })
+        } catch (error: Throwable) {
+            frame.close()
+            throw error
+        }
+    }
+
+    public override fun scene(context: SceneContext, layout: TerminalViewLayout) {
+        val measured = layout.frame
+        val bounds = Rect(0.0, 0.0, context.size.width, context.size.height)
+        val owner = session
+        val terminal = owner.reading
+        val geometry = measured.geometry.withCommittedMetadata(terminal)
+        // The live cursor belongs to this grid only until pending screen output changes it.
+        val cursor = if (geometry.screenRevision == terminal.screenRevision)
+            terminal.cursor
+        else
+            measured.cursor
+        val caret = geometry.caret(cursor)
+        area.setCaret(caret, Some(measured.inputRevision))
+        context.place(area, bounds)
+        context.semantics(semantics, bounds)
+        visibleTextBlinks = measured.hasBlink
+        updateBlinkSchedules(cursor)
+        val textVisible = !area.isFocusActive || textBlinkVisible || !measured.hasBlink
+        val textCursor = measured.textCursorKey(cursor)
+        if (screenPaintFrame !=
+            measured.paintRevision ||
+            screenPaintCursor !=
+            textCursor ||
+            screenPaintBlink !=
+            textVisible
+        ) {
+            screenPaintRevision += 1L
+            screenPaintFrame = measured.paintRevision
+            screenPaintCursor = textCursor
+            screenPaintBlink = textVisible
+        }
+        context
+            .drawLayer(
+                screenPaint,
+                bounds,
+                screenPaintRevision
+            ) { paint -> measured.drawScreen(paint.canvas, textVisible, Some(cursor)) }
+        val selection = layout.decorations.update(viewport.selectionIn(geometry.reading))
+        if (selection.rects.size > 0L)
+            context.draw { paint -> measured.drawSelection(paint.canvas, selection.rects) }
+        if (props.value.options.commandSeparators) {
+            val separators = commandSeparators.rows(geometry)
+            if (separators.size > 0L)
+                context.draw { paint -> measured.drawCommandSeparators(paint.canvas, separators) }
+        }
+        val link = hovered
+        val highlights = controller.visibleHighlights(geometry)
+        if (highlights.size > 0L)
+            context.draw { paint -> measured.drawSearchHighlights(paint.canvas, highlights) }
+        context.draw { paint -> measured.drawLinks(paint.canvas, link) }
+        when (caret) {
+            case Some(val rect) -> {
+                val focused = area.isFocusActive
+                val blinkVisible = cursorBlinkVisible
+                val glyph = if (focused) measured.cursorGlyph(cursor) else None
+                try {
+                    context
+                        .draw { paint ->
+                            measured
+                                .drawCursor(
+                                    paint.canvas, rect, cursor, focused, blinkVisible, glyph
+                                )
+                        }
+                } finally {
+                    glyph?.close()
+                }
+            }
+
+            case None -> {}
+        }
+        context
+            .onFrameComplete { completion ->
+                if (scope.isMounted &&
+                    session ===
+                    owner &&
+                    completion.submission ==
+                    FrameSubmission.Accepted
+                ) {
+                    accepted = Some(geometry)
+                    updateSemantics(selection.text)
+                    controller.frameAccepted(geometry, measured.paintRevision)
+                    updateBlinkSchedules(cursor, arm = true)
+                    updateHover(geometry)
+                    if (geometry.columns > 0L && geometry.requestedRows > 0L)
+                        owner
+                            .requestSize(
+                                geometry.columns,
+                                geometry.requestedRows,
+                                Some(
+                                    TerminalPixelSize(
+                                        clamp(
+                                            (
+                                                geometry.columns.toDouble() *
+                                                    geometry.metrics.width *
+                                                    geometry.scaleFactor +
+                                                    0.5
+                                            )
+                                                .toLong(),
+                                            1L,
+                                            2147483647L
+                                        ),
+                                        clamp(
+                                            (
+                                                geometry.requestedRows.toDouble() *
+                                                    geometry.metrics.height *
+                                                    geometry.scaleFactor +
+                                                    0.5
+                                            )
+                                                .toLong(),
+                                            1L,
+                                            2147483647L
+                                        ),
+                                        clamp(
+                                            (geometry.metrics.width * geometry.scaleFactor + 0.5)
+                                                .toLong(),
+                                            1L,
+                                            2147483647L
+                                        ),
+                                        clamp(
+                                            (geometry.metrics.height * geometry.scaleFactor + 0.5)
+                                                .toLong(),
+                                            1L,
+                                            2147483647L
+                                        )
+                                    )
+                                )
+                            )
+                }
+            }
+    }
+
+    private fun route(context: RoutedEventContext, event: InputEvent) {
+        if (context.phase == RoutedPhase.Notification) {
+            when (event) {
+                case TextInput(val text) -> composition.input(text)
+
+                case FocusChanged(val active) -> {
+                    if (!active) cancelInteraction()
+                    session.send(TerminalInput.Focus(active))
+                    // The surface also delivers focus loss during retirement.
+                    if (scope.isMounted) {
+                        resetCursorBlink()
+                        updateBlinkSchedules(session.reading.cursor)
+                        scope.requestFrame()
+                    }
+                }
+
+                case Pointer(val pointer) ->
+                    when (pointer) {
+                        case Cancelled(_, _) -> cancelInteraction()
+
+                        case Left(_) -> {
+                            if (!selecting && !linkGesture.active) pointerPoint = None
+                            setHovered(None)
+                        }
+
+                        case _ -> {}
+                    }
+
+                else -> {}
+            }
+        } else if (context.phase == RoutedPhase.Default) {
+            val handled = when (event) {
+                case Keyboard(val key) -> keyboard(key)
+                case Pointer(val pointer) -> pointerEvent(context, pointer)
+                case TextCommand(val command) -> clipboardCommand(command)
+                else -> false
+            }
+            if (handled) context.consume()
+        }
+    }
+
+    private var cancelledPasteKey = false
+    private fun keyboard(event: KeyEvent): Boolean {
+        val modifiers = event.modifiers
+        if (event.logicalKey == LogicalKey.Named(NamedKey.Escape)) {
+            if (event.state == ElementState.Released && cancelledPasteKey) {
+                cancelledPasteKey = false;
+                return true
+            }
+            if (event.state == ElementState.Pressed && !event.isRepeat) {
+                cancelledPasteKey = session.cancelPastes()
+                if (cancelledPasteKey) {
+                    clearInputSelection()
+                    return true
+                }
+            } else if (cancelledPasteKey) return true
+        }
+        val shortcut = if (operatingSystem == OperatingSystem.Darwin)
+            modifiers.superKey
+        else
+            modifiers.shift && modifiers.control
+        if (shortcut) {
+            when (event.logicalKey) {
+                case Character(val value) -> {
+                    if (value == "c" || value == "C")
+                        return event.state ==
+                            ElementState.Released ||
+                            clipboardCommand(TextEditCommand.Copy)
+                    if (value == "v" || value == "V")
+                        return event.state ==
+                            ElementState.Released ||
+                            clipboardCommand(TextEditCommand.Paste)
+                }
+
+                case _ -> {}
+            }
+        }
+        val key = terminalKey(event, session.keyboardFlags) ?: return false
+        val action = if (event.state == ElementState.Released)
+            TerminalKeyAction.Release
+        else if (event.isRepeat) TerminalKeyAction.Repeat else TerminalKeyAction.Press
+        session.send(TerminalInput.KeyEvent(key, modifiers.terminalModifiers(), action))
+        if (action != TerminalKeyAction.Release) clearInputSelection()
+        return true
+    }
+
+    private fun clipboardCommand(command: TextEditCommand): Boolean = when (command) {
+        case Copy -> {
+            val text = controller.copySelection()
+            if (text != None) scope.nativeWindow.clipboard.writeText(text!!)
+            true
+        }
+
+        case Paste -> {
+            val text = scope.nativeWindow.clipboard.readText()
+            if (text != None && text!! != "") {
+                session.pasteFromView(text!!)
+                clearInputSelection()
+            }
+            true
+        }
+
+        case _ -> false
+    }
+
+    private fun pointerEvent(context: RoutedEventContext, event: InputPointerEvent): Boolean {
+        val frame = accepted ?: return false
+        val point = context.localPosition ?: return false
+        pointerPoint = Some(point)
+        val modifiers = when (event) {
+            case Button(val pointer, _, _, _) -> pointer.state.modifiers
+            case Moved(val pointer) -> pointer.state.modifiers
+            case Wheel(val pointer, _, _, _) -> pointer.state.modifiers
+            case _ -> return false
+        }
+        pointerModifiers = Some(modifiers)
+        updateHover(frame)
+        val pixels = TerminalPixelPosition(
+            (point.x * frame.scaleFactor).toLong(), (point.y * frame.scaleFactor).toLong()
+        )
+        val hit = frame.hit(point)
+        val(row, column) = when (hit) {
+            case Some(val value) -> value
+
+            case None -> {
+                if (!selecting && !linkGesture.active && reported == TerminalMouseButton.NonePressed
+                )
+                    return false
+                frame.clampedHit(point) ?: return false
+            }
+        }
+        return when (event) {
+            case Button(val pointer, val button, val state, val count) ->
+                button(frame, row, column, pixels, pointer.state.modifiers, button, state, count)
+            case Moved(val pointer) -> motion(frame, row, column, pixels, pointer.state.modifiers)
+            case Wheel(val pointer, val delta, _, _) ->
+                wheel(frame, row, column, pixels, pointer.state.modifiers, delta)
+            case _ -> false
+        }
+    }
+
+    private fun button(
+        frame: GridGeometry,
+        row: Long,
+        column: Long,
+        pixels: TerminalPixelPosition,
+        modifiers: Modifiers,
+        mouse: MouseButton,
+        state: ElementState,
+        count: Int
+    ): Boolean {
+        val mapped = when (mouse) {
+            case Left -> TerminalMouseButton.Left
+            case Middle -> TerminalMouseButton.Middle
+            case Right -> TerminalMouseButton.Right
+            case Other(_) -> return false
+        }
+        if (state == ElementState.Pressed) {
+            area.requestFocus(FocusOrigin.Pointer)
+            if (reportMouse(frame, modifiers)) {
+                if (!area.scope.claimPointer(mouse)) return false
+                reported = mapped
+                sendMouse(TerminalMouseAction.Press, mapped, row, column, pixels, modifiers)
+                return true
+            }
+            if (mapped == TerminalMouseButton.Left) {
+                if (!area.scope.claimPointer(mouse)) return false
+                controller.cancelReveal()
+                val location = location(frame, row, column)
+                val activate = if (operatingSystem == OperatingSystem.Darwin)
+                    modifiers.superKey
+                else
+                    modifiers.control
+                when (frame.reading.linkAt(frame.first + row, column)) {
+                    case Some(val value) ->
+                        if (activate) {
+                            linkGesture.begin(value, location, pixels, frame.scaleFactor)
+                            return true
+                        }
+                    case None -> {}
+                }
+                selecting = if (modifiers.shift && viewport.selection?.mode != None)
+                    viewport
+                        .extend(
+                            location,
+                            props.value.options.additionalWordCharacters,
+                            Some(frame.reading)
+                        )
+                else
+                    viewport
+                        .select(
+                            location,
+                            if (modifiers.alt)
+                                TerminalSelectionUnit.Grapheme
+                            else if (count >= 3)
+                                TerminalSelectionUnit.LogicalLine
+                            else if (count == 2)
+                                TerminalSelectionUnit.Word
+                            else
+                                TerminalSelectionUnit.Grapheme,
+                            if (modifiers.alt)
+                                TerminalSelectionMode.Rectangular
+                            else
+                                TerminalSelectionMode.Linear,
+                            props.value.options.additionalWordCharacters, Some(frame.reading)
+                        )
+                refreshSelection()
+                return true
+            }
+        } else {
+            if (mapped == TerminalMouseButton.Left && linkGesture.active) {
+                val link = linkGesture
+                    .release(
+                        when (pointerPoint) {
+                            case Some(val value) -> frame.linkAt(value)
+                            case None -> None
+                        },
+                        pixels
+                    )
+                when (link) {
+                    case Some(val value) -> props.value.options.onLinkActivated(value)
+                    case None -> {}
+                }
+                return true
+            }
+            if (reported == mapped) {
+                reported = TerminalMouseButton.NonePressed
+                sendMouse(TerminalMouseAction.Release, mapped, row, column, pixels, modifiers)
+                return true
+            }
+            if (mapped == TerminalMouseButton.Left && selecting) {
+                selecting = false
+                viewport
+                    .extend(
+                        location(frame, row, column),
+                        props.value.options.additionalWordCharacters,
+                        Some(frame.reading)
+                    )
+                viewport.endDrag()
+                stopSelectionScroll()
+                refreshSelection()
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun motion(
+        frame: GridGeometry,
+        row: Long,
+        column: Long,
+        pixels: TerminalPixelPosition,
+        modifiers: Modifiers
+    ): Boolean {
+        when (linkGesture.drag(pixels)) {
+            case Some(val value) -> {
+                selecting = viewport.select(value)
+            }
+
+            case None -> {}
+        }
+        if (linkGesture.active) return true
+        if (selecting) {
+            viewport
+                .extend(
+                    location(frame, row, column),
+                    props.value.options.additionalWordCharacters,
+                    Some(frame.reading)
+                )
+            updateSelectionScroll(frame)
+            refreshSelection()
+            return true
+        }
+        if (reportMouse(frame, modifiers)) {
+            sendMouse(TerminalMouseAction.Move, reported, row, column, pixels, modifiers)
+            return true
+        }
+        return false
+    }
+
+    private fun wheel(
+        frame: GridGeometry,
+        row: Long,
+        column: Long,
+        pixels: TerminalPixelPosition,
+        modifiers: Modifiers,
+        delta: InputScrollDelta
+    ): Boolean {
+        val(horizontal, lines) = when (delta) {
+            case Lines(val x, val y) -> (x, y)
+            case Pixels(val x, val y) -> (x / frame.metrics.width, y / frame.metrics.height)
+        }
+        wheelRemainder += lines
+        val steps = clamp(wheelRemainder.toLong(), -128L, 128L)
+        wheelRemainder -= steps.toDouble()
+        horizontalWheelRemainder += horizontal
+        val horizontalSteps = clamp(horizontalWheelRemainder.toLong(), -128L, 128L)
+        horizontalWheelRemainder -= horizontalSteps.toDouble()
+        if (steps == 0L && horizontalSteps == 0L) return lines != 0.0 || horizontal != 0.0
+        if (reportMouse(frame, modifiers)) {
+            val mouse = if (steps > 0L)
+                TerminalMouseButton.WheelUp
+            else
+                TerminalMouseButton.WheelDown
+            val count = if (steps > 0L) steps else -steps
+            for (_ in 0L..<count)
+                sendMouse(TerminalMouseAction.Press, mouse, row, column, pixels, modifiers)
+            val horizontalMouse = if (horizontalSteps > 0L)
+                TerminalMouseButton.WheelLeft
+            else
+                TerminalMouseButton.WheelRight
+            val horizontalCount = if (horizontalSteps > 0L) horizontalSteps else -horizontalSteps
+            for (_ in 0L..<horizontalCount)
+                sendMouse(
+                    TerminalMouseAction.Press,
+                    horizontalMouse,
+                    row,
+                    column,
+                    pixels,
+                    modifiers
+                )
+            return true
+        }
+        if (!modifiers.shift && session.alternateScroll && frame.atBottom && steps != 0L) {
+            for (_ in 0L..<(if (steps > 0L) steps else -steps))
+                sendUserInput(TerminalInput.AlternateScroll(steps > 0L))
+            return true
+        }
+        if (controller.scroll(-steps)) {
+            refresh()
+            return true
+        }
+        return false
+    }
+
+    private fun reportMouse(frame: GridGeometry, modifiers: Modifiers): Boolean {
+        val terminal = session.reading
+        return !modifiers.shift &&
+            frame.atBottom &&
+            viewport.atBottom &&
+            session.mouseReporting &&
+            frame.columns ==
+            terminal.columns &&
+            frame.requestedRows ==
+            terminal.rows &&
+            frame.scaleFactor ==
+            (scope.nativeWindow.metrics?.scaleFactor ?: 1.0)
+    }
+
+    private fun sendMouse(
+        action: TerminalMouseAction,
+        button: TerminalMouseButton,
+        row: Long,
+        column: Long,
+        pixels: TerminalPixelPosition,
+        modifiers: Modifiers
+    ) {
+        val value = TerminalMouse(
+            action,
+            button,
+            row,
+            column,
+            modifiers.terminalModifiers(),
+            Some(pixels)
+        )
+        lastMouse = Some(value)
+        session.send(TerminalInput.Mouse(value))
+    }
+
+    private fun setHovered(value: TerminalLink?) {
+        if (hovered?.key == value?.key) return
+        hovered = value
+        props.value.options.onLinkHovered(value)
+        if (scope.isMounted) scope.requestFrame()
+    }
+
+    private fun updateHover(frame: GridGeometry) {
+        val point = pointerPoint
+        val captured = when (pointerModifiers) {
+            case Some(val value) -> reportMouse(frame, value)
+            case None -> false
+        }
+        setHovered(
+            if (captured)
+                None
+            else
+                when (point) {
+                    case Some(val value) -> frame.linkAt(value)
+                    case None -> None
+                }
+        )
+    }
+
+    private fun updateSelectionScroll(frame: GridGeometry) {
+        val point = pointerPoint ?: return
+        selectionScroll
+            .update(point.y, frame.size.height, frame.metrics.height, MonotonicTimeSource.now())
+        when (selectionScroll.deadline) {
+            case Some(val value) -> selectionDeadline.schedule(value)
+            case None -> selectionDeadline.cancel()
+        }
+    }
+
+    private fun scrollSelection() {
+        if (!scope.isMounted || !selecting || !viewport.dragging) {
+            stopSelectionScroll();
+            return
+        }
+        val frame = accepted ?: return
+        val point = pointerPoint ?: return
+        val lines = selectionScroll.tick(MonotonicTimeSource.now())
+        if (lines != 0L) {
+            if (!controller.scroll(lines)) {
+                stopSelectionScroll();
+                return
+            }
+            val(visibleRow, column) = frame.clampedHit(point) ?: return
+            val reading = session.reading
+            val row = clamp(
+                viewport.first + visibleRow,
+                0L,
+                reading.historySize + reading.rows - 1L
+            )
+            val line = reading.lines(row, 1L)[0L]
+            val visualColumn = clamp(column, 0L, line.cells.size - 1L)
+            val start = if (line.cells[visualColumn].width == 0L)
+                visualColumn - 1L
+            else
+                visualColumn
+            viewport
+                .extend(
+                    CellLocation(line.id, visualColumn, reading.anchorAt(row, start)),
+                    props.value.options.additionalWordCharacters
+                )
+            refresh()
+        }
+        updateSelectionScroll(frame)
+    }
+
+    private fun stopSelectionScroll() {
+        selectionScroll.cancel();
+        selectionDeadline.cancel()
+    }
+
+    private fun cancelInteraction() {
+        selecting = false
+        stopSelectionScroll()
+        viewport.endDrag()
+        linkGesture.cancel()
+        val button = reported
+        reported = TerminalMouseButton.NonePressed
+        when (lastMouse) {
+            case Some(val value) ->
+                if (button != TerminalMouseButton.NonePressed)
+                    session
+                        .send(
+                            TerminalInput
+                                .Mouse(value.{action: TerminalMouseAction.Release, button: button})
+                        )
+            case None -> {}
+        }
+        lastMouse = None
+        pointerPoint = None
+        setHovered(None)
+        area.scope.cancelPointerClaim()
+    }
+
+    private fun finishedEvent(event: InputEvent) {
+        when (event) {
+            case Pointer(val pointer) ->
+                when (pointer) {
+                    case Button(_, val button, val state, _) ->
+                        if (state ==
+                            ElementState.Released &&
+                            (
+                                (button == MouseButton.Left && (selecting || linkGesture.active)) ||
+                                    (
+                                        reported ==
+                                            TerminalMouseButton.Left &&
+                                            button ==
+                                            MouseButton.Left
+                                    ) ||
+                                    (
+                                        reported ==
+                                            TerminalMouseButton.Middle &&
+                                            button ==
+                                            MouseButton.Middle
+                                    ) ||
+                                    (
+                                        reported ==
+                                            TerminalMouseButton.Right &&
+                                            button ==
+                                            MouseButton.Right
+                                    )
+                            )
+                        )
+                            cancelInteraction()
+                    case _ -> {}
+                }
+            case _ -> {}
+        }
+    }
+}
+
+private fun location(frame: GridGeometry, row: Long, column: Long): CellLocation {
+    val line = frame.rows[row]
+    val index = clamp(column, 0L, line.cells.size - 1L)
+    val start = if (line.cells[index].width == 0L) index - 1L else index
+    return CellLocation(line.id, index, frame.reading.anchorAt(frame.first + row, start))
+}

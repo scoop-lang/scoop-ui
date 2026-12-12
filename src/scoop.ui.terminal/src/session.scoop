@@ -1,0 +1,638 @@
+package scoop.ui.terminal
+
+import scoop.asyncio.*
+import scoop.concurrent.Channel
+import scoop.collections.HashMap
+import scoop.platform.memory.NativeByteBuffer
+import scoop.platform.process.Command
+import scoop.platform.process.ExitStatus
+import scoop.platform.process.requirePtySize
+import scoop.platform.system.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.terminal.emulator.*
+import scoop.time.Duration
+import scoop.window.asyncio.currentApplicationScope
+
+public enum TerminalSessionState {
+    Running, Exited(ExitStatus), Closed, Failed(Throwable)
+}
+
+/** Window-owned session API; all mutable VT work runs on its serial background model. */
+public class TerminalEmulatorSession internal constructor(
+    private val model: TerminalModel,
+    private val pty: AsyncPty,
+    private val onTitle: (String) -> Unit = {},
+    private val onBell: () -> Unit = {},
+    private val synchronizedOutputTimeout: Duration = Duration.seconds(1L),
+    private val configuredClipboard: TerminalClipboardAdapter? = None,
+    private val clipboardReadTimeout: Duration = Duration.seconds(1L),
+    private val onHostServiceError: (Throwable) -> Unit = {},
+    private val onWorkingDirectory: (TerminalWorkingDirectory?) -> Unit = {},
+    private val onProgress: (TerminalProgress) -> Unit = {},
+    private val onDiagnostic: (String) -> Unit = {},
+    private val writeLimits: TerminalWriteLimits = TerminalWriteLimits()
+) : AsyncCloseable {
+    private val snapshots = TerminalSnapshotPool()
+    private val searches = TerminalSearchExecutor()
+    private val outgoing = TerminalWriteQueue()
+    private val writeSpace = Channel<Unit>(1L)
+    private var writingBytes = 0L
+    private var retainedPasteBytes = 0L
+    private var nextPaste = 0L
+    private val pastes = HashMap<Long, TerminalPaste>()
+    private val writeReady = Channel<Unit>(1L)
+    private var requestedSize: TerminalModelSize? = None
+    private var closed = false
+    private var modelFailure: Throwable? = None
+    private var childExited = false
+    private var inputEnded = false
+    private var driver: Job? = None
+    private var observer: (() -> Unit)? = None
+    private val observers = ArrayList<SessionObservation>()
+    private var current = TerminalSessionState.Running
+    private var deadlineScope: CoroutineScope? = None
+    private var synchronizationDeadline: Job? = None
+    private var deadlineGeneration = -1L
+    private var viewClipboard: TerminalClipboardAdapter? = None
+    private val clipboardBridge = TerminalClipboardBridge(
+        outgoing, { activeClipboard() },
+        { expire -> clipboardDeadline(expire) },
+        {
+            writeReady.trySend(Unit);
+            writeSpace.trySend(Unit);
+            Unit
+        }, { error -> onHostServiceError(error) }
+    )
+
+    public val state: TerminalSessionState get() = current
+    private fun activeClipboard(): TerminalClipboardAdapter? = when (configuredClipboard) {
+        case Some(_) -> configuredClipboard
+        case None -> viewClipboard
+    }
+    /** The last delivered immutable presentation; this never reads the background mutable core. */
+    public val reading: TerminalReading get() = model.current.reading
+    internal val keyboardFlags: Int get() = model.current.keyboardFlags
+    internal val alternateScroll: Boolean get() = model.current.alternateScroll
+    public val mouseReporting: Boolean get() = model.current.mouseReporting
+    public val metadata: TerminalMetadata get() = model.current.metadata
+    public val ambiguousWidth: TerminalAmbiguousWidth get() = model.current.ambiguousWidth
+    public fun snapshot(): TerminalSnapshot = snapshots.acquire(reading)
+    /** Captures committed text; asynchronous pages scan on a separate, bounded search worker. */
+    public fun search(
+        query: String,
+        options: TerminalSearchOptions = TerminalSearchOptions()
+    ): TerminalAsyncSearch {
+        val snapshot = snapshot()
+        try {
+            return searches.create(snapshot.search(query, options))
+        } finally {
+            snapshot.close()
+        }
+    }
+    internal fun track(
+        range: TerminalRange,
+        kind: TerminalTrackingKind,
+        reading: TerminalReading
+    ): TerminalTrackedRange = model.track(range, kind, reading)
+    /** Completes after final PTY output is published. Each waiter can cancel independently. */
+    public suspend fun awaitExit(): TerminalSessionState {
+        if (!running) return state
+        val result = Channel<TerminalSessionState>(1L)
+        val subscription = observe {
+            if (!running) result.trySend(state);
+            Unit
+        }
+        try {
+            return result.receive()
+        } finally {
+            subscription.dispose()
+            result.close()
+        }
+    }
+
+    internal fun observe(changed: () -> Unit): Disposable {
+        val observation = SessionObservation(changed)
+        observers.add(observation)
+        return ViewAttachment {
+            observation.active = false;
+            for (index in 0L..<observers.size) {
+                if (observers[index] === observation) {
+                    observers.removeAt(index);
+                    break
+                }
+            }
+            Unit
+        }
+    }
+    private fun notifyObservers() {
+        for (observation in observers.toArray())
+            if (observation.active) observation.changed()
+        observer?.invoke()
+    }
+    public fun setColors(colors: TerminalColors) {
+        if (!closed && !model.isClosing) model.post(TerminalModelCommand.Colors(colors))
+    }
+    public fun setAmbiguousWidth(width: TerminalAmbiguousWidth) {
+        if (!closed && !model.isClosing) model.post(TerminalModelCommand.Width(width))
+    }
+
+    private val running: Boolean
+        get() = when (current) {
+            case Running -> true
+            case _ -> false
+        }
+
+    public companion object {
+        /** Starts a session in an application running through Application.runWithAsyncio. */
+        public suspend fun start(
+            command: Command,
+            columns: Long = 80L,
+            rows: Long = 24L,
+            historyLimit: Long = 10000L,
+            searchPath: Boolean = false,
+            ambiguousWidth: TerminalAmbiguousWidth = TerminalAmbiguousWidth.Narrow,
+            onTitle: (String) -> Unit = {},
+            onBell: () -> Unit = {},
+            synchronizedOutputTimeout: Duration = Duration.seconds(1L),
+            clipboardPolicy: TerminalClipboardPolicy = TerminalClipboardPolicy(),
+            clipboard: TerminalClipboardAdapter? = None,
+            clipboardReadTimeout: Duration = Duration.seconds(1L),
+            onHostServiceError: (Throwable) -> Unit = {},
+            onWorkingDirectory: (TerminalWorkingDirectory?) -> Unit = {},
+            onProgress: (TerminalProgress) -> Unit = {},
+            onDiagnostic: (String) -> Unit = {},
+            graphics: TerminalGraphicsSupport = TerminalGraphicsSupport(sixel = true, kitty = true),
+            imageLimits: TerminalImageLimits = TerminalImageLimits(),
+            writeLimits: TerminalWriteLimits = TerminalWriteLimits()
+        ): TerminalEmulatorSession {
+            val application = currentApplicationScope()
+            val loop = currentEventLoop()
+            requirePtySize(columns, rows)
+            if (synchronizedOutputTimeout <= Duration.ZERO || clipboardReadTimeout <= Duration.ZERO)
+                throw IllegalArgumentException(Some("terminal service timeouts must be positive"))
+            val model = TerminalModel
+                .create {
+                    Terminal(
+                        columns, rows, historyLimit, clipboardPolicy = clipboardPolicy,
+                        ambiguousWidth = ambiguousWidth, graphics = graphics, imageLimits =
+                            imageLimits, imageDecoder = Some(TerminalCpuImageDecoder())
+                    )
+                }
+            val pty = try {
+                loop.spawnPty(command, columns, rows, searchPath)
+            } catch (error: Throwable) {
+                model.close()
+                throw error
+            }
+            val session = try {
+                TerminalEmulatorSession(
+                    model,
+                    pty,
+                    onTitle,
+                    onBell,
+                    synchronizedOutputTimeout, clipboard, clipboardReadTimeout, onHostServiceError,
+                    onWorkingDirectory, onProgress, onDiagnostic, writeLimits
+                )
+            } catch (error: Throwable) {
+                nonCancellableScope {
+                    try {
+                        pty.close()
+                    } finally {
+                        model.close()
+                    }
+                }
+                throw error
+            }
+            try {
+                session.launch(application)
+            } catch (error: Throwable) {
+                session.close()
+                throw error
+            }
+            return session
+        }
+    }
+
+    internal fun launch(scope: CoroutineScope) {
+        val session = this
+        model
+            .start(
+                scope,
+                { value -> session.apply(value) },
+                { error -> session.modelFailed(error) }
+            )
+        driver = Some(scope.launch { session.run() })
+    }
+
+    private fun modelFailed(error: Throwable) {
+        modelFailure = Some(error)
+        driver?.cancel()
+    }
+
+    /** Enqueues input after all previously accepted model operations, using their resulting modes. */
+    public fun send(input: TerminalInput) {
+        if (!running || childExited || closed || model.isClosing) return
+        when (input) {
+            case Paste(val text) -> {
+                paste(text);
+                Unit
+            }
+
+            case _ -> model.post(TerminalModelCommand.Input(input))
+        }
+    }
+
+    internal fun pasteFromView(text: String) {
+        try {
+            paste(text)
+        } catch (error: IllegalStateException) {
+            onHostServiceError(error)
+        } catch (error: IllegalArgumentException) {
+            onHostServiceError(error)
+        }
+    }
+
+    /** Reserves one ordered position. Cancellation closes an already opened bracket before later input. */
+    public fun paste(text: String): TerminalPaste {
+        if (pastes.size >=
+            writeLimits.maxPastes ||
+            text.byteLength >
+            writeLimits.maxPasteBytes -
+            retainedPasteBytes
+        )
+            throw IllegalStateException(Some("terminal paste limit exceeded"))
+        val size = text.byteLength
+        val id = nextPaste
+        nextPaste += 1L
+        retainedPasteBytes += size
+        val source = TerminalPaste(
+            text,
+            {
+                retainedPasteBytes -= size;
+                pastes.remove(id);
+                Unit
+            }
+        )
+        if (!running || childExited || closed || model.isClosing) {
+            source.retire();
+            return source
+        }
+        pastes[id] = source
+        try {
+            model.post(TerminalModelCommand.PasteMarker(id))
+        } catch (error: Throwable) {
+            source.retire()
+            throw error
+        }
+        return source
+    }
+
+    /** Stops the remaining text in active or queued pastes. Already written bytes remain ordered. */
+    public fun cancelPastes(): Boolean {
+        var cancelled = false
+        for (paste in pastes.values) {
+            if (paste.cancellable) {
+                paste.cancel();
+                cancelled = true
+            }
+        }
+        return cancelled
+    }
+
+    internal fun requestSize(columns: Long, rows: Long, pixels: TerminalPixelSize? = None) {
+        requirePtySize(columns, rows)
+        if (closed || model.isClosing) return
+        val next = TerminalModelSize(columns, rows, pixels)
+        if (requestedSize == Some(next) || (requestedSize == None && model.current.size == next))
+            return
+        model.post(TerminalModelCommand.Resize(next, operatingSystem != OperatingSystem.Windows))
+        requestedSize = Some(next)
+    }
+
+    internal fun attach(
+        clipboard: TerminalClipboardAdapter? = None,
+        changed: () -> Unit
+    ): Disposable {
+        when (observer) {
+            case Some(_) -> throw IllegalStateException(Some("terminal session already has a view"))
+            case None -> {}
+        }
+        observer = Some(changed)
+        viewClipboard = clipboard
+        return ViewAttachment {
+            observer = None
+            when (clipboard) {
+                case Some(val adapter) ->
+                    when (configuredClipboard) {
+                        case None -> clipboardBridge.detach(adapter)
+                        case Some(_) -> {}
+                    }
+                case None -> {}
+            }
+            viewClipboard = None
+        }
+    }
+
+    public override suspend fun close() {
+        closed = true
+        stopWriting()
+        val session = this
+        nonCancellableScope {
+            session.clipboardBridge.close()
+            session.driver?.cancel()
+            try {
+                session.pty.close()
+                session.driver?.join()
+            } finally {
+                try {
+                    session.model.close()
+                } finally {
+                    session.searches.close()
+                }
+            }
+            if (session.running) session.publish(TerminalSessionState.Closed)
+            Unit
+        }
+    }
+
+    private fun stopWriting() {
+        inputEnded = true
+        outgoing.clear()
+        val remaining = ArrayList<TerminalPaste>()
+        for (paste in pastes.values)
+            remaining.add(paste)
+        for (paste in remaining)
+            paste.retire()
+        writeSpace.trySend(Unit)
+    }
+
+    private suspend fun room(bytes: Long): Boolean {
+        while (!closed && !inputEnded && !childExited) {
+            if (outgoing.size <
+                writeLimits.maxEntries &&
+                bytes <=
+                writeLimits.maxQueuedBytes -
+                outgoing.pendingBytes -
+                writingBytes
+            )
+                return true
+            writeSpace.receive()
+        }
+        return false
+    }
+
+    private suspend fun enqueue(bytes: Array<Byte>) {
+        var offset = 0L
+        while (offset < bytes.size) {
+            val length = clamp(bytes.size - offset, 1L, 8192L)
+            if (!room(length)) return
+            val start = offset
+            outgoing
+                .append(
+                    if (length == bytes.size)
+                        bytes
+                    else
+                        Array<Byte>(length) { index -> bytes[start + index] }
+                )
+            writeReady.trySend(Unit)
+            offset += length
+        }
+    }
+
+    private suspend fun run() {
+        val session = this
+        val result: TerminalSessionState = try {
+            coroutineScope<TerminalSessionState> {
+                val scope = this
+                session.deadlineScope = Some(scope)
+                val output = scope.async { session.readOutput() }
+                val child = scope
+                    .async {
+                        val status = session.pty.wait()
+                        session.childExited = true
+                        session.writeSpace.trySend(Unit)
+                        status
+                    }
+                val input = scope.launch { session.writeInput() }
+                val ended = try {
+                    val status = child.await()
+                    output.await()
+                    TerminalSessionState.Exited(status)
+                } finally {
+                    input.cancel()
+                    session.synchronizationDeadline?.cancel()
+                    session.synchronizationDeadline = None
+                    session.clipboardBridge.close()
+                    session.deadlineScope = None
+                }
+                ended
+            }
+        } catch (_: CancellationException) {
+            TerminalSessionState.Closed
+        } catch (error: Throwable) {
+            TerminalSessionState.Failed(error)
+        }
+        val finalState = nonCancellableScope { session.finishSession(result) }
+        publish(finalState)
+    }
+
+    private suspend fun finishSession(initial: TerminalSessionState): TerminalSessionState {
+        var result = when (modelFailure) {
+            case Some(val error) -> TerminalSessionState.Failed(error)
+            case None -> initial
+        }
+        try {
+            pty.close()
+        } catch (error: Throwable) {
+            result = sessionFailure(result, error)
+        }
+        stopWriting()
+        if (!model.isClosing) {
+            try {
+                model.submit(TerminalModelCommand.Finish)
+            } catch (error: Throwable) {
+                result = sessionFailure(result, modelFailure ?: error)
+            }
+        }
+        return result
+    }
+
+    private fun publish(state: TerminalSessionState) {
+        current = state
+        notifyObservers()
+    }
+
+    private suspend fun readOutput() {
+        val buffer = NativeByteBuffer.allocate(8192L)
+        try {
+            while (true) {
+                buffer.clear()
+                val count = pty.readInto(buffer)
+                if (count == 0L) {
+                    model.submit(TerminalModelCommand.Finish)
+                    return
+                }
+                model.submit(TerminalModelCommand.Feed(buffer.readBytes(count)))
+            }
+        } finally {
+            buffer.close()
+        }
+    }
+
+    private suspend fun apply(publication: TerminalModelPublication) {
+        val update = publication.update
+        for (effect in update.effects) {
+            when (effect) {
+                case Reply(val bytes) -> enqueue(bytes)
+                case Title(val title) -> onTitle(title)
+                case Bell -> onBell()
+
+                case ClipboardReadRequested(val request) -> {
+                    val budget = ((request.maxBytes + 2L) / 3L) * 4L + 24L
+                    if (budget > writeLimits.maxQueuedBytes)
+                        enqueue(request.reply(None))
+                    else if (room(budget)) clipboardBridge.read(request, budget)
+                }
+
+                case ClipboardWriteRequested(val request) -> clipboardBridge.write(request)
+                case WorkingDirectoryChanged(val directory) -> onWorkingDirectory(directory)
+                case ProgressChanged(val progress) -> onProgress(progress)
+                case Diagnostic(val message) -> onDiagnostic(message)
+            }
+        }
+        when (publication.pasteMarker) {
+            case Some(val id) -> {
+                val source = pastes[id]
+                when (source) {
+                    case Some(val value) -> {
+                        if (room(8192L)) {
+                            value.bracketed = publication.bracketedPaste
+                            outgoing.paste(value)
+                            writeReady.trySend(Unit)
+                        } else
+                            value.retire()
+                    }
+
+                    case None -> {}
+                }
+            }
+
+            case None -> {}
+        }
+        enqueue(publication.input)
+        if (publication.completedResize != None && requestedSize == publication.completedResize)
+            requestedSize = None
+        updateSynchronizationDeadline(publication)
+        if (update.changed || publication.binding != None) notifyObservers()
+        if (publication.resizePty && running && !childExited && !closed) {
+            try {
+                pty.resize(publication.size.columns, publication.size.rows)
+            } catch (_: IoClosedException) {
+                childExited = true
+            }
+        }
+    }
+
+    private fun clipboardDeadline(expire: () -> Unit): Disposable? {
+        val scope = deadlineScope ?: return None
+        val duration = clipboardReadTimeout
+        return Some(
+            JobDisposable(
+                scope
+                    .launch {
+                        currentEventLoop().sleep(duration)
+                        expire()
+                    }
+            )
+        )
+    }
+
+    private fun updateSynchronizationDeadline(publication: TerminalModelPublication) {
+        if (publication.synchronizedSince == None) {
+            synchronizationDeadline?.cancel()
+            synchronizationDeadline = None
+            return
+        }
+        val generation = publication.synchronizationGeneration
+        if (generation == deadlineGeneration) return
+        val scope = deadlineScope ?: return
+        deadlineGeneration = generation
+        synchronizationDeadline?.cancel()
+        val session = this
+        val deadline = publication.synchronizedSince!! + synchronizedOutputTimeout
+        synchronizationDeadline = Some(
+            scope
+                .launch {
+                    val remaining = deadline - MonotonicTimeSource.now()
+                    if (remaining > Duration.ZERO) currentEventLoop().sleep(remaining)
+                    if (!session.closed && !session.model.isClosing) {
+                        session.synchronizationDeadline = None
+                        session
+                            .model
+                            .submit(TerminalModelCommand.ReleaseSynchronization(generation))
+                    }
+                }
+        )
+    }
+
+    private suspend fun writeInput() {
+        val buffer = NativeByteBuffer.allocate(8192L)
+        try {
+            while (true) {
+                writeReady.receive()
+                while (outgoing.size != 0L) {
+                    val bytes = outgoing.take() ?: break
+                    writingBytes = bytes.size
+                    var offset = 0L
+                    while (offset < bytes.size) {
+                        buffer.clear()
+                        val remaining = bytes.size - offset
+                        val count = if (remaining < 8192L) remaining else 8192L
+                        buffer.writeBytes(bytes, offset, count)
+                        pty.writeFully(buffer)
+                        offset += count
+                    }
+                    writingBytes = 0L
+                    writeSpace.trySend(Unit)
+                    yieldCoroutine()
+                }
+            }
+        } catch (error: PlatformException) {
+            if (error.kind != PlatformErrorKind.BrokenPipe) throw error
+            clipboardBridge.close()
+            stopWriting()
+        } finally {
+            buffer.close()
+        }
+    }
+}
+
+private fun sessionFailure(previous: TerminalSessionState, error: Throwable): TerminalSessionState =
+    when (previous) {
+        case Failed(val primary) ->
+            if (primary === error)
+                previous
+            else
+                TerminalSessionState.Failed(ResourceUseException(primary, error))
+        case _ -> TerminalSessionState.Failed(error)
+    }
+
+private class JobDisposable(private val job: Job) : Disposable {
+    public override fun dispose() {
+        job.cancel()
+    }
+}
+
+private class ViewAttachment(private val detach: () -> Unit) : Disposable {
+    private var active = true
+    public override fun dispose() {
+        if (active) {
+            active = false
+            detach()
+        }
+    }
+}
+
+private class SessionObservation(val changed: () -> Unit) {
+    var active = true
+}
