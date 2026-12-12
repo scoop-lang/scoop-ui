@@ -61,7 +61,7 @@ InputScope 处理传播、默认动作、焦点和接触归属，识别策略由
 | Cone | 目录 | 接口与依赖 |
 | --- | --- | --- |
 | `scoop.tests:surface-native` | `test-native` | 原生窗口、输入注入、caret 和帧观察；直接依赖 window 和窗口测试辅助，支持 macOS / Windows。 |
-| `scoop.tests:surface-pixels` | `test-pixels` | `sampleCanvasPixel` 读取真实 Ganesh Canvas，依赖 graphics 和配套 Skia 开发头文件，支持 macOS ARM64、macOS x86-64 和 Linux GNU x86-64。 |
+| `scoop.tests:surface-pixels` | `test-pixels` | `sampleCanvasPixel` 读取真实 Ganesh Canvas，依赖 graphics 和配套 Skia 开发头文件，支持 macOS 和 Linux GNU 的 ARM64、x86-64 目标。 |
 
 Grid 等只需要 `ViewProbe`、`FrameProbe` 和输入辅助的测试声明 `surface-native`。实际读取 Canvas 像素的测试单独声明 `surface-pixels`；需要两类接口时分别声明两个依赖。源码包保持 `scoop.tests.surface`，依赖坐标负责选择提供所需接口的 Cone。
 
