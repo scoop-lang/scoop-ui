@@ -1,0 +1,265 @@
+package scoop.examples.terminal
+
+import scoop.collections.HashMap
+import scoop.graphics.Rect
+import scoop.platform.process.*
+import scoop.platform.system.*
+import scoop.terminal.emulator.*
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.ui.terminal.*
+import scoop.window.*
+
+internal val tabWidth = 196.0
+
+internal class DemoTab(val key: ViewKey, val profile: ShellProfile) {
+    val title = state(profile.name)
+    val terminal = state<TerminalEmulatorSession?>(None)
+    val notice = state("正在启动…")
+    val focus = FocusHandle()
+    var controller: TerminalViewController? = None
+    var find: TabFind? = None
+    var previousCommandId: Long? = None
+    var runner: Job? = None
+    var disposal: Job? = None
+    var mounted = false
+    var removed = false
+
+    fun detach() {
+        mounted = false
+        if (removed) disposeController()
+    }
+    fun disposeController() {
+        controller?.close()
+        controller = None
+    }
+}
+
+internal class TerminalWorkspace(
+    val settings: DemoSettings,
+    val window: Window,
+    val jobs: CoroutineScope,
+    val theme: ThemeSource = demoTheme(),
+    private val exit: () -> Unit
+) {
+    val tabs = state<Array<DemoTab>>([])
+    private val active = state<DemoTab?>(None)
+    val strip = ScrollState()
+    val menuOpen = state(false)
+    private val entries = HashMap<ViewKey, DemoTab>()
+    private var counter = 0L
+    var closing = false
+    val selected: DemoTab? get() = active.value
+    val blurredTitleBar = configureDemoBackdrop(window)
+
+    fun open(profile: ShellProfile) {
+        if (closing) return
+        counter += 1L
+        val tab = DemoTab(ViewKey.Number(counter), profile)
+        entries[tab.key] = tab
+        val old = tabs.value
+        tabs.value = Array<DemoTab>(old.size + 1L) { i -> if (i == old.size) tab else old[i] }
+        select(old.size)
+        val owner = this
+        tab.runner = Some(jobs.launch { owner.runTab(tab, profile) })
+    }
+
+    private suspend fun runTab(tab: DemoTab, profile: ShellProfile) {
+        try {
+            val session = TerminalEmulatorSession
+                .start(
+                    profile.launch(settings.term), searchPath = true,
+                    historyLimit = settings.history, onTitle = { caption -> rename(tab, caption) },
+                    onHostServiceError = { error ->
+                        if (!tab.removed) tab.notice.value = demoError(error, "终端服务出错")
+                    }
+                )
+            if (tab.removed) {
+                session.close();
+                return
+            }
+            val controller = TerminalViewController(session)
+            tab.controller = Some(controller)
+            val find = TabFind(session, controller, jobs)
+            tab.find = Some(find)
+            controller.onChanged = { change ->
+                when (change) {
+                    case SearchContentChanged(_, _) -> find.contentChanged();
+                    case _ -> {}
+                }
+            }
+            tab.notice.value = settings.loadError ?: ""
+            tab.terminal.value = Some(session)
+            val state = session.awaitExit()
+            if (!tab.removed) tab.notice.value = sessionNotice(state)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            if (!tab.removed) tab.notice.value = demoError(error, "启动终端失败")
+        }
+    }
+
+    private fun rename(tab: DemoTab, caption: String) {
+        if (tab.removed) return
+        val title = if (caption == "")
+            tab.profile.name
+        else if (caption.charLength > 128L) caption.slice(0L, 128L) else caption
+        if (tab.title.value == title) return
+        tab.title.value = title
+        if (selected?.key == Some(tab.key)) window.setTitle(title + " — Scoop Terminal")
+    }
+    private fun indexOf(tab: DemoTab): Long {
+        val list = tabs.value
+        for (i in 0L..<list.size)
+            if (list[i] === tab) return i
+        return -1L
+    }
+    fun cycle(step: Long) {
+        val tab = selected ?: return
+        val count = tabs.value.size
+        select((indexOf(tab) + step + count) % count)
+    }
+    fun select(index: Long) {
+        val list = tabs.value
+        if (index < 0L || index >= list.size) return
+        val tab = list[index]
+        active.value = Some(tab)
+        window.setTitle(tab.title.value + " — Scoop Terminal")
+        strip.reveal(Rect(index.toDouble() * tabWidth, 0.0, tabWidth, tabHeight))
+        focusSelected()
+    }
+    fun focusSelected() {
+        val tab = selected ?: return
+        if (tab.find?.opened?.value == Some(true))
+            tab.find?.focus?.requestFocus()
+        else
+            tab.focus.requestFocus()
+    }
+    fun closeSelected() {
+        val tab = selected ?: return;
+        closeTab(tab)
+    }
+    fun closeTab(tab: DemoTab) {
+        val index = indexOf(tab)
+        if (index < 0L) return
+        val old = tabs.value
+        val next = Array<DemoTab>(old.size - 1L) { i -> old[if (i < index) i else i + 1L] }
+        tabs.value = next
+        retire(tab)
+        if (next.size == 0L) {
+            active.value = None;
+            shutdown()
+        } else if (selected?.key == Some(tab.key))
+            select(if (index < next.size) index else next.size - 1L)
+    }
+    private fun retire(tab: DemoTab): Job {
+        when (tab.disposal) {
+            case Some(val existing) -> return existing;
+            case None -> {}
+        }
+        tab.removed = true
+        tab.find?.close()
+        if (!tab.mounted) tab.disposeController()
+        val registry = entries
+        val task = jobs
+            .launch {
+                try {
+                    tab.terminal.value?.close()
+                } finally {
+                    tab.runner?.join();
+                    registry.remove(tab.key)
+                }
+                Unit
+            }
+        tab.disposal = Some(task)
+        return task
+    }
+    fun shutdown() {
+        if (closing) return
+        closing = true
+        val pending = ArrayList<Job>()
+        for (tab in entries.values)
+            pending.add(retire(tab))
+        val finish = exit
+        jobs
+            .launch {
+                try {
+                    for (task in pending)
+                        task.join()
+                } finally {
+                    finish()
+                }
+            }
+    }
+    fun restart(tab: DemoTab) {
+        open(tab.profile)
+        closeTab(tab)
+    }
+    fun editSettings() {
+        val tab = selected ?: return
+        val path = settings.path
+        jobs
+            .launch {
+                try {
+                    blocking { editSettingsFile(path) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    if (!tab.removed) tab.notice.value = demoError(error, "打开配置文件失败")
+                }
+            }
+    }
+
+    fun previousCommand() {
+        val tab = selected ?: return
+        val reading = tab.terminal.value?.reading ?: return
+        val blocks = reading.commands(0L, reading.commandCount)
+        var i = blocks.size
+        while (i > 0L) {
+            i -= 1L
+            val block = blocks[i]
+            val point = block.prompt ?: continue
+            if (block.state ==
+                TerminalCommandState.Editing ||
+                block.id >=
+                (tab.previousCommandId ?: Long.MAX_VALUE)
+            )
+                continue
+            tab.previousCommandId = Some(block.id)
+            tab.controller?.reveal(TerminalRange(point, point), TerminalRevealAlignment.Start)
+            return
+        }
+        tab.previousCommandId = None
+    }
+    fun copyOutput() {
+        val tab = selected ?: return
+        val reading = tab.terminal.value?.reading ?: return
+        var index = reading.commandCount
+        while (index > 0L) {
+            index -= 1L
+            val block = reading.commands(index, 1L)[0L]
+            val start = block.output ?: continue
+            val end = block.end ?: continue
+            val text = reading.text(TerminalRange(start, end)) ?: continue
+            window.clipboard.writeText(text)
+            return
+        }
+    }
+}
+
+private fun sessionNotice(state: TerminalSessionState): String = when (state) {
+    case Exited(val status) ->
+        when (status) {
+            case ExitStatus.Exited(val code) -> f"进程已退出，退出码 ${code}"
+            case ExitStatus.Signaled(val signal) -> f"进程已结束，信号 ${signal}"
+        }
+    case Failed(val error) -> demoError(error, "会话失败")
+    case Closed -> "会话已关闭"
+    case Running -> ""
+}
+
+internal fun demoError(error: Throwable, fallback: String): String = if (error is Exception)
+    error.message ?: fallback
+else
+    fallback

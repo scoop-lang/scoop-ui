@@ -1,0 +1,206 @@
+package scoop.examples.terminal
+
+import scoop.asyncio.*
+import scoop.json.Json
+import scoop.platform.fs.*
+import scoop.platform.env.currentDirectory
+import scoop.platform.process.ExitStatus
+import scoop.platform.system.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.terminal.emulator.*
+import scoop.test.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.terminal.*
+import scoop.window.*
+import scoop.window.asyncio.*
+
+@Test
+private class TerminalWorkspaceTest {
+    @Test fun profilesPreserveArgumentsAndResolveDirectoriesFromTheSettingsFile() {
+        val file = currentDirectory()
+            .resolve(Path.fromString("src/scoop.ui.terminal/examples/demo/settings.json"))
+        val config = parseSettings(
+            Json
+                .parse(
+                    """{"defaultProfile":"Other","profiles":[{"name":"Primary"},{"name":"Other","command":["example","arg with spaces"],"startingDirectory":"subdir"}],"historySize":23,"term":"fixture-term"}"""
+                ),
+            file,
+            OsString.fromString("system"),
+            "fallback"
+        )
+        assertEquals("Other", config.defaultProfile.name)
+        assertEquals(OsString.fromString("arg with spaces"), config.defaultProfile.argv[1L])
+        assertEquals(
+            Some(file.parent!!.resolve(Path.fromString("subdir"))),
+            config.defaultProfile.directory
+        )
+        assertEquals(23L, config.history)
+        assertEquals("fixture-term", config.term)
+        assertFailsWith<IllegalArgumentException> {
+            parseSettings(
+                Json.parse("""{"profiles":[{"name":"A"},{"name":"A"}]}"""),
+                file,
+                OsString.fromString("system"),
+                "fallback"
+            );
+            Unit
+        }
+    }
+
+    @Test(useProcess = true)
+    fun tabsKeepIndependentPtysAndRefreshAnInitiallyEmptySearch() {
+        val probe = WorkspaceProbe()
+        UiHost { host, active, event ->
+            when (event) {
+                case Resumed ->
+                    currentApplicationScope()
+                        .launch {
+                            try {
+                                probe.run(host, active)
+                            } finally {
+                                active.requestExit()
+                            }
+                        }
+                case _ -> {}
+            }
+            Unit
+        }
+            .use { host -> Application().runWithAsyncio(host) }
+        assertTrue(probe.finished)
+    }
+}
+
+private class WorkspaceProbe {
+    var finished = false
+    private var drained = false
+
+    suspend fun run(host: UiHost, app: ActiveApplication) {
+        val config = parseSettings(
+            Json.parse("{}"),
+            Path.fromString("settings.json"),
+            OsString.fromString("shell"),
+            "xterm-256color"
+        )
+        val window = app.createWindow(windowAttributes { size = LogicalSize(760.0, 460.0) })
+        val workspace = TerminalWorkspace(config, window, currentApplicationScope()) {
+            drained = true
+        }
+        val profile = workspaceProgram()
+        workspace.open(profile)
+        val mounted = host.attach(window, { scope -> WorkspaceView(workspace, scope) })
+        try {
+            window.requestFocus()
+            val first = workspace.selected!!
+            awaitWorkspace("first tab and resize") {
+                first.focus.isAttached &&
+                    first.title.value ==
+                    "ready" &&
+                    first.terminal.value!!.reading.columns !=
+                    80L
+            }
+            val find = first.find!!
+            workspaceKey(host, app, window, KeyCode.KeyF, LogicalKey.Character("f"), true)
+            awaitWorkspace("find shortcut") { find.opened.value }
+            find.editor.replaceAll("output:needle")
+            find.edited()
+            awaitWorkspace("empty search") { find.result.value == "无匹配" && find.focus.isAttached }
+            workspace.open(profile)
+            val second = workspace.selected!!
+            awaitWorkspace("second tab") {
+                second.focus.isAttached && !first.focus.isAttached && second.title.value == "ready"
+            }
+            first.terminal.value!!.send(TerminalInput.Text("needle\r"))
+            awaitWorkspace("background match") { find.result.value == "1 / 1" }
+            val other = second.terminal.value!!.search("output:needle")
+            try {
+                assertEquals(0L, other.nextPage().matches.size)
+            } finally {
+                other.close()
+            }
+            workspaceKey(host, app, window, KeyCode.Tab, LogicalKey.Named(NamedKey.Tab), false)
+            awaitWorkspace("previous tab shortcut") {
+                first.focus.isAttached && find.focus.isAttached
+            }
+            find.close()
+            first.terminal.value!!.send(TerminalInput.Text("stop\r"))
+            when (first.terminal.value!!.awaitExit()) {
+                case Exited(val status) -> assertEquals(ExitStatus.Exited(7), status)
+                case _ -> fail(Some("wrong child exit"))
+            }
+            awaitWorkspace("child exit") { first.notice.value == "进程已退出，退出码 7" }
+            workspace.closeTab(first)
+            awaitWorkspace("close tab") { second.focus.isAttached && !first.mounted }
+            assertEquals(second.key, workspace.selected!!.key)
+            workspaceKey(host, app, window, KeyCode.KeyW, LogicalKey.Character("w"), true)
+            awaitWorkspace("last tab shortcut") { drained }
+            assertTrue(second.removed)
+            finished = true
+        } finally {
+            mounted?.close()
+            workspace.shutdown()
+            awaitWorkspace("workspace shutdown") { drained }
+        }
+    }
+}
+
+private fun workspaceKey(
+    host: UiHost,
+    app: ActiveApplication,
+    window: Window,
+    code: KeyCode,
+    key: LogicalKey,
+    primary: Boolean
+) {
+    val mac = primary && operatingSystem == OperatingSystem.Darwin
+    val sides = ModifierSides(None, None)
+    val mods = Modifiers(
+        primary && !mac,
+        !mac,
+        false,
+        mac,
+        false,
+        false,
+        sides,
+        sides,
+        sides,
+        sides
+    )
+    for (phase in [ElementState.Pressed, ElementState.Released]) {
+        val event = KeyEvent(
+            PhysicalKey.Code(code), key, KeyLocation.Standard, phase, false, mods, false,
+            InputTime.Observed(MonotonicTimeSource.now())
+        )
+        host.onEvent(app, ApplicationEvent.Window(window.id, WindowEvent.Keyboard(event)))
+    }
+}
+
+internal fun workspaceProgram(): ShellProfile {
+    val command = if (operatingSystem == OperatingSystem.Windows)
+        [
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            """$e=[char]27; [Console]::Write("${e}]2;ready`a"); while ($true) { $s=''; do { $k=[Console]::ReadKey($true); if ($k.Key -ne 'Enter') { $s+=$k.KeyChar } } while ($k.Key -ne 'Enter'); if ($s -eq 'stop') { exit 7 }; [Console]::WriteLine('output:'+$s) }"""
+        ]
+    else
+        [
+            "/bin/sh",
+            "-c",
+            """stty -echo; printf '\033]2;ready\007'; while IFS= read -r s; do [ "$s" = stop ] && exit 7; printf 'output:%s\r\n' "$s"; done"""
+        ]
+    return ShellProfile(
+        "Shell",
+        Array<OsString>(command.size) { i -> OsString.fromString(command[i]) }
+    )
+}
+
+private suspend fun awaitWorkspace(stage: String, ready: () -> Boolean) {
+    for (_ in 0L..<400L) {
+        if (ready()) return
+        currentEventLoop().sleep(Duration.milliseconds(20L))
+    }
+    fail(Some("workspace timed out waiting for " + stage))
+}

@@ -1,0 +1,306 @@
+package scoop.examples.terminal
+
+import scoop.collections.HashMap
+import scoop.graphics.Color
+import scoop.graphics.text.FontFeature
+import scoop.json.*
+import scoop.platform.env.*
+import scoop.platform.fs.*
+import scoop.platform.process.*
+import scoop.platform.io.writeText
+import scoop.platform.system.*
+import scoop.ui.terminal.TerminalAppearance
+
+internal struct ShellProfile(
+    val name: String,
+    val argv: Array<OsString>,
+    val directory: Path? = None
+) {
+    fun launch(term: String): Command {
+        val argv = this.argv
+        val directory = this.directory
+        return command(Path.fromOsString(argv[0L])) {
+            for (i in 1L..<argv.size)
+                arg(argv[i])
+            when (directory) {
+                case Some(val dir) -> workingDirectory = dir;
+                case None -> {}
+            }
+            env(OsString.fromString("TERM"), OsString.fromString(term))
+            env(OsString.fromString("TERM_PROGRAM"), OsString.fromString("scoop-terminal"))
+        }
+    }
+}
+
+internal class DemoSettings(
+    val profiles: Array<ShellProfile>,
+    val defaultProfile: ShellProfile,
+    val appearance: TerminalAppearance,
+    val history: Long,
+    val term: String,
+    val path: Path
+) {
+    var loadError: String? = None
+}
+
+internal fun defaultShell(): OsString = if (operatingSystem == OperatingSystem.Windows)
+    environmentVariable("ComSpec") ?: OsString.fromString("cmd.exe")
+else
+    environmentVariable("SHELL") ?: OsString.fromString("/bin/sh")
+
+internal fun settingsPath(): Path {
+    when (environmentVariable("SCOOP_TERMINAL_CONFIG")) {
+        case Some(val path) -> return Path.fromOsString(path)
+        case None -> {}
+    }
+    val base = if (operatingSystem == OperatingSystem.Windows)
+        environmentVariable("LOCALAPPDATA")
+    else
+        environmentVariable("XDG_CONFIG_HOME")
+    val dir = when (base) {
+        case Some(val path) -> Path.fromOsString(path)
+        case None -> (homeDirectory() ?: currentDirectory()).resolve(Path.fromString(".config"))
+    }
+    return dir.resolve(Path.fromString("scoop-terminal/settings.json"))
+}
+
+private fun autoTerm(): String {
+    if (operatingSystem == OperatingSystem.Windows) return "xterm-256color"
+    val probe = command(Path.fromString("infocmp")) {
+        arg(OsString.fromString("scoop-terminal"))
+        stdin = Stdio.Null
+        stdout = Stdio.Null
+        stderr = Stdio.Null
+    }
+    return try {
+        if (probe.spawn(searchPath = true).use { it.wait() } == ExitStatus.Exited(0))
+            "scoop-terminal"
+        else
+            "xterm-256color"
+    } catch (_: PlatformException) {
+        "xterm-256color"
+    }
+}
+
+internal fun parseSettings(
+    root: JsonValue,
+    path: Path,
+    shell: OsString,
+    fallbackTerm: String
+): DemoSettings {
+    if (root.kind != JsonValueKind.Object)
+        throw IllegalArgumentException(Some("settings must be a JSON object"))
+    fun color(key: String, fallback: Color): Color {
+        val text = root[key]?.asString() ?: return fallback
+        if (text.charLength != 7L || text.getCharAt(0L) != '#')
+            throw IllegalArgumentException(Some(key + " requires #RRGGBB"))
+        var value = 0
+        for (i in 1L..6L) {
+            val ch = text.getCharAt(i)
+            val digit = when {
+                ch >= '0' && ch <= '9' -> ch.code - 48
+                ch >= 'a' && ch <= 'f' -> ch.code - 87
+                ch >= 'A' && ch <= 'F' -> ch.code - 55
+                else -> throw IllegalArgumentException(Some(key + " requires #RRGGBB"))
+            }
+            value = value * 16 + digit
+        }
+        return Color(
+            ((value shr 16) and 255).toDouble() / 255.0,
+            ((value shr 8) and 255).toDouble() / 255.0,
+            (value and 255).toDouble() / 255.0
+        )
+    }
+    val profiles = ArrayList<ShellProfile>()
+    val names = HashMap<String, Boolean>()
+    val configured = root["profiles"]
+    when (configured) {
+        case Some(val list) ->
+            for (profile in list.elements()) {
+                val name = profile["name"]?.asString() ?:
+                    throw IllegalArgumentException(Some("missing profile name"))
+                if (name == "" || names[name] != None)
+                    throw IllegalArgumentException(
+                        Some("profile names must be nonempty and unique")
+                    )
+                val args = profile["command"]?.elements()
+                val argv = when (args) {
+                    case Some(val items) ->
+                        Array<OsString>(items.size) { i ->
+                            OsString.fromString(items[i].asString())
+                        }
+                    case None -> [shell]
+                }
+                if (argv.size == 0L || argv[0L] == OsString.fromString(""))
+                    throw IllegalArgumentException(Some("empty profile command"))
+                val dir = profile["startingDirectory"]?.asString()
+                val folder = when (dir) {
+                    case Some(val text) ->
+                        Some((path.parent ?: currentDirectory()).resolve(Path.fromString(text)))
+                    case None -> None
+                }
+                profiles.add(ShellProfile(name, argv, folder))
+                names[name] = true
+            }
+
+        case None -> {
+            profiles
+                .add(
+                    ShellProfile(
+                        Path.fromOsString(shell).fileName?.decodeUtf8Lossy() ?: "Shell",
+                        [shell]
+                    )
+                )
+            if (operatingSystem == OperatingSystem.Windows)
+                profiles
+                    .add(
+                        ShellProfile("Windows PowerShell", [OsString.fromString("powershell.exe")])
+                    )
+        }
+    }
+    if (profiles.size == 0L)
+        throw IllegalArgumentException(Some("at least one shell profile is required"))
+    val preferred = root["defaultProfile"]?.asString() ?: profiles[0L].name
+    var chosen: ShellProfile? = None
+    for (p in profiles)
+        if (p.name == preferred) chosen = Some(p)
+    val fontSize = root["fontSize"]?.asDouble() ?: 14.0
+    val history = root["historySize"]?.asLong() ?: 10000L
+    if (fontSize < 5.0 || fontSize > 96.0 || history < 0L || history > 1000000L)
+        throw IllegalArgumentException(Some("fontSize or historySize outside supported range"))
+    val defaults = TerminalAppearance()
+    val families = when (root["fontFace"]) {
+        case Some(val value) -> {
+            val family = value.asString()
+            if (family == "") throw IllegalArgumentException(Some("fontFace must be nonempty"))
+            [family, "monospace"]
+        }
+
+        case None ->
+            [
+                "Cascadia Code",
+                "Fira Code",
+                "Cascadia Mono",
+                "Menlo",
+                "Consolas",
+                "DejaVu Sans Mono",
+                "monospace"
+            ]
+    }
+    val features = configuredFontFeatures(root["fontFeatures"])
+    val theme = defaults.{
+        families: families,
+        fontSize: fontSize,
+        fontFeatures: features,
+        background: color("background", Color(0.047, 0.047, 0.047)),
+        foreground: color("foreground", Color(0.8, 0.8, 0.8))
+    }
+    val term = root["term"]?.asString() ?: fallbackTerm
+    if (term == "") throw IllegalArgumentException(Some("term must be nonempty"))
+    return DemoSettings(
+        profiles.toArray(),
+        chosen ?: throw IllegalArgumentException(Some("unknown defaultProfile")),
+        theme,
+        history,
+        term,
+        path
+    )
+}
+
+internal fun loadSettings(path: Path): DemoSettings {
+    val shell = defaultShell()
+    val term = autoTerm()
+    return try {
+        ensureSettingsFile(path)
+        val root = Json.parse(path.readText())
+        parseSettings(root, path, shell, term)
+    } catch (error: Exception) {
+        val defaults = parseSettings(Json.parse("{}"), path, shell, term)
+        defaults.loadError = Some(
+            "配置文件未能加载，已使用默认设置。" + (error.message ?: path.toOsString().decodeUtf8Lossy())
+        )
+        defaults
+    }
+}
+
+internal fun ensureSettingsFile(path: Path) {
+    if (!path.exists()) {
+        path.parent?.createDirectories()
+        try {
+            File
+                .open(
+                    path,
+                    OpenOptions(read = false, write = true, create = true, createNew = true)
+                )
+                .use { file ->
+                    file
+                        .writeText(
+                            """{
+  "fontFace": "Cascadia Code",
+  "fontSize": 14,
+  "fontFeatures": {
+    "liga": 1,
+    "calt": 1
+  },
+  "background": "#0C0C0C",
+  "foreground": "#CCCCCC",
+  "historySize": 10000
+}
+"""
+                        )
+                }
+        } catch (error: PlatformException) {
+            if (error.kind != PlatformErrorKind.AlreadyExists) throw error
+        }
+    }
+}
+
+internal fun editSettingsFile(path: Path) {
+    ensureSettingsFile(path)
+    val app = when (operatingSystem) {
+        case Darwin -> "/usr/bin/open"
+        case Windows -> "explorer.exe"
+        case _ -> "xdg-open"
+    }
+    val launch = command(Path.fromString(app)) {
+        if (operatingSystem == OperatingSystem.Darwin) arg(OsString.fromString("-t"))
+        arg(path.toOsString())
+        stdin = Stdio.Null
+    }
+    val status = launch.spawn(searchPath = true).use { it.wait() }
+    if (operatingSystem != OperatingSystem.Windows && status != ExitStatus.Exited(0))
+        throw IllegalStateException(Some("无法打开配置文件 " + path.toOsString().decodeUtf8Lossy()))
+}
+
+private fun configuredFontFeatures(configured: JsonValue?): Array<FontFeature> {
+    val value = configured ?: return []
+    if (value.kind != JsonValueKind.Object)
+        throw IllegalArgumentException(Some("fontFeatures must be an object"))
+    val features = ArrayList<FontFeature>()
+    for ((tag, setting) in value.members()) {
+        if (tag.byteLength != 4L)
+            throw IllegalArgumentException(Some("fontFeatures tags require four ASCII characters"))
+        for (character in tag)
+            if (character.code < 32 || character.code > 126)
+                throw IllegalArgumentException(Some("invalid fontFeatures tag: " + tag))
+        val number = try {
+            setting.asLong()
+        } catch (_: Exception) {
+            throw IllegalArgumentException(
+                Some("fontFeatures." + tag + " requires a nonnegative integer")
+            )
+        }
+        if (number < 0L || number > Int.MAX_VALUE.toLong())
+            throw IllegalArgumentException(
+                Some("fontFeatures." + tag + " outside supported integer range")
+            )
+        features.add(FontFeature(tag, number.toInt()))
+    }
+    return features.toArray()
+}
+
+internal fun initialProfile(args: Array<OsString>, fallback: ShellProfile): ShellProfile {
+    if (args.size < 2L) return fallback
+    val argv = Array<OsString>(args.size - 1L) { i -> args[i + 1L] }
+    return ShellProfile(Path.fromOsString(argv[0L]).fileName?.decodeUtf8Lossy() ?: "Shell", argv)
+}

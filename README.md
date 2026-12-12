@@ -1,6 +1,6 @@
 # scoop-ui
 
-本仓库维护 20 个 Scoop Cone。每个库的源码、原生胶水、测试和示例位于同一 `src/scoop.*` 目录。根 `Cone.toml` 列出工作区成员。
+本仓库维护 21 个 Scoop Cone。每个库的源码、原生胶水、测试和示例位于同一 `src/scoop.*` 目录。根 `Cone.toml` 列出工作区成员。
 
 ## 开发
 
@@ -12,6 +12,8 @@ scoop test src/scoop.graphics --release
 scoop pm package -p scoop:scoop.graphics --list
 ```
 
+[终端组件及多标签示例](src/scoop.ui.terminal/README.md)通过 registry 依赖 [终端模拟器](https://github.com/scoop-lang/scoop-base-cones/tree/main/src/scoop.terminal.emulator)。
+
 ## 第三方输入
 
 `skia` 位于 `vendor/`。固定版本、上游源码或数据以及第三方许可随各目录维护。
@@ -22,7 +24,7 @@ scoop pm package -p scoop:scoop.graphics --list
 
 ## CI 与 registry 发布
 
-PR 和 `main` 的 CI 在 Linux x86-64、macOS ARM64 和 Windows x64 检查当前平台的工作区源码，运行 Lucide 图标测试。Linux ARM64 作业单独检查 `scoop.graphics`。Linux x86-64 作业还核对图标生成结果、打包所有工作区成员，并走一次 scoop.icons.lucide 的候选包流程。
+PR 和 `main` 的 CI 在 Linux x86-64、macOS ARM64 和 Windows x64 检查当前平台的工作区源码，运行 Lucide 图标和终端组件测试。Linux ARM64 作业单独检查 `scoop.graphics`。Linux x86-64 作业还核对图标生成结果、打包所有工作区成员，并走一次 scoop.icons.lucide 的候选包流程。
 
 每个 Cone 独立发版。先修改并合入对应 `Cone.toml` 的版本，再推送格式为 `<group>/<name>/v<version>` 的标签。下面以 `scoop.icons.lucide 0.1.2` 为例。
 

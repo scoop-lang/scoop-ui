@@ -1,0 +1,230 @@
+package scoop.examples.terminal
+
+import scoop.asyncio.*
+import scoop.graphics.Point
+import scoop.json.Json
+import scoop.math.max
+import scoop.math.min
+import scoop.platform.fs.Path
+import scoop.platform.system.OsString
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.FrameSubmission
+import scoop.test.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.style.ThemeSource
+import scoop.window.*
+import scoop.window.asyncio.*
+
+@Test
+private class TerminalChromeTest {
+    @Test(useProcess = true)
+    fun profileMenuClickDismissalAndActionsKeepTheWorkspaceAlive() {
+        val probe = ChromeProbe(demoTheme())
+        context(probe.theme) {
+            UiHost { host, active, event ->
+                when (event) {
+                    case Resumed ->
+                        currentApplicationScope()
+                            .launch {
+                                try {
+                                    probe.run(host, active)
+                                } finally {
+                                    active.requestExit()
+                                }
+                            }
+                    case _ -> {}
+                }
+                Unit
+            }
+                .use { host -> Application().runWithAsyncio(host) }
+        }
+        assertTrue(probe.finished)
+    }
+}
+
+private class ChromeProbe(val theme: ThemeSource) {
+    var finished = false
+    var frames = 0L
+    private var drained = false
+
+    suspend fun run(host: UiHost, app: ActiveApplication) {
+        val defaults = parseSettings(
+            Json.parse("{}"), Path.fromString("settings.json"),
+            OsString.fromString("shell"), "xterm-256color"
+        )
+        val profile = workspaceProgram()
+        val config = DemoSettings(
+            [profile], profile, defaults.appearance,
+            defaults.history, defaults.term, defaults.path
+        )
+        val window = app.createWindow(windowAttributes { size = LogicalSize(760.0, 460.0) })
+        val workspace = TerminalWorkspace(config, window, currentApplicationScope(), theme) {
+            drained = true
+        }
+        workspace.open(profile)
+        val probe = this
+        val mounted = host.attach(window, { scope -> ChromeRoot(workspace, probe, scope) })!!
+        try {
+            window.requestFocus()
+            val first = workspace.selected!!
+            awaitChrome("initial terminal frame") {
+                first.mounted && first.title.value == "ready" && frames > 0L
+            }
+            if (window.backdropCapabilities().blur)
+                assertTrue(workspace.blurredTitleBar)
+            else
+                assertEquals(1.0, terminalTitleBarColor(workspace).alpha)
+            openMenu(host, app, workspace)
+            chromeKey(host, app, window, KeyCode.Escape, NamedKey.Escape)
+            awaitChrome("escape dismissal") { !workspace.menuOpen.value && first.focus.hasFocus }
+            assertFalse(mounted.isClosed)
+            assertFalse(workspace.closing)
+            openMenu(host, app, workspace)
+            chromeClick(host, app, window, Point(720.0, 430.0))
+            awaitChrome("outside dismissal") { !workspace.menuOpen.value && first.focus.hasFocus }
+            openMenu(host, app, workspace)
+            chromeKey(host, app, window, KeyCode.Enter, NamedKey.Enter)
+            awaitChrome("profile action") {
+                workspace.tabs.value.size ==
+                    2L &&
+                    !workspace.menuOpen.value &&
+                    workspace.selected!!.title.value ==
+                    "ready" &&
+                    workspace.selected!!.focus.hasFocus
+            }
+            assertFalse(first.terminal.value!! === workspace.selected!!.terminal.value!!)
+            openMenu(host, app, workspace)
+            chromeKey(host, app, window, KeyCode.ArrowDown, NamedKey.ArrowDown)
+            chromeKey(host, app, window, KeyCode.Enter, NamedKey.Enter)
+            val find = workspace.selected!!.find!!
+            awaitChrome("find action and restored focus") {
+                find.opened.value && find.focus.hasFocus
+            }
+            assertFalse(mounted.isClosed)
+            assertFalse(workspace.closing)
+            finished = true
+        } finally {
+            mounted.close()
+            workspace.shutdown()
+            awaitChrome("workspace shutdown") { drained }
+        }
+    }
+
+    private suspend fun openMenu(
+        host: UiHost,
+        app: ActiveApplication,
+        workspace: TerminalWorkspace
+    ) {
+        val previous = frames
+        chromeClick(host, app, workspace.window, menuPoint(workspace))
+        awaitChrome("menu accepted frame") { workspace.menuOpen.value && frames > previous }
+    }
+}
+
+private fun menuPoint(workspace: TerminalWorkspace): Point {
+    val metrics = workspace.window.frameMetrics!!
+    val width = metrics.metrics.logicalSize.width
+    var left = 0.0
+    var right = 0.0
+    for (button in metrics.systemButtons) {
+        val bounds = button.bounds
+        if (bounds.origin.x + bounds.size.width * 0.5 < width * 0.5)
+            left = max(left, bounds.origin.x + bounds.size.width + 8.0)
+        else
+            right = max(right, width - bounds.origin.x + 8.0)
+    }
+    val strip = min(
+        tabWidth * workspace.tabs.value.size.toDouble(),
+        max(0.0, width - left - right - 8.0 - 81.0)
+    )
+    return Point(left + 4.0 + strip + 4.0 + 36.0 + 1.0 + 18.0, 26.0)
+}
+
+private fun chromeModifiers(): Modifiers {
+    val sides = ModifierSides(None, None)
+    return Modifiers(false, false, false, false, false, false, sides, sides, sides, sides)
+}
+
+private fun chromeClick(host: UiHost, app: ActiveApplication, window: Window, point: Point) {
+    val scale = window.frameMetrics!!.metrics.scaleFactor
+    val pointer = PointerState(
+        LogicalPosition(point.x, point.y),
+        PhysicalPosition(point.x * scale, point.y * scale), scale, chromeModifiers(),
+        InputTime.Observed(MonotonicTimeSource.now())
+    )
+    host
+        .onEvent(
+            app,
+            ApplicationEvent
+                .Window(
+                    window.id,
+                    WindowEvent.Pointer(PointerEvent.Moved(pointer))
+                )
+        )
+    for (phase in [ElementState.Pressed, ElementState.Released])
+        host
+            .onEvent(
+                app,
+                ApplicationEvent
+                    .Window(
+                        window.id,
+                        WindowEvent
+                            .Pointer(PointerEvent.Button(pointer, MouseButton.Left, phase, 1))
+                    )
+            )
+}
+
+private fun chromeKey(
+    host: UiHost,
+    app: ActiveApplication,
+    window: Window,
+    code: KeyCode,
+    key: NamedKey
+) {
+    for (phase in [ElementState.Pressed, ElementState.Released]) {
+        val event = KeyEvent(
+            PhysicalKey.Code(code), LogicalKey.Named(key),
+            KeyLocation.Standard, phase, false, chromeModifiers(), false,
+            InputTime.Observed(MonotonicTimeSource.now())
+        )
+        host.onEvent(app, ApplicationEvent.Window(window.id, WindowEvent.Keyboard(event)))
+    }
+}
+
+private class ChromeRoot(
+    private val workspace: TerminalWorkspace,
+    private val probe: ChromeProbe,
+    scope: ComponentScope
+) : Component(scope) {
+    public override fun render(): View = element(
+        { mount -> ChromeFrames(probe, mount) },
+        [component({ mount -> WorkspaceView(workspace, mount) })]
+    )
+}
+
+private class ChromeFrames(private val probe: ChromeProbe, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.children()
+        context
+            .onFrameComplete { completion ->
+                if (completion.submission == FrameSubmission.Accepted) probe.frames += 1L
+            }
+    }
+}
+
+private suspend fun awaitChrome(stage: String, ready: () -> Boolean) {
+    for (_ in 0L..<400L) {
+        if (ready()) return
+        currentEventLoop().sleep(Duration.milliseconds(20L))
+    }
+    fail(Some("title bar test timed out waiting for " + stage))
+}
