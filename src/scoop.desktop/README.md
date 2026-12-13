@@ -19,7 +19,7 @@ Taskbar／Dock 与系统桌面通知库。应用显式取得原生桌面资源�
 ```toml
 [dependencies]
 "scoop:scoop.window" = "0.1.0"
-"scoop:scoop.desktop" = "0.1.0"
+"scoop:scoop.desktop" = "0.1.1"
 ```
 
 以下片段使用公开 API：

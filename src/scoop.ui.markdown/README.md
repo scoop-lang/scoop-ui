@@ -11,10 +11,10 @@ Scoop 内置 Markdown UI 库，提供源码编辑、只读预览、所见即所�
 ```toml
 [dependencies]
 "scoop:scoop.markdown" = "0.1.0"
-"scoop:scoop.ui.markdown" = "0.1.0"
-"scoop:scoop.ui" = "0.1.0"
-"scoop:scoop.ui.component" = "0.1.0"
-"scoop:scoop.ui.style" = "0.1.0"
+"scoop:scoop.ui.markdown" = "0.1.1"
+"scoop:scoop.ui" = "0.1.1"
+"scoop:scoop.ui.component" = "0.1.1"
+"scoop:scoop.ui.style" = "0.1.1"
 ```
 
 视图的必需模型放在前面，可选配置使用与内置组件相同的 receiver DSL。下面的代码放在组件的 `render()` 中；`view`、`parser`、`search`、`navigation` 和 `folding` 是在组件生命周期内保持稳定的模型：
