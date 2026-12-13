@@ -19,8 +19,8 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.ui.style" = "0.1.0"
-"scoop:scoop.ui.style.shadcn" = "0.1.0"
+"scoop:scoop.ui.style" = "0.1.1"
+"scoop:scoop.ui.style.shadcn" = "0.1.1"
 ```
 
 以下片段使用公开 API：

@@ -20,7 +20,7 @@
 [dependencies]
 "scoop:scoop.graphics" = "0.1.0"
 "scoop:scoop.window" = "0.1.0"
-"scoop:scoop.surface" = "0.1.0"
+"scoop:scoop.surface" = "0.1.1"
 ```
 
 以下片段使用公开 API：

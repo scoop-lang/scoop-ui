@@ -23,8 +23,8 @@ macOS Sequoia 15 Aqua／Dark Aqua 风格的自绘主题。轮廓和尺寸使用�
 
 ```toml
 [dependencies]
-"scoop:scoop.ui.style" = "0.1.0"
-"scoop:scoop.ui.style.macos" = "0.1.0"
+"scoop:scoop.ui.style" = "0.1.1"
+"scoop:scoop.ui.style.macos" = "0.1.1"
 ```
 
 以下片段使用公开 API：
