@@ -70,6 +70,12 @@ private class TerminalViewElement(
     private var selecting = false
     private val selectionScroll = TerminalSelectionScroll()
     private val selectionDeadline = scope.createDeadline { scrollSelection() }
+    private val outputLayout = TerminalOutputLayout()
+    private val outputDeadline = scope
+        .createDeadline {
+            if (scope.isMounted && outputLayout.tick(MonotonicTimeSource.now())) requestGridLayout()
+        }
+    private var modelMoved = false
     private var reported = TerminalMouseButton.NonePressed
     private var lastMouse: TerminalMouse? = None
     private val linkGesture = TerminalLinkGesture()
@@ -90,6 +96,11 @@ private class TerminalViewElement(
     private var visibleTextBlinks = false
     private val activitySubscription = scope
         .observeWindowActivity { activity ->
+            if (!activity.visible || activity.occluded) {
+                cancelOutputLayout()
+            } else if (accepted?.screenRevision != Some(session.reading.screenRevision)) {
+                scope.requestLayout()
+            }
             if (!activity.focused || !activity.visible || activity.occluded) {
                 cursorBlinkDeadline.cancel()
                 textBlinkDeadline.cancel()
@@ -133,6 +144,8 @@ private class TerminalViewElement(
     }
 
     private fun attach() {
+        cancelOutputLayout()
+        modelMoved = false
         themeAppearance = props.value.appearance
         session.setColors(themeAppearance.colorTheme())
         observedScreen = session.reading.screenRevision
@@ -143,7 +156,12 @@ private class TerminalViewElement(
         clipboardAdapter?.close()
         val clipboard = WindowTerminalClipboardAdapter(scope.nativeWindow)
         clipboardAdapter = Some(clipboard)
-        attachment = Some(session.attach(Some(clipboard)) { if (scope.isMounted) modelChanged() })
+        attachment = Some(
+            session
+                .attach(Some(clipboard)) { queued, batch ->
+                    if (scope.isMounted) modelChanged(queued, batch)
+                }
+        )
         controller
             .bind(session) { invalidation ->
                 if (scope.isMounted) {
@@ -154,6 +172,9 @@ private class TerminalViewElement(
                         }
 
                         case Layout -> refresh()
+                        // Session observers run before modelChanged. Schedule the move with
+                        // that same screen update, not as a separate user scroll.
+                        case ModelLayout -> modelMoved = true
                         case Frame -> scope.requestFrame()
                     }
                 }
@@ -215,6 +236,7 @@ private class TerminalViewElement(
     }
 
     public override fun onUnmount() {
+        cancelOutputLayout()
         cancelInteraction()
         cursorBlinkDeadline.cancel()
         textBlinkDeadline.cancel()
@@ -237,10 +259,12 @@ private class TerminalViewElement(
         imageCache = None
     }
 
-    private fun modelChanged() {
+    private fun modelChanged(queued: Long, batch: Long) {
         val interaction = controller.synchronize()
         if (interaction.resetInteraction || (selecting && !viewport.dragging)) cancelInteraction()
         val terminal = session.reading
+        val viewportMoved = modelMoved
+        modelMoved = false
         val colorsChanged = observedColors !== terminal.colors
         observedColors = terminal.colors
         val commandsChanged = observedCommands != terminal.commandVersion
@@ -253,14 +277,48 @@ private class TerminalViewElement(
         observedCursor = cursor
         updateBlinkSchedules(cursor)
         val screen = terminal.screenRevision
-        if (screen == observedScreen) {
-            if (colorsChanged || imagesChanged)
-                refresh()
-            else if (commandsChanged || (moved && viewport.atBottom)) scope.requestFrame()
-            return
-        }
+        val gridChanged = screen != observedScreen || viewportMoved
         observedScreen = screen
-        refresh()
+        if (colorsChanged ||
+            imagesChanged ||
+            commandsChanged ||
+            selecting ||
+            composition.text !=
+            "" ||
+            !scope.isFrameEnabled ||
+            !scope.nativeWindow.isVisible ||
+            scope.nativeWindow.isOccluded
+        ) {
+            val pending = outputLayout.pending
+            cancelOutputLayout()
+            if (pending || gridChanged || colorsChanged || imagesChanged)
+                requestGridLayout()
+            else if (commandsChanged || moved) scope.requestFrame()
+        } else if (gridChanged) {
+            val previous = outputLayout.deadline
+            when (outputLayout.request(queued, batch, MonotonicTimeSource.now())) {
+                case Some(val due) ->
+                    if (previous != Some(due) || !outputDeadline.isScheduled)
+                        outputDeadline.schedule(due)
+
+                case None -> {
+                    outputDeadline.cancel()
+                    requestGridLayout()
+                }
+            }
+        } else {
+            if (queued == 0L) {
+                val pending = outputLayout.pending
+                cancelOutputLayout()
+                if (pending) requestGridLayout()
+            }
+            if (moved && viewport.atBottom) scope.requestFrame()
+        }
+    }
+
+    private fun cancelOutputLayout() {
+        outputDeadline.cancel()
+        outputLayout.reset()
     }
 
     private fun resetCursorBlink() {
@@ -329,7 +387,12 @@ private class TerminalViewElement(
     }
 
     private fun refresh() {
+        cancelOutputLayout()
         controller.synchronize()
+        requestGridLayout()
+    }
+
+    private fun requestGridLayout() {
         area.setCaret(None, Some(composition.revision))
         // The UI root coalesces layout requests until its next eligible frame.
         scope.requestLayout()

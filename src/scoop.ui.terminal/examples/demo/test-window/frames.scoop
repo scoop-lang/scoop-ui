@@ -24,7 +24,17 @@ private class TerminalNativeFrameBenchmark {
     fun windowFrames() {
         val probe = NativeFrameProbe()
         UiHost { host, active, event -> probe.event(host, active, event) }
-            .use { host -> Application().runWithAsyncio(host) }
+            .use { host -> withTerminalPtyLoop { Application().runWithAsyncio(host) } }
+        assertTrue(probe.finished)
+    }
+
+    @Test(useProcess = true)
+    @Ignore("manual POSIX long-output measurement")
+    fun windowCat() {
+        if (operatingSystem == OperatingSystem.Windows) return
+        val probe = NativeFrameProbe(bulk = true)
+        UiHost { host, active, event -> probe.event(host, active, event) }
+            .use { host -> withTerminalPtyLoop { Application().runWithAsyncio(host) } }
         assertTrue(probe.finished)
     }
 }
@@ -35,12 +45,13 @@ private struct NativeFrameStamp(
     val revision: Long
 )
 
-private class NativeFrameProbe {
+private class NativeFrameProbe(private val bulk: Boolean = false) {
     var finished = false
     var sequence = -1L
     var delivered: MonotonicInstant? = None
     var frames = 0L
     var acceptedRevision = -1L
+    private var acceptedAt: MonotonicInstant? = None
     private var title = ""
     private var acceptedSequence = -1L
     private var lastAccepted: MonotonicInstant? = None
@@ -72,6 +83,7 @@ private class NativeFrameProbe {
 
     fun accepted(stamp: NativeFrameStamp) {
         frames += 1L
+        if (bulk && stamp.revision > acceptedRevision) acceptedAt = Some(MonotonicTimeSource.now())
         acceptedRevision = stamp.revision
         val started = stamp.delivered ?: return
         if (stamp.sequence <= acceptedSequence) return
@@ -88,6 +100,7 @@ private class NativeFrameProbe {
     private suspend fun exercise(host: UiHost, active: ActiveApplication) {
         val window = active.createWindow(windowAttributes { size = LogicalSize(960.0, 640.0) })
         val windows = operatingSystem == OperatingSystem.Windows
+        val unixScript = if (bulk) nativeCatScript else nativeFrameUnixScript
         val child = command(Path.fromString(if (windows) "powershell.exe" else "/bin/sh")) {
             if (windows) {
                 arg(OsString.fromString("-NoLogo"))
@@ -97,7 +110,7 @@ private class NativeFrameProbe {
                 arg(OsString.fromString(nativeFrameWindowsScript))
             } else {
                 arg(OsString.fromString("-c"))
-                arg(OsString.fromString(nativeFrameUnixScript))
+                arg(OsString.fromString(unixScript))
             }
         }
         val probe = this
@@ -110,23 +123,15 @@ private class NativeFrameProbe {
             host.attach(window, { scope -> NativeFrameRoot(session, probe, scope) })
             window.requestFocus()
             awaitNativeFrame { title == "ready" && frames > 0L && session.reading.columns != 80L }
+            if (bulk) {
+                measureCat(session)
+                return
+            }
             session.send(TerminalInput.Text("go\r"))
             awaitNativeFrame { title == "done" && acceptedSequence == 119L }
             assertTrue(latencies.size >= 3L)
             session.send(TerminalInput.Text("exit\r"))
-            awaitNativeFrame {
-                when (session.state) {
-                    case Running -> false
-
-                    case Exited(val status) -> {
-                        assertEquals(ExitStatus.Exited(0), status);
-                        true
-                    }
-
-                    case Failed(val error) -> throw error
-                    case _ -> false
-                }
-            }
+            awaitNativeExit(session)
             awaitNativeFrame { acceptedRevision == session.reading.screenRevision }
             val finalRow = session.reading.historySize + session.reading.cursor.row
             assertEquals("f", session.reading.lines(finalRow, 1L)[0L].cells[0L].text)
@@ -160,6 +165,43 @@ private class NativeFrameProbe {
         } finally {
             session.close()
         }
+    }
+
+    private suspend fun measureCat(session: TerminalEmulatorSession) {
+        val elapsed = ArrayList<Long>()
+        var total = 0L
+        val first = frames
+        for (i in 1L..5L) {
+            val previous = session.reading.screenRevision
+            val start = MonotonicTimeSource.now()
+            session.send(TerminalInput.Text("go\r"))
+            // The title can arrive after the last frame. Keep the first acceptance
+            // of that revision and require no more input to make the tail visible.
+            awaitNativeFrame {
+                if (title == "failed") fail(Some("cat failed"))
+                title ==
+                    f"done-${i}" &&
+                    acceptedRevision >
+                    previous &&
+                    acceptedRevision ==
+                    session.reading.screenRevision
+            }
+            val ns = (acceptedAt!! - start).inWholeNanoseconds
+            elapsed.add(ns)
+            total += ns
+            currentEventLoop().sleep(Duration.milliseconds(220L))
+        }
+        session.send(TerminalInput.Text("exit\r"))
+        awaitNativeExit(session)
+        val times = elapsed.sorted()
+        println(
+            f"BENCH name=windowCat columns=${session.reading.columns} rows=${
+                session.reading.rows
+            } samples=${times.size} ns=${total} first=${elapsed[0L]} min=${times[0L]} p50=${
+                times[2L]
+            } max=${times[4L]} frames=${frames - first}"
+        )
+        finished = true
     }
 }
 
@@ -199,6 +241,22 @@ private class NativeFrameContainer(
     }
 }
 
+private suspend fun awaitNativeExit(session: TerminalEmulatorSession) {
+    awaitNativeFrame {
+        when (session.state) {
+            case Running -> false
+
+            case Exited(val status) -> {
+                assertEquals(ExitStatus.Exited(0), status);
+                true
+            }
+
+            case Failed(val error) -> throw error
+            case _ -> false
+        }
+    }
+}
+
 private suspend fun awaitNativeFrame(ready: () -> Boolean) {
     var attempts = 0L
     while (!ready()) {
@@ -207,6 +265,21 @@ private suspend fun awaitNativeFrame(ready: () -> Boolean) {
         currentEventLoop().sleep(Duration.milliseconds(20L))
     }
 }
+
+private val nativeCatScript = """
+stty -echo || exit 2
+printf '\033[?25l\033]2;ready\007'
+i=0
+while IFS= read -r action && [ "$action" = go ]; do
+  if [ -n "$SCOOP_TERMINAL_CAT" ]; then
+    /bin/cat < "$SCOOP_TERMINAL_CAT"
+  else
+    awk 'BEGIN { for (i=0; i<8000; i++) print i, "中文日志 status=ok é 👩🏽‍💻" }'
+  fi || { printf '\033]2;failed\007'; exit 1; }
+  i=$((i+1))
+  printf '\033]2;done-%s\007' "$i"
+done
+"""
 
 private val nativeFrameUnixScript = """
 stty -echo || exit 2
