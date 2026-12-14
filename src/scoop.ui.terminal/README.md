@@ -2,15 +2,15 @@
 
 `scoop.terminal.emulator` 是纯 Scoop 的 VT 核心。`Terminal.feed()` 接收输出字节并更新屏幕和历史，`encodeInput()` 根据当前模式编码文本、按键、鼠标和粘贴。回包、标题和响铃以值返回，可以在无窗口环境回放测试。
 
-`scoop.ui.terminal` 提供桌面会话和 `terminalView(session)`。在 `Application.runWithAsyncio` 的作用域中调用 `TerminalEmulatorSession.start(command)`，把视图挂到 UI 树。会话通过 `EventLoop.spawnPty()` 启动子进程，并按序写入用户输入和 VT 回包。视图处理已接受的尺寸、历史浏览、选择、剪贴板和输入法。通过 `session.reading` 读取已提交的不可变画面；需要跨更新保留内容时取得 `session.snapshot()` 并在使用结束后关闭。嵌入方负责调用 `session.close()`，自然退出后可以继续展示最后的屏幕和状态。
+`scoop.ui.terminal` 提供桌面会话和 `terminalView(session)`。在 `Application.runWithAsyncio` 的作用域中调用 `TerminalEmulatorSession.start(command)`，把视图挂到 UI 树。会话通过 `EventLoop.spawnPty()` 启动子进程，按序写入用户输入和 VT 回包。demo 在窗口循环外使用 `withTerminalPtyLoop { application.runWithAsyncio(host) }`，让同一应用的所有会话共用独立的 PTY 线程。嵌入方也可以这样接入。省略外层调用时仍由窗口循环驱动 PTY。视图处理已接受的尺寸、历史浏览、选择、剪贴板和输入法。通过 `session.reading` 读取已提交的不可变画面；需要跨更新保留内容时取得 `session.snapshot()` 并在使用结束后关闭。嵌入方负责调用 `session.close()`，自然退出后可以继续展示最后的屏幕和状态。
 
-session 的公开调用和宿主回调在窗口 owner 上执行；VT 解析、输入编码、resize、主题和宽度切换按队列顺序交给独立 model worker。`send`、`setColors`、`setAmbiguousWidth` 都是排队操作，`reading` 反映最近一次已交付的结果。普通操作默认最多保留 1024 项／8 MiB 输入负载，包含正在执行的一项；超出时调用明确失败。PTY 每个 8 KiB 输出块等待处理和发布后才继续读，慢解码不会积累无界待处理输出。选择跟踪也通过队列注册和释放，不等待后台完成一次手势。
+会话的公开调用和宿主回调在窗口线程上执行。模型工作线程按队列顺序执行 VT 解析、输入编码、尺寸、主题和宽度切换。窗口发布结果时，工作线程可以继续解析后续输出，最多再保留一个待发布结果和一个执行中的批次。`send`、`setColors`、`setAmbiguousWidth` 都是排队操作，`reading` 反映最近一次已交付的结果。普通操作默认最多保留 1024 项／8 MiB 输入负载，包含正在执行的一项，超出时调用明确失败。PTY 输出单独限制在 128 KiB 和 256 块以内，包括正在处理和发布的批次。每次读取最多 8 KiB，只合并队首连续的输出，单批最多 64 KiB 或 64 块。按键、粘贴和 resize 与输出按同一个队列的顺序执行。选择跟踪也通过队列注册和释放，不等待后台完成一次手势。
 
 会话的 PTY 写入也有独立的字节和条目上限。传入 `writeLimits = TerminalWriteLimits(...)` 可覆盖默认的 8 MiB、1024 个写入位置和最多 8 个共 64 MiB 的粘贴源。慢读子进程会使写入发布等待空间。`session.paste(text)` 预留有序位置，按最多 8 KiB 的块编码 UTF-8，返回句柄可调用 `cancel()`。终端视图中按 Esc 会取消本会话待发送的粘贴。已打开的 bracketed paste 会先写结束标记，再发送后续按键。`session.awaitExit()` 等到尾部输出提交并返回最终状态。
 
 组件支持 Kitty 键盘协议的消歧（标志 1）与重复、释放事件（标志 2），包括按主备屏独立保存、恢复和查询标志。普通文本继续走输入法提交。备用屏的程序可以开启 DEC 1007，将滚轮转换为方向键，启用鼠标报告时优先交给程序。
 
-普通输出直接请求下一可用帧，由 UI root 合并同帧更新；同步输出仍保持其提交边界。闪烁只在有焦点、可见且运行中的视图按需计时，隐藏、遮挡、退出和卸载会取消；辅助功能内容随已接受帧更新。
+单次不足 1 KiB 且无积压的小回显立即请求下一帧。大块或连续输出按首批起算的 40 ms 截止时间合并中间排版，队列暂时排空时最多再等 3 ms，最晚仍在原截止时间请求刷新。用户主动滚动、选择和输入法反馈仍请求下一帧。同步输出仍保持其提交边界。闪烁只在有焦点、可见且运行中的视图按需计时，隐藏、遮挡、退出和卸载会取消。辅助功能内容随已接受帧更新。
 
 组件的实现范围和兼容性取舍见 [Terminal 组件改进设计](https://github.com/scoop-lang/scoop-terminal/blob/712f9345cb9491f75777f6af5c62e1258f18cf96/docs/terminal-component-design.md)，验证证据见 [兼容性报告](https://github.com/scoop-lang/scoop-terminal/blob/712f9345cb9491f75777f6af5c62e1258f18cf96/docs/compatibility.md) 和 [实现进度](https://github.com/scoop-lang/scoop-terminal/blob/712f9345cb9491f75777f6af5c62e1258f18cf96/docs/implementation-progress.md)。demo 通过公开的会话和控制器接口组合多标签窗口、历史查找及命令导航。
 
@@ -59,6 +59,12 @@ scoop run --release --example demo
 ```
 
 在 `--` 后传入可执行文件和参数可以覆盖第一个标签的命令。
+
+在 macOS 或 Linux 的终端前台运行 `python3 tools/benchmark_cat.py 文件路径`，可分别测量 `cat` 退出和收到光标位置回复的耗时。要测量命令发出到末帧接受的时间，在组件目录运行下列测试，并把 `SCOOP_TERMINAL_CAT` 设为测试文件的绝对路径。
+
+```sh
+scoop test --release --example demo --ignored --filter windowCat --nocapture
+```
 
 ## 多标签 demo
 

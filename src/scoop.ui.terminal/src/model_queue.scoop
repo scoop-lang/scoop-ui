@@ -1,0 +1,180 @@
+package scoop.ui.terminal
+
+import scoop.collections.ArrayDeque
+import scoop.concurrent.Channel
+import scoop.platform.concurrent.Mutex
+import scoop.terminal.emulator.*
+
+private enum QueueStep {
+    Wait, Stop, Take(TerminalModelRequest)
+}
+
+/** One ordered inbox for the PTY reader and window commands. Exactly one consumer at
+ * a time. While the model worker drains output the window only consumes publications. */
+internal class TerminalModelQueue(private val limits: TerminalOutputLimits) {
+    private val lock = Mutex()
+    private val requests = ArrayDeque<TerminalModelRequest>()
+    private val ready = Channel<Unit>(1L)
+    private val space = Channel<Unit>(1L)
+    private var released = ArrayList<Long>()
+    private var reserved = 0L
+    private var bytes = 0L
+    private var blocks = 0L
+    private var closing = false
+    val isClosing: Boolean get() = lock.withLock { closing }
+    val outputBytes: Long get() = lock.withLock { bytes }
+
+    fun enqueue(request: TerminalModelRequest) {
+        lock
+            .withLock {
+                checkOpen()
+                requests.addLast(request)
+            }
+        ready.trySend(Unit)
+    }
+
+    fun release(id: Long) {
+        lock.withLock { released.add(id) }
+        ready.trySend(Unit)
+    }
+
+    private fun checkOpen() {
+        if (closing) throw IllegalStateException(Some("terminal model is closed"))
+    }
+
+    /** A pending read reserves capacity, never a place ahead of the next input. */
+    suspend fun reserve(size: Long): Long {
+        while (true) {
+            val capacity = lock
+                .withLock {
+                    checkOpen()
+                    if (size <= 0L || reserved != 0L)
+                        throw IllegalStateException(Some("invalid PTY read"))
+                    if (blocks < limits.blocks && bytes < limits.bytes)
+                        reserved = clamp(
+                            size,
+                            1L,
+                            clamp(limits.bytes - bytes, 1L, limits.batchBytes)
+                        )
+                    reserved
+                }
+            if (capacity != 0L) return capacity
+            space.receiveOrNone()
+        }
+    }
+
+    fun cancelRead() {
+        lock.withLock { reserved = 0L }
+    }
+
+    fun post(block: Array<Byte>) {
+        val wake = lock
+            .withLock {
+                checkOpen()
+                if (block.size == 0L || block.size > reserved)
+                    throw IllegalStateException(Some("invalid PTY output"))
+                reserved = 0L
+                requests
+                    .addLast(
+                        TerminalModelRequest(TerminalModelCommand.Feed(block), block.size, None, 1L)
+                    )
+                blocks += 1L
+                bytes += block.size
+                requests.size == 1L
+            }
+        // Once work is visible the consumer drains all adjacent short reads.
+        if (wake) ready.trySend(Unit)
+    }
+
+    /** Include every in-flight result until the host finishes publishing it. */
+    fun published(request: TerminalModelRequest) {
+        lock
+            .withLock {
+                blocks -= request.outputBlocks
+                bytes -= request.bytes
+            }
+        space.trySend(Unit)
+    }
+
+    /** Stop the output worker at a command boundary without removing that command. */
+    suspend fun next(outputOnly: Boolean): TerminalModelRequest? {
+        while (true) {
+            val step = lock.withLock { poll(outputOnly) }
+            when (step) {
+                case Take(val request) -> return Some(request)
+                case Wait -> ready.receiveOrNone()
+                case Stop -> return None
+            }
+        }
+    }
+
+    private fun poll(outputOnly: Boolean): QueueStep {
+        if (released.size > 0L) {
+            if (outputOnly) return QueueStep.Stop
+            val ids = released.toArray()
+            released = ArrayList<Long>()
+            return QueueStep.Take(TerminalModelRequest(TerminalModelCommand.Untrack(ids), 0L, None))
+        }
+        val first = requests.firstOrNone() ?: return if (closing) QueueStep.Stop else QueueStep.Wait
+        if (outputOnly && first.outputBlocks == 0L) return QueueStep.Stop
+        return QueueStep.Take(takeRequest())
+    }
+
+    /** Combine only adjacent output already available, never wait for a full batch. */
+    private fun takeRequest(): TerminalModelRequest {
+        val first = requests.removeFirst()
+        if (first.outputBlocks == 0L) return first
+        var count = 1L
+        var length = first.bytes
+        for (next in requests) {
+            if (next.outputBlocks ==
+                0L ||
+                count >=
+                limits.batchBlocks ||
+                next.bytes >
+                limits.batchBytes -
+                length
+            )
+                break
+            length += next.bytes
+            count += 1L
+        }
+        if (count == 1L) return first
+        val data = MutableArray<Byte>(length) { 0.toByte() }
+        var offset = 0L
+        for (index in 0L..<count) {
+            val block = if (index == 0L) first else requests.removeFirst()
+            when (block.command) {
+                case Feed(val bytes) -> bytes.copyInto(data, 0L, offset, bytes.size)
+                case _ -> throw IllegalStateException(Some("invalid PTY batch"))
+            }
+            offset += block.bytes
+        }
+        return TerminalModelRequest(
+            TerminalModelCommand.Feed(data.copyOfPrefix(length)),
+            length,
+            None,
+            count
+        )
+    }
+
+    fun stop() {
+        lock.withLock { closing = true }
+        ready.close()
+        space.close()
+    }
+
+    /** The consumer has joined. No command can be admitted after stop(). */
+    fun discard(error: Throwable) {
+        stop()
+        while (requests.size > 0L)
+            requests.removeFirst().completion?.trySend(TerminalModelOutcome.Failed(error))
+        released.clear()
+        lock
+            .withLock {
+                reserved = 0L
+                bytes = 0L
+                blocks = 0L
+            }
+    }
+}

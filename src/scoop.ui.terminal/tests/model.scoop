@@ -8,6 +8,166 @@ import scoop.test.*
 
 @Test
 private class TerminalBackgroundModelTest {
+    @Test fun cancellingWithAFullOutputQueueReleasesTheReaderAndRejectsTheBarrier() {
+        eventLoop()
+            .run {
+                val model = TerminalModel
+                    .create(output = TerminalOutputLimits(bytes = 2L)) { Terminal(8L, 2L) }
+                val publishing = Channel<Unit>(1L)
+                val hold = Channel<Unit>(0L)
+                model
+                    .start(
+                        this,
+                        { _ ->
+                            publishing.send(Unit)
+                            hold.receive()
+                        }
+                    )
+                try {
+                    model.reserveOutput(1L)
+                    model.postOutput("a".toByteArray())
+                    publishing.receive()
+                    model.reserveOutput(1L)
+                    model.postOutput("b".toByteArray())
+                    val read = async {
+                        try {
+                            model.reserveOutput(1L)
+                            false
+                        } catch (_: IllegalStateException) {
+                            true
+                        }
+                    }
+                    val receipt = async {
+                        try {
+                            model.submit(TerminalModelCommand.Barrier)
+                            false
+                        } catch (_: CancellationException) {
+                            true
+                        }
+                    }
+                    for (_ in 0L..<5L)
+                        yieldCoroutine()
+                    assertEquals(1L, model.queuedOutputBytes)
+                    model.cancelPending()
+                    assertTrue(read.await())
+                    assertTrue(receipt.await())
+                    assertEquals(0L, model.queuedOutputBytes)
+                    assertEquals("", model.current.reading.lines(0L, 1L)[0L].cells[1L].text)
+                } finally {
+                    hold.close()
+                    model.close()
+                }
+                assertTrue(model.executor.isTerminated)
+            }
+    }
+
+    @Test fun shortReadsBatchOnlyUpToTheNextCommandAndRespectBothLimits() {
+        eventLoop()
+            .run {
+                val model = TerminalModel
+                    .create(
+                        output = TerminalOutputLimits(batchBytes = 6L, batchBlocks = 2L)
+                    ) { Terminal(24L, 3L) }
+                val columns = ArrayList<Long>()
+                val inputs = ArrayList<String>()
+                try {
+                    // There is no driver yet. Nothing here should suspend or await publication.
+                    model.reserveOutput(8L)
+                    model
+                        .post(
+                            TerminalModelCommand
+                                .Input(TerminalInput.Key(TerminalKey.Up, TerminalModifiers()))
+                        )
+                    model.postOutput("a".toByteArray())
+                    for (text in ["b", "c", "\u001b[?1h", "d"]) {
+                        assertEquals(6L, model.reserveOutput(8192L))
+                        model.postOutput(text.toByteArray())
+                    }
+                    model
+                        .post(
+                            TerminalModelCommand
+                                .Input(TerminalInput.Key(TerminalKey.Up, TerminalModifiers()))
+                        )
+                    for (text in ["efgh", "ijk"]) {
+                        model.reserveOutput(8L)
+                        model.postOutput(text.toByteArray())
+                    }
+                    model
+                        .start(
+                            this,
+                            { result ->
+                                if (result.update.changed) columns.add(result.reading.cursor.column)
+                                if (result.input.size != 0L)
+                                    inputs.add(String.fromUtf8(result.input))
+                                Unit
+                            }
+                        )
+                    val result = model.submit(TerminalModelCommand.Barrier)
+                    assertEquals(0L, model.queuedOutputBytes)
+                    assertEquals(11L, result.reading.cursor.column)
+                    assertEquals(2L, inputs.size)
+                    assertEquals("\u001b[A", inputs[0L])
+                    assertEquals("\u001bOA", inputs[1L])
+                    assertEquals(5L, columns.size)
+                    for (i in 0L..<columns.size)
+                        assertEquals([2L, 3L, 4L, 8L, 11L][i], columns[i])
+                } finally {
+                    model.close()
+                }
+            }
+    }
+
+    @Test fun outputCapacityIncludesThePublishingBatchAndDoesNotConsumeInputSlots() {
+        eventLoop()
+            .run {
+                val model = TerminalModel
+                    .create(
+                        maxOperations = 1L,
+                        output = TerminalOutputLimits(bytes = 5L, blocks = 2L)
+                    ) { Terminal(12L, 3L) }
+                val publishing = Channel<Unit>(1L)
+                val release = Channel<Unit>(1L)
+                val resumed = AtomicBoolean(false)
+                try {
+                    assertEquals(5L, model.reserveOutput(8192L))
+                    model.cancelRead()
+                    assertEquals(5L, model.reserveOutput(8192L))
+                    model.postOutput("abc".toByteArray())
+                    assertEquals(2L, model.reserveOutput(8192L))
+                    model.postOutput("d".toByteArray())
+                    assertEquals(4L, model.queuedOutputBytes)
+                    model
+                        .start(
+                            this,
+                            { result ->
+                                if (result.update.changed) {
+                                    publishing.send(Unit)
+                                    release.receive()
+                                }
+                            }
+                        )
+                    publishing.receive()
+                    assertEquals(0L, model.queuedOutputBytes)
+                    val reader = async {
+                        val capacity = model.reserveOutput(8192L)
+                        resumed.store(true)
+                        capacity
+                    }
+                    model.post(TerminalModelCommand.Input(TerminalInput.Text("x")))
+                    for (_ in 0L..<5L)
+                        yieldCoroutine()
+                    assertFalse(resumed.load())
+                    release.send(Unit)
+                    assertEquals(5L, reader.await())
+                    model.cancelRead()
+                    model.submit(TerminalModelCommand.Barrier)
+                } finally {
+                    release.close()
+                    model.close()
+                }
+            }
+    }
+
     @Test fun parsingInputAndResizeKeepStreamOrderAndPublishOnlyOnTheWindowOwner() {
         val owner = currentThreadId()
         val created = Channel<ThreadId>(1L)

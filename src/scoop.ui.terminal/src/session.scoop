@@ -30,7 +30,8 @@ public class TerminalEmulatorSession internal constructor(
     private val onWorkingDirectory: (TerminalWorkingDirectory?) -> Unit = {},
     private val onProgress: (TerminalProgress) -> Unit = {},
     private val onDiagnostic: (String) -> Unit = {},
-    private val writeLimits: TerminalWriteLimits = TerminalWriteLimits()
+    private val writeLimits: TerminalWriteLimits = TerminalWriteLimits(),
+    private val ptyLoop: TerminalPtyLoop? = None
 ) : AsyncCloseable {
     private val snapshots = TerminalSnapshotPool()
     private val searches = TerminalSearchExecutor()
@@ -47,12 +48,12 @@ public class TerminalEmulatorSession internal constructor(
     private var childExited = false
     private var inputEnded = false
     private var driver: Job? = None
-    private var observer: (() -> Unit)? = None
+    private var observer: ((Long, Long) -> Unit)? = None
     private val observers = ArrayList<SessionObservation>()
     private var current = TerminalSessionState.Running
     private var deadlineScope: CoroutineScope? = None
     private var synchronizationDeadline: Job? = None
-    private var deadlineGeneration = -1L
+    private var deadlineGeneration = 0L
     private var viewClipboard: TerminalClipboardAdapter? = None
     private val clipboardBridge = TerminalClipboardBridge(
         outgoing, { activeClipboard() },
@@ -124,10 +125,10 @@ public class TerminalEmulatorSession internal constructor(
             Unit
         }
     }
-    private fun notifyObservers() {
+    private fun notifyObservers(queuedOutput: Long = 0L, batch: Long = 0L) {
         for (observation in observers.toArray())
             if (observation.active) observation.changed()
-        observer?.invoke()
+        observer?.invoke(queuedOutput, batch)
     }
     public fun setColors(colors: TerminalColors) {
         if (!closed && !model.isClosing) model.post(TerminalModelCommand.Colors(colors))
@@ -166,7 +167,6 @@ public class TerminalEmulatorSession internal constructor(
             writeLimits: TerminalWriteLimits = TerminalWriteLimits()
         ): TerminalEmulatorSession {
             val application = currentApplicationScope()
-            val loop = currentEventLoop()
             requirePtySize(columns, rows)
             if (synchronizedOutputTimeout <= Duration.ZERO || clipboardReadTimeout <= Duration.ZERO)
                 throw IllegalArgumentException(Some("terminal service timeouts must be positive"))
@@ -178,8 +178,8 @@ public class TerminalEmulatorSession internal constructor(
                             imageLimits, imageDecoder = Some(TerminalCpuImageDecoder())
                     )
                 }
-            val pty = try {
-                loop.spawnPty(command, columns, rows, searchPath)
+            val(io, pty) = try {
+                openTerminalPty(command, columns, rows, searchPath)
             } catch (error: Throwable) {
                 model.close()
                 throw error
@@ -191,12 +191,15 @@ public class TerminalEmulatorSession internal constructor(
                     onTitle,
                     onBell,
                     synchronizedOutputTimeout, clipboard, clipboardReadTimeout, onHostServiceError,
-                    onWorkingDirectory, onProgress, onDiagnostic, writeLimits
+                    onWorkingDirectory, onProgress, onDiagnostic, writeLimits, io
                 )
             } catch (error: Throwable) {
                 nonCancellableScope {
                     try {
-                        pty.close()
+                        when (io) {
+                            case Some(val owner) -> owner.execute { pty.close() }
+                            case None -> pty.close()
+                        }
                     } finally {
                         model.close()
                     }
@@ -311,7 +314,7 @@ public class TerminalEmulatorSession internal constructor(
 
     internal fun attach(
         clipboard: TerminalClipboardAdapter? = None,
-        changed: () -> Unit
+        changed: (Long, Long) -> Unit
     ): Disposable {
         when (observer) {
             case Some(_) -> throw IllegalStateException(Some("terminal session already has a view"))
@@ -340,8 +343,9 @@ public class TerminalEmulatorSession internal constructor(
         nonCancellableScope {
             session.clipboardBridge.close()
             session.driver?.cancel()
+            session.model.cancelPending()
             try {
-                session.pty.close()
+                session.onPty { session.pty.close() }
                 session.driver?.join()
             } finally {
                 try {
@@ -405,10 +409,16 @@ public class TerminalEmulatorSession internal constructor(
             coroutineScope<TerminalSessionState> {
                 val scope = this
                 session.deadlineScope = Some(scope)
-                val output = scope.async { session.readOutput() }
+                val output = scope
+                    .async {
+                        session.onPty { session.readOutput() }
+                        // EOF is a window command with a publication receipt. It follows
+                        // every admitted block, even if the child exited before the drain.
+                        session.model.submit(TerminalModelCommand.Finish)
+                    }
                 val child = scope
                     .async {
-                        val status = session.pty.wait()
+                        val status = session.onPty { session.pty.wait() }
                         session.childExited = true
                         session.writeSpace.trySend(Unit)
                         status
@@ -442,7 +452,7 @@ public class TerminalEmulatorSession internal constructor(
             case None -> initial
         }
         try {
-            pty.close()
+            onPty { pty.close() }
         } catch (error: Throwable) {
             result = sessionFailure(result, error)
         }
@@ -462,19 +472,37 @@ public class TerminalEmulatorSession internal constructor(
         notifyObservers()
     }
 
+    // Injected PTYs already belong to the caller's event loop.
+    private suspend fun <T> onPty(block: suspend () -> T): T = when (ptyLoop) {
+        case Some(val owner) -> owner.execute(block)
+        case None -> block()
+    }
+
+    // Only the endpoint and thread-safe inbox are shared with this reader.
     private suspend fun readOutput() {
         val buffer = NativeByteBuffer.allocate(8192L)
+        var bytes = 0L
+        var blocks = 0L
         try {
             while (true) {
                 buffer.clear()
-                val count = pty.readInto(buffer)
+                val capacity = model.reserveOutput(8192L)
+                val count = pty.readInto(buffer, capacity)
                 if (count == 0L) {
-                    model.submit(TerminalModelCommand.Finish)
                     return
                 }
-                model.submit(TerminalModelCommand.Feed(buffer.readBytes(count)))
+                model.postOutput(buffer.readBytes(count))
+                bytes += count
+                blocks += 1L
+                // Keep writes, resizes and cancellation responsive on a busy PTY.
+                if (bytes >= 65536L || blocks >= 64L) {
+                    yieldCoroutine()
+                    bytes = 0L
+                    blocks = 0L
+                }
             }
         } finally {
+            model.cancelRead()
             buffer.close()
         }
     }
@@ -522,11 +550,29 @@ public class TerminalEmulatorSession internal constructor(
         enqueue(publication.input)
         if (publication.completedResize != None && requestedSize == publication.completedResize)
             requestedSize = None
+        // A BSU/ESU pair can begin and end inside one batch. Preserve that presentation
+        // boundary even if the final mode is the same as it was before the batch.
+        val wasFrozen = when (synchronizationDeadline) {
+            case Some(_) -> true
+            case None -> false
+        }
+        val ordinary = model.publishingOutput &&
+            !wasFrozen &&
+            publication.synchronizedSince ==
+            None &&
+            deadlineGeneration ==
+            publication.synchronizationGeneration
         updateSynchronizationDeadline(publication)
-        if (update.changed || publication.binding != None) notifyObservers()
+        val queued = if (ordinary) model.queuedOutputBytes else 0L
+        if (update.changed || publication.binding != None)
+            notifyObservers(queued, if (ordinary) model.publishingBytes else 0L)
+        else if (model.publishingOutput && queued == 0L) {
+            // The last batch can be just a DSR. Wake only the attached view to flush its tail.
+            observer?.invoke(0L, 0L)
+        }
         if (publication.resizePty && running && !childExited && !closed) {
             try {
-                pty.resize(publication.size.columns, publication.size.rows)
+                onPty { pty.resize(publication.size.columns, publication.size.rows) }
             } catch (_: IoClosedException) {
                 childExited = true
             }
@@ -549,6 +595,7 @@ public class TerminalEmulatorSession internal constructor(
 
     private fun updateSynchronizationDeadline(publication: TerminalModelPublication) {
         if (publication.synchronizedSince == None) {
+            deadlineGeneration = publication.synchronizationGeneration
             synchronizationDeadline?.cancel()
             synchronizationDeadline = None
             return
@@ -589,7 +636,7 @@ public class TerminalEmulatorSession internal constructor(
                         val remaining = bytes.size - offset
                         val count = if (remaining < 8192L) remaining else 8192L
                         buffer.writeBytes(bytes, offset, count)
-                        pty.writeFully(buffer)
+                        onPty { pty.writeFully(buffer) }
                         offset += count
                     }
                     writingBytes = 0L

@@ -1,0 +1,81 @@
+package scoop.ui.terminal
+
+import scoop.asyncio.*
+import scoop.compiler.includeBytes
+import scoop.concurrent.Channel
+import scoop.io.encoding.Base64
+import scoop.platform.time.MonotonicTimeSource
+import scoop.terminal.emulator.*
+import scoop.test.*
+import scoop.time.Duration
+
+private class OutputDecoder : TerminalImageDecoder {
+    val decoded = AtomicLong(0L)
+    public override fun peakBytes(size: TerminalImageSize, encodedBytes: Long): Long = size
+        .rgbaBytes
+    public override fun decodePng(encoded: Array<Byte>, size: TerminalImageSize): Array<Byte> {
+        decoded.fetchAdd(1L)
+        return Array<Byte>(size.rgbaBytes) { 0.toByte() }
+    }
+}
+
+@Test
+private class TerminalOutputPipelineTest {
+    @Test fun stalledPublicationAllowsMoreParsingButCannotCrossInput() {
+        eventLoop()
+            .run {
+                val decoder = OutputDecoder()
+                val model = TerminalModel
+                    .create(output = TerminalOutputLimits(batchBlocks = 1L)) {
+                        Terminal(
+                            10L,
+                            3L,
+                            graphics = TerminalGraphicsSupport(kitty = true),
+                            imageDecoder = Some(decoder)
+                        )
+                    }
+                val hold = Channel<Unit>(1L)
+                val entered = Channel<Unit>(1L)
+                val seen = ArrayList<String>()
+                val data = Base64.Default.encode(includeBytes("data/images/rgba.png"))
+                val image = ("\u001b_Ga=T,i=7,f=100,q=2;" + data + "\u001b\\").toByteArray()
+                model
+                    .start(
+                        this,
+                        { result ->
+                            if (result.input.size > 0L) seen.add(String.fromUtf8(result.input))
+                            if (result.update.changed && seen.size == 0L) {
+                                seen.add("first")
+                                entered.send(Unit)
+                                hold.receive()
+                            }
+                            Unit
+                        }
+                    )
+                try {
+                    model.reserveOutput(1L)
+                    model.postOutput("x".toByteArray())
+                    entered.receive()
+                    model.reserveOutput(image.size)
+                    model.postOutput(image)
+                    model.post(TerminalModelCommand.Input(TerminalInput.Text("key")))
+                    model.reserveOutput(image.size)
+                    model.postOutput(image)
+                    val end = MonotonicTimeSource.now() + Duration.seconds(2L)
+                    while (decoder.decoded.load() == 0L && MonotonicTimeSource.now() < end)
+                        currentEventLoop().sleep(Duration.milliseconds(1L))
+                    assertEquals(1L, decoder.decoded.load())
+                    assertEquals(0L, model.current.reading.images.imageCount)
+                    assertEquals(image.size * 2L, model.queuedOutputBytes)
+                    hold.send(Unit)
+                    model.submit(TerminalModelCommand.Barrier)
+                    assertEquals(2L, decoder.decoded.load())
+                    assertEquals(0L, model.queuedOutputBytes)
+                    assertEquals("key", seen[1L])
+                } finally {
+                    hold.close()
+                    model.close()
+                }
+            }
+    }
+}
