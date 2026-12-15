@@ -37,4 +37,6 @@ git push origin refs/tags/scoop/scoop.icons.lucide/v0.1.2
 
 每个标签单独核对清单，按需从该提交的 vendor 源码构建各目标的原生输入，用 Scoop PM 生成源码包、目标包和索引。工作区引用的本地测试辅助 Cone 也可用自己的坐标发版。先发布新依赖，再发布引用它的库。目标范围优先取清单的 `supported-targets`，旧库未声明时沿用 registry 记录的范围。Actions 中手动运行 **Release** 并输入同样格式的坐标，即可从所选 Git ref 生成可下载的 `registry-candidate` 预演产物。
 
-在仓库 **Settings → Secrets and variables → Actions** 配置两个 secrets `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`，以及两个 variables `R2_ENDPOINT_URL`（R2 S3 API endpoint）和 `R2_BUCKET_NAME`（`registry`）。标签发布先写 `archives/` 下的归档，再条件更新 `packages/<group>/<name>.json` 并刷新首页。上传中断可从 Actions 重跑失败作业。上传时若该版本已存在且元数据与归档相同，会跳过写入并刷新首页，保留原有撤回状态。内容冲突时发布失败，不能覆盖已有版本。
+在仓库 **Settings → Secrets and variables → Actions** 配置两个 secrets `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`，以及两个 variables `R2_ENDPOINT_URL`（R2 S3 API endpoint）和 `R2_BUCKET_NAME`（`registry`）。标签发布先写 `archives/` 下的归档，再条件更新 `packages/<group>/<name>.json` 并同步 `packages.json` 包目录。上传中断可从 Actions 重跑失败作业。上传时若该版本已存在且元数据与归档相同，会跳过归档和单包索引的写入，保留撤回状态并重新同步目录。内容冲突时发布失败，不能覆盖已有版本。
+
+预演和正式发布使用同一提交的共享工作流与上传脚本。发布任务保留手动部署的 `index.html`，页面按目录读取各包的版本和构建目标。
