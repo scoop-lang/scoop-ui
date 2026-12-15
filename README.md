@@ -39,4 +39,4 @@ git push origin refs/tags/scoop/scoop.icons.lucide/v0.1.2
 
 在仓库 **Settings → Secrets and variables → Actions** 配置两个 secrets `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`，以及两个 variables `R2_ENDPOINT_URL`（R2 S3 API endpoint）和 `R2_BUCKET_NAME`（`registry`）。标签发布先写 `archives/` 下的归档，再条件更新 `packages/<group>/<name>.json` 并同步 `packages.json` 包目录。上传中断可从 Actions 重跑失败作业。上传时若该版本已存在且元数据与归档相同，会跳过归档和单包索引的写入，保留撤回状态并重新同步目录。内容冲突时发布失败，不能覆盖已有版本。
 
-预演和正式发布使用同一提交的共享工作流与上传脚本。发布任务保留手动部署的 `index.html`，页面按目录读取各包的版本和构建目标。
+CI 和 Release 每次运行都从[官网发行索引](https://release.scoop-lang.org/latest.toml)读取一次最新版本。各平台检查、打包和发布共用这一版 Scoop，原生构建和 registry 发布脚本取自对应的 Scoop 版本标签。发布任务保留手动部署的 `index.html`，页面按目录读取各包的版本和构建目标。
