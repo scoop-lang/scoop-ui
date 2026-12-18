@@ -14,6 +14,10 @@ scoop pm package -p scoop:scoop.graphics --list
 
 [终端组件及多标签示例](src/scoop.ui.terminal/README.md)通过 registry 依赖 [终端模拟器](https://github.com/scoop-lang/scoop-base-cones/tree/main/src/scoop.terminal.emulator)。
 
+## WebAssembly GC
+
+使用 Emscripten 7.0.5 和支持 Wasm GC 与标准异常处理的浏览器。先看[离屏绘制](examples/wasm-graphics/README.md)和[可直接部署的编辑器](examples/wasm-editor/README.md)。浏览器应用通过一张 HTML 画布挂载，Skia 负责绘制，Canvas 2D 负责呈现。输入法和辅助功能使用与这张画布关联的 DOM 节点。字体需随应用部署。
+
 ## 第三方输入
 
 `skia` 位于 `vendor/`。固定版本、上游源码或数据以及第三方许可随各目录维护。

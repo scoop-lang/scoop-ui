@@ -1,0 +1,244 @@
+package scoop.window
+
+import scoop.platform.concurrent.currentThreadId
+import scoop.platform.time.MonotonicInstant
+import scoop.platform.time.MonotonicTimeSource
+import scoop.window.accessibility.AccessibilityProvider
+import scoop.window.accessibility.SemanticIdentity
+import scoop.window.wasm.WebEditMenu
+
+/** Mounts one interactive scene in the host's canvas until the host closes it. */
+public fun mountWindow(title: String, handler: ApplicationHandler) {
+    ApplicationOwner(handler).mount(title)
+}
+
+internal class ApplicationOwner(callback: ApplicationHandler) {
+    var handler: ApplicationHandler? = Some(callback)
+    private val thread = currentThreadId()
+    val mailbox = ApplicationMailbox()
+    val active = ActiveApplication(this)
+    val deadlines = ArrayList<WindowDeadline>()
+    var armedDeadline: MonotonicInstant? = None
+    val preferencesObservers = ArrayList<InteractionPreferencesObserver>()
+    var interactionPreferences = InteractionPreferences()
+    var native: Ptr<Unit>? = None
+    var exiting = false
+    private var current: Window? = None
+    fun checkThread() {
+        if (thread != currentThreadId()) throw IllegalStateException()
+    }
+
+    fun deliverBusiness(block: () -> Unit) {
+        if (!exiting) block()
+    }
+
+    fun refreshDeadline(force: Boolean = false) {
+        refreshWindowDeadlines(None, force)
+    }
+    fun mount(title: String) {
+        @Unsafe {
+            val events = foreignCallback<(Ptr<Unit>, Int) -> Int>(
+                { kind: Int -> deliver(kind) }, 0, ForeignCallbackMode.Reusable
+            )
+            var installed = false
+            try {
+                val retire = foreignCallback<(Ptr<Unit>) -> Int>(
+                    { retireWindow(events) }, 0, ForeignCallbackMode.OneShot
+                )
+                try {
+                    val ok = title
+                        .withUtf8Bytes { bytes, length ->
+                            @Unsafe {
+                                return@withUtf8Bytes webBind(
+                                    events.function, events.context,
+                                    retire.function, retire.context, bytes, length.toInt()
+                                )
+                            }
+                        }
+                    if (ok == 0) throw WindowException("mount canvas", WindowErrorKind.Unavailable)
+                    installed = true
+                    native = Some(events.context)
+                    mailbox.bind(events.context)
+                } finally {
+                    if (!installed) releaseForeignCallback(retire)
+                }
+            } finally {
+                if (!installed) releaseForeignCallback(events)
+            }
+        }
+    }
+
+    private fun retireWindow(events: ForeignCallback<(Ptr<Unit>, Int) -> Int>): Int {
+        exiting = true
+        mailbox.closeBusiness()
+        try {
+            try {
+                current?.owner?.beginClose()
+            } finally {
+                notify(ApplicationEvent.Exiting)
+            }
+            @Unsafe {
+                when (foreignCallbackFailure(events)) {
+                    case None -> return 1
+
+                    case Some(val error) -> {
+                        error.printStackTrace()
+                        return 0
+                    }
+                }
+            }
+        } finally {
+            mailbox.unbind()
+            native = None
+            current = None
+            handler = None
+            retirePreferences()
+            @Unsafe {
+                releaseForeignCallback(events)
+            }
+        }
+    }
+
+    fun notify(event: ApplicationEvent) {
+        handler!!.onEvent(active, event)
+    }
+
+    private fun deliver(kind: Int): Int {
+        checkThread()
+        if (exiting) return 0
+        val cause = when (kind) {
+            0 -> StartCause.Init
+            2 -> StartCause.Deadline
+            else -> StartCause.Wake
+        }
+        notify(ApplicationEvent.NewEvents(cause))
+        if (kind == 0) {
+            interactionPreferences = InteractionPreferences(reduceMotion = Some(field(-10) != 0.0))
+            val window = Window(WindowOwner(this, WindowId(1L), native!!))
+            current = Some(window)
+            notify(ApplicationEvent.Resumed)
+            notify(ApplicationEvent.SceneConnected(window))
+        }
+        val window = current ?: throw IllegalStateException()
+        for (action in mailbox.takeControls())
+            action()
+        for (action in mailbox.takeBusiness())
+            action()
+        if (kind == 2) {
+            for (deadline in takeDeadlines(MonotonicTimeSource.now()))
+                deadline.deliver()
+            refreshDeadline(true)
+        }
+        window.owner.handle(kind)
+        notify(ApplicationEvent.AboutToWait)
+        if (window.owner.dirty && !window.isOccluded) {
+            @Unsafe {
+                webFrame()
+            }
+        }
+        return if (exiting) 2 else 1
+    }
+}
+
+internal class WindowOwner(val application: ApplicationOwner, val id: WindowId, native: Ptr<Unit>) {
+    var pointer: Ptr<Unit>? = Some(native)
+    var phase = WindowState.Open
+    var dirty = true
+    fun invalidate() {
+        dirty = true
+        @Unsafe {
+            webFrame()
+        }
+    }
+    var textCommands: TextCommandAvailability? = None
+    val inputBlocked: Boolean get() = phase != WindowState.Open
+    val activityObservers = ArrayList<WindowActivityObserver>()
+    val semanticIdentity = SemanticIdentity()
+    var accessibility: AccessibilityProvider? = None
+    var dispatchingContact: ContactState? = None
+    var capturedDrag: ContactId? = None
+    var editMenu: WebEditMenu? = None
+    var dragSession: DragSession? = None
+    var dropTarget: DropTarget? = None
+    fun requireOpen() {
+        application.checkThread()
+        if (phase != WindowState.Open)
+            throw WindowException("window operation", WindowErrorKind.InvalidState)
+    }
+    fun snapshot(): WebSnapshot {
+        requireOpen()
+        return WebSnapshot(field(-6).toInt(), field(-7).toInt(), field(-8).toInt())
+    }
+    fun send(event: WindowEvent) {
+        application.notify(ApplicationEvent.Window(id, event))
+    }
+    fun beginClose() {
+        if (phase != WindowState.Open) return
+        phase = WindowState.Closing
+        try {
+            send(WindowEvent.Closing)
+        } finally {
+            editMenu?.close()
+            accessibility?.close()
+            dragSession?.close()
+            dropTarget?.close()
+            application.retireDeadlines(this)
+            for (observer in activityObservers.toArray())
+                observer.close()
+            phase = WindowState.Destroyed
+            pointer = None
+            send(WindowEvent.Destroyed)
+        }
+    }
+}
+
+internal struct WebSnapshot(val focused: Int, val occluded: Int, val dark: Int) {
+    val visible: Int get() = 1 - occluded
+    fun metrics(): WindowMetrics = WindowMetrics(
+        LogicalSize(field(-2), field(-3)), PhysicalSize(field(-4).toInt(), field(-5).toInt()),
+        field(-1)
+    )
+}
+
+internal fun platformWindowActivity(owner: WindowOwner): WindowActivity = snapshotWindowActivity(
+    owner
+)
+
+@Extern(name = "scoop_window_web_bind")
+private fun webBind(
+    entry: FunPtr<(Ptr<Unit>, Int) -> Int>,
+    context: Ptr<Unit>,
+    retire: FunPtr<(Ptr<Unit>) -> Int>,
+    observer: Ptr<Unit>,
+    title: Ptr<UInt8>,
+    size: Int
+): Int
+
+@Extern(name = "scoop_window_web_frame")
+private fun webFrame()
+
+@Extern(name = "scoop_window_web_field")
+private fun webField(index: Int): Double
+
+internal fun field(index: Int): Double {
+    @Unsafe {
+        return webField(index)
+    }
+}
+
+@Extern(name = "scoop_window_web_string")
+private fun webString(index: Int, destination: Ptr<UInt8>?): Int
+
+internal fun eventString(index: Int): String {
+    @Unsafe {
+        val size = webString(index, None).toLong()
+        val result = MutableArray<UInt8>(size) { _ -> 0u }
+        return result
+            .withDataPointer { bytes, length ->
+                @Unsafe {
+                    webString(index, Some(bytes))
+                    return@withDataPointer String.fromUtf8(bytes, length)
+                }
+            }
+    }
+}

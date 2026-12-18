@@ -1,0 +1,112 @@
+package scoop.surface
+
+import scoop.graphics.*
+import scoop.graphics.native.readPixelsInto
+import scoop.window.*
+
+internal fun createRendererHost(): RendererHost = CanvasHost()
+
+private class CanvasHost : RendererHost {
+    private var closed = false
+    public override fun create(window: Window, proxy: ApplicationProxy): WindowRenderer {
+        if (closed) throw IllegalStateException()
+        return CanvasRenderer(window)
+    }
+    public override fun close() {
+        closed = true
+    }
+}
+
+private class CanvasRenderer(private val window: Window) : WindowRenderer {
+    private var metrics: WindowMetrics? = None
+    private var target: CanvasTarget? = None
+    private var wanted = false
+    private var painting = false
+
+    public override fun configure(metrics: WindowMetrics) {
+        this.metrics = Some(metrics)
+    }
+
+    public override fun setFrameDemand(required: Boolean) {
+        if (required && !wanted && !painting) window.requestRedraw()
+        wanted = required
+    }
+
+    public override fun acquire(): FrameAcquisition {
+        val current = metrics ?: return FrameAcquisition.Deferred
+        val size = current.physicalSize
+        if (!size.isDrawable) return FrameAcquisition.Deferred
+        if (target?.size != Some(size) || target?.scale != Some(current.scaleFactor)) {
+            target?.close()
+            target = None
+            target = Some(CanvasTarget(size, current.scaleFactor))
+        }
+        painting = true
+        return FrameAcquisition.Ready(CanvasFrame(this, current, target!!))
+    }
+
+    fun isCurrent(value: WindowMetrics): Boolean = metrics == Some(value)
+
+    fun finish() {
+        painting = false
+        if (wanted && window.state == WindowState.Open) window.requestRedraw()
+    }
+
+    public override fun close() {
+        metrics = None
+        target?.close()
+        target = None
+    }
+}
+
+private class CanvasTarget(val size: PhysicalSize, val scale: Double) : Closeable {
+    val raster = RasterSurface(size.width, size.height, scale)
+    private val pixels: Ptr<Byte> = allocate()
+    private fun allocate(): Ptr<Byte> {
+        @Unsafe {
+            when (createPixels(size.width, size.height)) {
+                case Some(val bytes) -> return bytes
+
+                case None -> {
+                    raster.close()
+                    throw GraphicsException("allocate canvas pixels")
+                }
+            }
+        }
+    }
+    fun present(): Boolean {
+        @Unsafe {
+            raster.readPixelsInto(pixels)
+            return presentPixels(pixels, size.width, size.height) != 0
+        }
+    }
+    public override fun close() {
+        @Unsafe {
+            releasePixels(pixels)
+        }
+        raster.close()
+    }
+}
+
+private class CanvasFrame(
+    private val renderer: CanvasRenderer,
+    private val metrics: WindowMetrics,
+    private val target: CanvasTarget
+) : RenderFrame {
+    public override fun draw(block: (Canvas) -> Unit) {
+        target.raster.draw(block)
+    }
+    public override fun submit(): Boolean = renderer.isCurrent(metrics) && target.present()
+    public override fun close() {
+        renderer.finish()
+    }
+}
+
+@Extern(name = "scoop_surface_web_pixels")
+private fun createPixels(width: Int, height: Int): Ptr<Byte>?
+
+@Extern(name = "scoop_surface_web_release")
+private fun releasePixels(bytes: Ptr<Byte>)
+
+@Extern(name = "scoop_surface_web_present")
+private fun presentPixels(bytes: Ptr<Byte>, width: Int, height: Int): Int
