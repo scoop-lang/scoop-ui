@@ -1,5 +1,20 @@
 #include "text.h"
 
+#if !defined(__APPLE__)
+std::vector<sk_sp<SkTypeface>> st_data_faces(const sk_sp<SkFontMgr> &system,
+                                             const sk_sp<SkData> &data,
+                                             int first, int count) {
+  std::vector<sk_sp<SkTypeface>> result;
+  for (int index = 0; index < count; ++index) {
+    auto face = system->makeFromData(data, first + index);
+    if (!face)
+      return {};
+    result.push_back(std::move(face));
+  }
+  return result;
+}
+#endif
+
 STFonts::STFonts(sk_sp<SkFontMgr> manager, bool enabled)
     : system(std::move(manager)), fallback(enabled) {
   if (!fallback)
