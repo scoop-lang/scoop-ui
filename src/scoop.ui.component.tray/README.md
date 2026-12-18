@@ -17,10 +17,10 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.tray" = "0.1.0"
+"scoop:scoop.tray" = "0.1.1"
 "scoop:scoop.window" = "0.1.0"
-"scoop:scoop.ui" = "0.1.0"
-"scoop:scoop.ui.component.tray" = "0.1.0"
+"scoop:scoop.ui" = "0.1.1"
+"scoop:scoop.ui.component.tray" = "0.1.1"
 ```
 
 以下片段使用公开 API：

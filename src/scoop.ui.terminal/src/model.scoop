@@ -1,0 +1,413 @@
+package scoop.ui.terminal
+
+import scoop.asyncio.AsyncCloseable
+import scoop.collections.HashMap
+import scoop.concurrent.*
+import scoop.terminal.emulator.*
+
+internal enum TerminalModelOutcome {
+    Published(TerminalModelPublication), Failed(Throwable)
+}
+
+internal struct TerminalModelRequest(
+    val command: TerminalModelCommand,
+    val bytes: Long,
+    val completion: Channel<TerminalModelOutcome>?,
+    val outputBlocks: Long = 0L
+)
+
+/** Separate from the UI budget. Counts every block until publication, including the active batch. */
+internal struct TerminalOutputLimits(
+    val bytes: Long = 131072L,
+    val blocks: Long = 256L,
+    val batchBytes: Long = 65536L,
+    val batchBlocks: Long = 64L
+)
+
+private struct OutputPublication(
+    val request: TerminalModelRequest,
+    val value: TerminalModelPublication
+)
+
+/** The window owns publication and controls. One serial worker owns all VT state. */
+internal class TerminalModel private constructor(
+    state: TerminalModelState,
+    internal val executor: MultiThreadExecutor,
+    private val maxOperations: Long,
+    private val maxBytes: Long,
+    output: TerminalOutputLimits
+) : AsyncCloseable {
+    private var state: TerminalModelState? = Some(state)
+    private val queue = TerminalModelQueue(output)
+    private val space = Channel<Unit>(1L)
+    private var activeBytes = 0L
+    val queuedOutputBytes: Long get() = queue.outputBytes - activeBytes
+    val publishingOutput: Boolean get() = activeBytes != 0L
+    val publishingBytes: Long get() = activeBytes
+    private val tracked = HashMap<Long, TerminalModelTrackedRange>()
+    private var nextTracking = -1L
+    private var operations = 0L
+    private var bytes = 0L
+    private val closing: Boolean get() = queue.isClosing
+    private var discardedOutput = false
+    private var started = false
+    private var driver: Job? = None
+    private var retiring = false
+    private var imagesReleased = false
+    private val stopped = Channel<Unit>(0L)
+    private var value = state.initial
+    val current: TerminalModelPublication get() = value
+    val isClosing: Boolean get() = closing
+
+    companion object {
+        suspend fun create(
+            maxOperations: Long = 1024L,
+            maxBytes: Long = 8388608L,
+            output: TerminalOutputLimits = TerminalOutputLimits(),
+            create: () -> Terminal
+        ): TerminalModel {
+            if (maxOperations <=
+                0L ||
+                maxBytes <
+                256L ||
+                output.bytes <=
+                0L ||
+                output.blocks <=
+                0L ||
+                output.batchBytes <=
+                0L ||
+                output.batchBlocks <=
+                0L
+            )
+                throw IllegalArgumentException(Some("invalid terminal model queue limits"))
+            val executor = multiThreadExecutor {
+                workers = 1;
+                blocking { threads = 1 }
+            }
+            try {
+                val state = nonCancellableScope {
+                    withExecutor(executor) {
+                        val terminal = create()
+                        try {
+                            TerminalModelState(terminal)
+                        } catch (error: Throwable) {
+                            terminal.close()
+                            throw error
+                        }
+                    }
+                }
+                return TerminalModel(state, executor, maxOperations, maxBytes, output)
+            } catch (error: Throwable) {
+                nonCancellableScope {
+                    executor.requestShutdown()
+                    executor.awaitTermination()
+                    executor.join()
+                }
+                throw error
+            }
+        }
+    }
+
+    fun start(
+        scope: CoroutineScope,
+        publish: suspend (TerminalModelPublication) -> Unit = {},
+        failed: (Throwable) -> Unit = {}
+    ) {
+        if (started || closing)
+            throw IllegalStateException(Some("terminal model cannot be started"))
+        started = true
+        val model = this
+        driver = Some(scope.launch { model.run(publish, failed) })
+    }
+
+    /** Ordinary UI calls are bounded and never wait for the model worker. */
+    fun post(command: TerminalModelCommand) {
+        enqueue(command, None)
+    }
+
+    /** A barrier or command with a receipt waits for its own publication. */
+    suspend fun submit(command: TerminalModelCommand): TerminalModelPublication {
+        val cost = modelCommandBytes(command)
+        if (cost > maxBytes)
+            throw IllegalArgumentException(Some("terminal model request exceeds byte limit"))
+        while (!closing && (operations >= maxOperations || cost > maxBytes - bytes))
+            space.receive()
+        val completed = Channel<TerminalModelOutcome>(1L)
+        enqueue(command, Some(completed))
+        return when (completed.receive()) {
+            case Published(val publication) -> publication
+            case Failed(val error) -> throw error
+        }
+    }
+
+    private fun enqueue(command: TerminalModelCommand, completion: Channel<TerminalModelOutcome>?) {
+        if (closing) throw IllegalStateException(Some("terminal model is closed"))
+        val cost = modelCommandBytes(command)
+        if (operations >= maxOperations || cost > maxBytes - bytes)
+            throw IllegalStateException(Some("terminal model queue limit exceeded"))
+        queue.enqueue(TerminalModelRequest(command, cost, completion))
+        operations += 1L
+        bytes += cost
+    }
+
+    suspend fun reserveOutput(size: Long): Long = queue.reserve(size)
+    fun postOutput(block: Array<Byte>) {
+        queue.post(block)
+    }
+    fun cancelRead() {
+        queue.cancelRead()
+    }
+
+    fun track(
+        range: TerminalRange,
+        kind: TerminalTrackingKind,
+        source: TerminalReading
+    ): TerminalTrackedRange {
+        val model = this
+        val id = nextTracking
+        nextTracking -= 1L
+        val handle = TerminalModelTrackedRange(
+            id,
+            range,
+            source,
+            { value -> model.releaseTracking(value) }
+        )
+        if (closing) {
+            handle.close();
+            return handle
+        }
+        if (tracked.size >= 16384L)
+            throw IllegalStateException(Some("terminal model tracking limit exceeded"))
+        tracked[id] = handle
+        try {
+            post(
+                TerminalModelCommand
+                    .Track(TerminalModelTrackRequest(id, range, kind, source, handle.closed))
+            )
+        } catch (error: Throwable) {
+            tracked.remove(id)
+            handle.close()
+            throw error
+        }
+        return handle
+    }
+
+    private fun releaseTracking(id: Long) {
+        when (tracked[id]) {
+            case None -> return;
+            case Some(_) -> {}
+        }
+        tracked.remove(id)
+        if (closing) return
+        queue.release(id)
+    }
+
+    private suspend fun run(
+        publish: suspend (TerminalModelPublication) -> Unit,
+        failed: (Throwable) -> Unit
+    ) {
+        val model = this
+        val core = state!!
+        var failure: Throwable = IllegalStateException(Some("terminal model is closed"))
+        try {
+            while (true) {
+                ensureActive()
+                val request = queue.next(false) ?: break
+                if (request.outputBlocks > 0L) {
+                    drainOutput(core, request, publish)
+                    continue
+                }
+                try {
+                    val result = apply(core, request.command)
+                    publish(result)
+                    request.completion?.trySend(TerminalModelOutcome.Published(result))
+                } catch (error: Throwable) {
+                    request.completion?.trySend(TerminalModelOutcome.Failed(error))
+                    throw error
+                } finally {
+                    when (request.command) {
+                        case Untrack(_) -> {}
+
+                        case _ -> {
+                            operations -= 1L
+                            bytes -= request.bytes
+                            space.trySend(Unit)
+                        }
+                    }
+                }
+            }
+        } catch (error: CancellationException) {
+            failure = error
+        } catch (error: Throwable) {
+            failure = error
+            queue.stop()
+            failed(error)
+        } finally {
+            closeFrontend(failure)
+            nonCancellableScope { model.retire() }
+        }
+    }
+
+    /** An output stream can run ahead by one queued publication and one executing
+     * batch. A command boundary joins the worker before its command is dispatched.
+     * Only the view may skip rendering a revision, never the host callbacks. */
+    private suspend fun drainOutput(
+        core: TerminalModelState,
+        first: TerminalModelRequest,
+        publish: suspend (TerminalModelPublication) -> Unit
+    ) {
+        val results = Channel<OutputPublication>(1L)
+        val model = this
+        try {
+            coroutineScope<Unit> {
+                val producer = launch(model.executor) {
+                    try {
+                        model.produceOutput(core, first, results)
+                    } finally {
+                        results.close()
+                    }
+                }
+                try {
+                    while (true) {
+                        val delivery = results.receiveOrNone() ?: break
+                        model.activeBytes = delivery.request.bytes
+                        model.accept(delivery.value)
+                        try {
+                            publish(delivery.value)
+                        } finally {
+                            model.activeBytes = 0L
+                            model.queue.published(delivery.request)
+                        }
+                    }
+                } finally {
+                    producer.cancel()
+                }
+            }
+        } catch (error: Throwable) {
+            // An uncommitted worker revision must not escape through Finish on retirement.
+            discardedOutput = true
+            throw error
+        } finally {
+            // The structured scope joined the producer. Release any transferred but
+            // unclaimed lease left in the single buffered slot.
+            when (results.tryReceive()) {
+                case Value(val delivery) -> delivery.value.imageLease.close()
+                case _ -> {}
+            }
+        }
+    }
+
+    private suspend fun produceOutput(
+        core: TerminalModelState,
+        first: TerminalModelRequest,
+        results: Channel<OutputPublication>
+    ) {
+        var request = first
+        while (true) {
+            ensureActive()
+            val result = core.apply(request.command)
+            try {
+                results.send(OutputPublication(request, result))
+            } catch (error: Throwable) {
+                result.imageLease.close()
+                throw error
+            }
+            request = queue.next(true) ?: return
+        }
+    }
+
+    private fun closeFrontend(failure: Throwable) {
+        queue.discard(failure)
+        operations = 0L
+        bytes = 0L
+        activeBytes = 0L
+        val handles = ArrayList<TerminalModelTrackedRange>()
+        for (handle in tracked.values)
+            handles.add(handle)
+        for (handle in handles)
+            handle.close()
+        tracked.clear()
+        space.close()
+    }
+
+    private fun accept(result: TerminalModelPublication) {
+        val previous = value
+        value = result
+        previous.imageLease.close()
+        when (result.binding) {
+            case Some(val binding) -> tracked[binding.id]?.bind(binding)
+            case None -> {}
+        }
+    }
+
+    /** Cancellation cannot drop a worker-produced lease before the window adopts it. */
+    private suspend fun apply(
+        core: TerminalModelState,
+        command: TerminalModelCommand
+    ): TerminalModelPublication {
+        val model = this
+        return nonCancellableScope {
+            val result = withExecutor(model.executor) { core.apply(command) }
+            model.accept(result)
+            result
+        }
+    }
+
+    private suspend fun retire() {
+        if (retiring) {
+            stopped.receiveOrNone();
+            return
+        }
+        retiring = true
+        val core = state!!
+        try {
+            try {
+                if (!discardedOutput) apply(core, TerminalModelCommand.Finish)
+            } finally {
+                withExecutor(executor) { core.close() }
+            }
+        } finally {
+            try {
+                executor.requestShutdown()
+                executor.awaitTermination()
+                executor.join()
+            } finally {
+                state = None
+                stopped.close()
+            }
+        }
+    }
+
+    /** Explicit session cancellation may discard queued work. Natural EOF uses a Finish receipt. */
+    fun cancelPending() {
+        queue.stop()
+        driver?.cancel()
+    }
+
+    public override suspend fun close() {
+        queue.stop()
+        val model = this
+        nonCancellableScope {
+            try {
+                model.driver?.join()
+            } finally {
+                // A cancelled parent may prevent the driver's body (and its finally) from starting.
+                model.closeFrontend(IllegalStateException(Some("terminal model is closed")))
+                try {
+                    model.retire()
+                } finally {
+                    model.driver = None
+                    model.releaseImages()
+                }
+            }
+        }
+    }
+
+    private fun releaseImages() {
+        if (imagesReleased) return
+        imagesReleased = true
+        val previous = value
+        value = previous.withoutImages()
+        previous.imageLease.close()
+    }
+}

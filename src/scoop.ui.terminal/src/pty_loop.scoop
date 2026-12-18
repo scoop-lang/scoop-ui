@@ -1,0 +1,95 @@
+package scoop.ui.terminal
+
+import scoop.asyncio.*
+import scoop.concurrent.Channel
+import scoop.platform.concurrent.Thread
+import scoop.platform.process.Command
+
+/**
+ * Shares a dedicated PTY event loop across the sessions opened by [block].
+ * Wrap the call to Application.runWithAsyncio, outside any Job or event loop.
+ * Close the sessions before leaving the block. The thread is joined on exit.
+ */
+public fun <T> withTerminalPtyLoop(block: () -> T): T {
+    when (currentJobOrNone()) {
+        case Some(_) ->
+            throw IllegalStateException(
+                Some("start the PTY loop before the application event loop")
+            )
+        case None -> {}
+    }
+    val owner = TerminalPtyLoop()
+    val thread = Thread.start { owner.run() }
+    try {
+        return context(owner) {
+            block()
+        }
+    } finally {
+        owner.stop()
+        thread.dispose()
+    }
+}
+
+// Native threads inherit the caller's task context. Start the independent root
+// outside the window Job and keep it alive until all window work has stopped.
+internal class TerminalPtyLoop {
+    private val loop = eventLoop { blocking { threads = 1 } }
+    private val ready = Channel<Unit>(0L)
+    private val stopping = Channel<Unit>(0L)
+    private var started = false
+    private var startupFailure: Throwable? = None
+
+    fun run() {
+        val owner = this
+        try {
+            loop
+                .run {
+                    owner.started = true
+                    owner.ready.close()
+                    owner.stopping.receiveOrNone()
+                }
+        } catch (error: Throwable) {
+            if (started) throw error
+            startupFailure = Some(error)
+            ready.close()
+        }
+    }
+
+    fun stop() {
+        stopping.close()
+    }
+
+    suspend fun open(command: Command, columns: Long, rows: Long, searchPath: Boolean): AsyncPty {
+        ready.receiveOrNone()
+        when (startupFailure) {
+            case Some(val error) -> throw error
+            case None -> {}
+        }
+        // spawnPty dispatches to the owning loop, with cancellation tied to the caller.
+        val io: EventLoop = loop
+        return context(io) {
+            io.spawnPty(command, columns, rows, searchPath)
+        }
+    }
+
+    suspend fun <T> execute(block: suspend () -> T): T {
+        val io: EventLoop = loop
+        return context(io) {
+            withExecutor(io.executor) { block() }
+        }
+    }
+}
+
+internal suspend fun openTerminalPty(
+    command: Command,
+    columns: Long,
+    rows: Long,
+    searchPath: Boolean
+): (TerminalPtyLoop?, AsyncPty) {
+    val owner = contextOrNone<TerminalPtyLoop>()
+    val pty = when (owner) {
+        case Some(val io) -> io.open(command, columns, rows, searchPath)
+        case None -> currentEventLoop().spawnPty(command, columns, rows, searchPath)
+    }
+    return (owner, pty)
+}

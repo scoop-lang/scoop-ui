@@ -1,0 +1,130 @@
+package scoop.examples.terminal
+
+import scoop.terminal.emulator.*
+import scoop.ui.*
+import scoop.ui.text.TextEditorState
+import scoop.ui.terminal.*
+
+/** The search and its highlights belong to one PTY even when another tab is visible. */
+internal class TabFind(
+    private val session: TerminalEmulatorSession,
+    private val controller: TerminalViewController,
+    private val jobs: CoroutineScope
+) {
+    val editor = TextEditorState()
+    val opened = state(false)
+    val result = state("")
+    val focus = FocusHandle()
+    private var generation = 0L
+    private var search: TerminalAsyncSearch? = None
+    private var pending = false
+    private var dirty = false
+    private var matches: Array<TerminalSearchMatch> = []
+    private var active = 0L
+    private var limited = false
+
+    fun show() {
+        if (!opened.value) {
+            opened.value = true;
+            edited()
+        }
+        focus.requestFocus()
+    }
+    fun close() {
+        opened.value = false
+        cancel()
+        matches = []
+        controller.clearSearchHighlights()
+    }
+    private fun cancel() {
+        generation += 1L
+        search?.close()
+        search = None
+        pending = false
+        dirty = false
+    }
+    fun edited() {
+        cancel()
+        matches = []
+        active = 0L
+        limited = false
+        controller.clearSearchHighlights()
+        result.value = ""
+        if (opened.value && editor.text != "") scan(true)
+    }
+    fun contentChanged() {
+        if (!opened.value || editor.text == "") return
+        if (pending) dirty = true else scan(false)
+    }
+    private fun scan(reveal: Boolean) {
+        val ticket = generation
+        pending = true
+        val owner = this
+        jobs.launch { owner.readMatches(ticket, reveal) }
+    }
+    private suspend fun readMatches(ticket: Long, reveal: Boolean) {
+        yieldCoroutine()
+        if (generation != ticket) return
+        try {
+            val query = session
+                .search(
+                    editor.text,
+                    TerminalSearchOptions(caseSensitive = false, maxMatches = 2000L)
+                )
+            search = Some(query)
+            val found = ArrayList<TerminalSearchMatch>()
+            try {
+                while (query.status == TerminalSearchStatus.Searching) {
+                    val page = query.nextPage()
+                    if (generation != ticket) return
+                    for (match in page.matches)
+                        found.add(match)
+                }
+                val previous = if (matches.size > 0L) Some(matches[active].range) else None
+                matches = found.toArray()
+                active = if (matches.size == 0L) 0L else matches.size - 1L
+                for (i in 0L..<matches.size)
+                    if (Some(matches[i].range) == previous) {
+                        active = i;
+                        break
+                    }
+                limited = query.status == TerminalSearchStatus.LimitReached
+                display(reveal)
+            } finally {
+                query.close()
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            if (generation == ticket) result.value = demoError(error, "搜索失败")
+        } finally {
+            if (generation == ticket) {
+                search = None
+                pending = false
+                if (dirty) {
+                    dirty = false;
+                    scan(false)
+                }
+            }
+        }
+    }
+    fun move(delta: Long) {
+        if (matches.size == 0L) return
+        active = (active + delta + matches.size) % matches.size
+        display(true)
+    }
+    private fun display(reveal: Boolean) {
+        if (matches.size == 0L) {
+            result.value = "无匹配"
+            controller.clearSearchHighlights()
+            return
+        }
+        val hit = matches[active]
+        result.value = (active + 1L).toString() +
+            " / " +
+            matches.size.toString() +
+            (if (limited) "+" else "")
+        controller.setSearchHighlights(matches, Some(hit))
+        if (reveal) controller.reveal(hit)
+    }
+}

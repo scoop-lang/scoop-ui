@@ -22,7 +22,7 @@
 [dependencies]
 "scoop:scoop.graphics" = "0.1.0"
 "scoop:scoop.window" = "0.1.0"
-"scoop:scoop.surface" = "0.1.0"
+"scoop:scoop.surface" = "0.1.1"
 ```
 
 以下片段使用公开 API：
@@ -55,6 +55,24 @@ SurfaceHost 在运行中的 Application owner 上附着窗口。接管的 Surfac
 没有帧需求时停止请求，不建立固定刷新循环。绘制、输入区域放置、命中和 caret 共享成功帧的几何；失败或丢弃的帧不发布新的输入坐标。
 
 InputScope 处理传播、默认动作、焦点和接触归属，识别策略由上层控件决定。文本仅由原生 TextInputBatch 更新，不能同时从逻辑按键再插入一份。窗口、GPU 和借用 display 依次完成收尾。
+
+## 原生测试辅助
+
+测试辅助按实际使用的接口分为两个普通 library Cone，groupId 都为 `scoop.tests`：
+
+| Cone | 目录 | 接口与依赖 |
+| --- | --- | --- |
+| `scoop.tests:surface-native` | `test-native` | 原生窗口、输入注入、caret 和帧观察；直接依赖 window 和窗口测试辅助，支持 macOS / Windows。 |
+| `scoop.tests:surface-pixels` | `test-pixels` | `sampleCanvasPixel` 读取真实 Ganesh Canvas，依赖 graphics 和配套 Skia 开发头文件，支持 macOS 和 Linux GNU 的 ARM64、x86-64 目标。 |
+
+Grid 等只需要 `ViewProbe`、`FrameProbe` 和输入辅助的测试声明 `surface-native`。实际读取 Canvas 像素的测试单独声明 `surface-pixels`；需要两类接口时分别声明两个依赖。源码包保持 `scoop.tests.surface`，依赖坐标负责选择提供所需接口的 Cone。
+
+```toml
+[test-dependencies]
+"scoop.tests:surface-native" = { path = "../scoop-ui/src/scoop.surface/test-native" }
+```
+
+像素测试可在 `[test-dependencies]` 中声明 `"scoop.tests:surface-pixels" = "0.1.0"`。发布包携带与 graphics 配套的 Skia 头文件。从本目录的源码构建时，使用已准备 sysroot 的目标 `include/skia`。
 
 ## 示例与参考
 

@@ -21,7 +21,7 @@ Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个
 
 ```toml
 [dependencies]
-"scoop:scoop.window" = "0.1.0"
+"scoop:scoop.window" = "0.1.1"
 ```
 
 以下片段使用公开 API：

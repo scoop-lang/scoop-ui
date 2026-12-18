@@ -23,8 +23,8 @@ WinUI 3／Fluent 风格的自绘主题，提供平面控件、强调色选择、
 
 ```toml
 [dependencies]
-"scoop:scoop.ui.style" = "0.1.0"
-"scoop:scoop.ui.style.fluent" = "0.1.0"
+"scoop:scoop.ui.style" = "0.1.1"
+"scoop:scoop.ui.style.fluent" = "0.1.1"
 ```
 
 以下片段使用公开 API：

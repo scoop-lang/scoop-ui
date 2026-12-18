@@ -23,8 +23,8 @@ shadcn 风格的完整自绘主题，提供明暗模式、中性色表面、语�
 
 ```toml
 [dependencies]
-"scoop:scoop.ui.style" = "0.1.0"
-"scoop:scoop.ui.style.shadcn" = "0.1.0"
+"scoop:scoop.ui.style" = "0.1.1"
+"scoop:scoop.ui.style.shadcn" = "0.1.1"
 ```
 
 以下片段使用公开 API：

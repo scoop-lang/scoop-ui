@@ -1,6 +1,6 @@
 # scoop-ui
 
-本仓库维护 20 个 Scoop Cone。每个库的源码、原生胶水、测试和示例位于同一 `src/scoop.*` 目录。根 `Cone.toml` 列出工作区成员。
+本仓库维护 21 个 Scoop Cone。每个库的源码、原生胶水、测试和示例位于同一 `src/scoop.*` 目录。根 `Cone.toml` 列出工作区成员。
 
 ## 开发
 
@@ -11,6 +11,8 @@ scoop pm members
 scoop test src/scoop.graphics --release
 scoop pm package -p scoop:scoop.graphics --list
 ```
+
+[终端组件及多标签示例](src/scoop.ui.terminal/README.md)通过 registry 依赖 [终端模拟器](https://github.com/scoop-lang/scoop-base-cones/tree/main/src/scoop.terminal.emulator)。
 
 ## WebAssembly GC
 
@@ -23,3 +25,22 @@ scoop pm package -p scoop:scoop.graphics --list
 图标更新入口是 `scripts/update_lucide.py`，以 `--check` 核对当前生成文件。
 
 跨目标原生库和兼容当前发行布局的构建入口见 [Scoop 构建说明](https://github.com/scoop-lang/scoop/blob/codex/release-components-registry/scripts/README.md)。
+
+## CI 与 registry 发布
+
+PR 和 `main` 的 CI 在 Linux x86-64、macOS ARM64 和 Windows x64 检查当前平台的工作区源码，运行 Lucide 图标和终端组件测试。Linux ARM64 作业单独检查 `scoop.graphics`。Linux x86-64 作业还核对图标生成结果、打包所有工作区成员，并走一次 scoop.icons.lucide 的候选包流程。
+
+每个 Cone 独立发版。先修改并合入对应 `Cone.toml` 的版本，再推送格式为 `<group>/<name>/v<version>` 的标签。下面以 `scoop.icons.lucide 0.1.2` 为例。
+
+```sh
+git tag scoop/scoop.icons.lucide/v0.1.2
+git push origin refs/tags/scoop/scoop.icons.lucide/v0.1.2
+```
+
+标签触发的 Release 会查询同一提交在 `main` 上由 push 触发的 CI。已有成功记录时直接复用，未找到或查询失败时运行完整 CI。同一提交发布多个包时，可以等 `main` 的 CI 通过后再分别推送标签。
+
+每个标签单独核对清单，按需从该提交的 vendor 源码构建各目标的原生输入，用 Scoop PM 生成源码包、目标包和索引。工作区引用的本地测试辅助 Cone 也可用自己的坐标发版。先发布新依赖，再发布引用它的库。目标范围优先取清单的 `supported-targets`，旧库未声明时沿用 registry 记录的范围。Actions 中手动运行 **Release** 并输入同样格式的坐标，即可从所选 Git ref 生成可下载的 `registry-candidate` 预演产物。
+
+在仓库 **Settings → Secrets and variables → Actions** 配置两个 secrets `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`，以及两个 variables `R2_ENDPOINT_URL`（R2 S3 API endpoint）和 `R2_BUCKET_NAME`（`registry`）。标签发布先写入 `archives/` 下的归档和 `metadata/<group>/<name>/<version>.json` 版本详情，再条件更新单包索引和 `packages.json` 搜索目录。上传中断可从 Actions 重跑失败作业。上传时若该版本已存在且元数据与归档相同，会跳过归档和单包索引的写入，保留撤回状态并重新同步目录。内容冲突时发布失败，不能覆盖已有版本。
+
+CI 和 Release 每次运行都从[官网发行索引](https://release.scoop-lang.org/latest.toml)读取一次最新版本。各平台检查、打包和发布共用这一版 Scoop，原生构建和 registry 发布脚本取自对应的 Scoop 版本标签。发布任务保留手动部署的 `index.html`，页面按目录读取各包的版本和构建目标。
