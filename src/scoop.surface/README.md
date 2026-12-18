@@ -2,6 +2,8 @@
 
 窗口上的绘图、帧调度和输入区域层。SurfaceHost 将 graphics 目标接到已有 Application／Window，提供按需绘制、动画、精确命中、焦点、事件路由和原生文本输入。
 
+在 Web 目标上，SurfaceHost 沿用窗口事件和按需绘制。每帧向借用的 Skia 画布绘制，完成后交给 Canvas 2D。尺寸和输入采用 CSS 像素，设备缩放已由渲染目标应用。页面需要为 canvas 指定独立于位图大小的 CSS 宽高。
+
 ## 主要 API
 
 | 需求 | 入口 |
