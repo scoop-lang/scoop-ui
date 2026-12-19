@@ -17,8 +17,8 @@ SGImage *scoop_graphics_image_retain(SGImage *source) {
 }
 
 int32_t scoop_graphics_atlas_limit(SGCanvas *canvas) {
-  return canvas->context
-             ? std::min(1024, canvas->context->maxRenderTargetSize())
+  return canvas->context.ganesh
+             ? std::min(1024, canvas->context.ganesh->maxRenderTargetSize())
              : 1024;
 }
 
@@ -129,5 +129,5 @@ extern "C" SGRasterPlacement scoop_graphics_raster_placement(SGCanvas *value,
   return {scale, static_cast<int32_t>(device.width()),
           static_cast<int32_t>(device.height()),
           info.colorType() == kBGRA_8888_SkColorType,
-          value->context != nullptr};
+          static_cast<bool>(value->context)};
 }

@@ -18,7 +18,7 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.graphics" = "0.1.1"
+"scoop:scoop.graphics" = "0.1.5"
 ```
 
 以下片段使用公开 API：
@@ -47,6 +47,12 @@ fun main() {
 readPixels 显式同步并返回独立 RGBA8 数据，snapshot 返回独立图像。GPU 图像与目标必须满足设备和线程要求；普通 submit 不等待 GPU，显式读回、drain 和关闭属于同步点。
 
 macOS／iOS 使用 Metal，Windows 使用 D3D12，Linux GNU（x86-64、ARM64）和 HMOS 使用 EGL／GLES。原生宿主保留设备、窗口 surface 和借用连接到实际 GPU 收尾。文本排版与 SVG 分别由 `scoop.graphics.text` 和 `scoop.graphics.svg` 提供。
+
+## 浏览器 GPU
+
+WebGL 2 使用 Ganesh。启用 WebGPU 的 Wasm 应用可以通过 `scoop.graphics.native.webgpu.WebGPUContext.create()` 配置当前画布。每个实例有独立的设备和图像缓存。目标的 `draw` 借用清空后的离屏画布，`present` 在尺寸仍然匹配时异步提交。关闭目标后再关闭上下文。WebGPU 目标不提供同步像素读回或原生句柄。
+
+使用 SurfaceHost 的应用直接选择 [WebGPU 渲染器](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.surface/README.md)，无需自行创建设备。
 
 ## 示例与参考
 

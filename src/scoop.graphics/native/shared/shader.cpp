@@ -27,9 +27,9 @@ struct ShaderProgram final : SGObject {
 };
 
 struct Shader final : SGObject {
-  sk_sp<GrDirectContext> context;
+  SGResourceContext context;
   sk_sp<SkShader> shader;
-  Shader(sk_sp<SkShader> s, sk_sp<GrDirectContext> c,
+  Shader(sk_sp<SkShader> s, SGResourceContext c,
          std::shared_ptr<SGGLState> state)
       : context(std::move(c)), shader(std::move(s)) {
     gl = std::move(state);
@@ -37,7 +37,7 @@ struct Shader final : SGObject {
 };
 
 struct Bindings final : SGObject {
-  sk_sp<GrDirectContext> context;
+  SGResourceContext context;
   SkRuntimeEffectBuilder builder;
   std::vector<bool> gpuInputs;
   int source;
@@ -142,7 +142,7 @@ int32_t scoop_graphics_shader_child(Bindings *bindings, const char *name,
   } else if (std::none_of(bindings->gpuInputs.begin(),
                           bindings->gpuInputs.end(),
                           [](bool gpu) { return gpu; })) {
-    bindings->context.reset();
+    bindings->context = {};
     bindings->gl.reset();
   }
   return 1;
