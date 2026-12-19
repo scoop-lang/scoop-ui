@@ -18,7 +18,7 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
   w.inside = node => !!node && (node === canvas || node === w.editor ||
     w.semantics?.contains(node) || w.menu?.contains(node));
   const attrs = ["tabindex", "aria-label"].map(k => [k, canvas.getAttribute(k)]);
-  const oldTouch = canvas.style.touchAction;
+  const oldTouch = canvas.style.touchAction, oldCursor = canvas.style.cursor;
   let raf, timer, ratio, disposed = false, pending = false;
   const send = (kind, args = [], strings = [], keyEvent) => {
     if (disposed) return;
@@ -69,7 +69,7 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
             width: Math.max(0, bounds.width - left - inset("Right")),
             height: Math.max(0, bounds.height - top - inset("Bottom"))};
   };
-  const resize = () => {
+  const resize = w.resize = () => {
     const rect = w.rect();
     const scale = window.devicePixelRatio || 1;
     if (scale === w.scale && rect.width === w.width && rect.height === w.height) return;
@@ -109,6 +109,8 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
     w.live?.remove();
     w.menu?.remove();
     w.preview?.remove();
+    w.releasePointers?.();
+    canvas.style.cursor = oldCursor;
     canvas.style.touchAction = oldTouch;
     for (const [k,v] of attrs) {
       if (v === null) canvas.removeAttribute(k);
@@ -122,11 +124,6 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
   watchScale();
   observerSize.observe(canvas);
   listen(window,"resize",resize);
-  listen(document,"visibilitychange",() => {
-    if (document.hidden) { cancelAnimationFrame(raf); raf = undefined; }
-    else resize();
-    send(5);
-  });
   listen(canvas,"webglcontextlost",e => {
     if (w.activeRenderer !== "webgl2") return;
     e.preventDefault();
@@ -142,31 +139,110 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
     resize();
     send(8);
   });
-  listen(canvas,"focus",() => send(6));
-  listen(canvas,"blur",e => { if (!w.inside(e.relatedTarget)) send(6); });
+  for (const [query, kind] of [["prefers-color-scheme: dark", 1], ["prefers-reduced-motion: reduce", 2]])
+    listen(matchMedia("(" + query + ")"), "change", () => send(9,[kind]));
   const flags = e => (+e.shiftKey) | (+e.ctrlKey << 1) | (+e.altKey << 2) |
                     (+e.metaKey << 3) | (+!!e.getModifierState?.("CapsLock") << 4);
+  const active = new Map();
+  let lastClick, hover;
+  w.cursor = "";
+  w.updateCursor = () => {
+    if (!hover || disposed) { canvas.style.cursor = oldCursor; return; }
+    let icon = w.cursor;
+    if (!icon && w.nodes) {
+      for (const el of w.nodes.values()) {
+        const n = el.scoop;
+        if (hover.x >= n.x && hover.y >= n.y && hover.x < n.x+n.width &&
+            hover.y < n.y+n.height && el.getAttribute("aria-disabled") !== "true" &&
+            (el === w.editLabel || el.getAttribute("aria-hidden") !== "true")) {
+          if (el.getAttribute("role") === "textbox") icon = "text";
+          else if (n.capabilities & (1|2|16384|32768)) icon = "pointer";
+        }
+      }
+    }
+    canvas.style.cursor = w.cursorHidden ? "none" : w.dragging ? "grabbing" : (icon || oldCursor);
+  };
+  w.beginDrag = () => { lastClick = undefined; w.dragging = true; w.updateCursor(); };
+  const release = id => {
+    active.delete(id);
+    if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+  };
+  const cancel = (id, focus) => {
+    const down = active.get(id);
+    if (!down) return;
+    release(id);
+    if (!down.source) { lastClick = hover = undefined; w.updateCursor(); }
+    send(15,[0,0,0,0,0,0,0,0,id,down.source,0,+focus]);
+  };
+  const cancelAll = () => {
+    for (const id of active.keys()) cancel(id, true);
+    lastClick = hover = undefined;
+    w.updateCursor();
+  };
+  w.releasePointers = () => { for (const id of active.keys()) release(id); };
+  let windowActive = document.hasFocus();
+  w.hasFocus = () => windowActive && !document.hidden && w.inside(document.activeElement);
+  let focused = w.hasFocus();
+  w.focusChange = () => {
+    const next = w.hasFocus();
+    if (next === focused) return;
+    focused = next;
+    if (!next) cancelAll();
+    send(6);
+  };
+  listen(document,"visibilitychange",() => {
+    if (document.hidden) { cancelAnimationFrame(raf); raf = undefined; cancelAll(); }
+    else { windowActive = document.hasFocus(); resize(); }
+    w.focusChange();
+    send(5);
+  });
+  listen(window,"blur",() => { windowActive = false; cancelAll(); w.focusChange(); });
+  listen(window,"focus",() => { windowActive = true; w.focusChange(); });
+  listen(canvas,"focus",w.focusChange);
+  listen(canvas,"blur",e => { if (!w.inside(e.relatedTarget)) w.focusChange(); });
   const pointer = (kind,e) => {
-    const r = w.rect();
-    if (kind===10) {
-      // Let Scoop choose the focus target. Native mousedown otherwise moves
-      // focus back to the canvas after dispatch has opened the IME client.
+    const r = w.rect(), x = e.clientX-r.left, y = e.clientY-r.top;
+    const source = e.pointerType==="touch" ? 1 : e.pointerType==="pen" ? 2 : 0;
+    const id = e.pointerId;
+    let down = active.get(id);
+    if (!source && kind !== 16) {
+      if (lastClick && Math.hypot(x-lastClick.x,y-lastClick.y)>4) lastClick = undefined;
+      hover = kind === 14 ? undefined : {x,y};
+      w.updateCursor();
+    }
+    if (kind === 10) {
       e.preventDefault();
       if (!w.inside(document.activeElement)) canvas.focus({preventScroll:true});
-      canvas.setPointerCapture(e.pointerId);
-    }
-    send(kind,[e.clientX-r.left,e.clientY-r.top,flags(e),e.button,e.detail,
-               e.deltaX,e.deltaY,e.deltaMode,e.pointerId,e.pointerType==="touch" ? 1 : e.pointerType==="pen" ? 2 : 0,e.pressure]);
+      if (down) cancel(id,false);
+      const time = e.timeStamp;
+      const consecutive = !source && lastClick && lastClick.button === e.button &&
+        time >= lastClick.time && time-lastClick.time <= 500;
+      down = {x,y,source,button:e.button,time,count:consecutive ? lastClick.count+1 : 1};
+      lastClick = source ? undefined : down;
+      active.set(id,down);
+      try { canvas.setPointerCapture(id); }
+      catch (_) { /* Uncaptured sequences are terminated on leave. */ }
+    } else if (kind === 11) {
+      if (!down) return;
+      release(id);
+    } else if (kind === 14 && down && !canvas.hasPointerCapture(id)) {
+      cancel(id,false);
+    } else if (source && !down) return;
+    send(kind,[x,y,flags(e),e.button,down?.count,e.deltaX,e.deltaY,e.deltaMode,id,source,e.pressure,
+               +(down?.button === 0 && !!(e.buttons & 1))],[],kind === 16 ? e : undefined);
   };
-  ["pointerdown","pointerup","pointermove","pointerenter","pointerleave","pointercancel","wheel"].forEach((name,i) => {
-    listen(canvas,name,e => {
-      if (name==="wheel") e.preventDefault();
-      pointer(i+10,e);
-    });
+  ["pointerdown","pointerup","pointermove","pointerenter","pointerleave"].forEach((name,i) =>
+    listen(canvas,name,e => pointer(i+10,e)));
+  for (const name of ["lostpointercapture","pointercancel"])
+    listen(canvas,name,e => cancel(e.pointerId,false));
+  listen(canvas,"wheel",e => {
+    if (e.cancelable && !e.ctrlKey && !e.metaKey && !w.busy && w.deliver) pointer(16,e);
   });
-  listen(canvas,"lostpointercapture", e => { if (e.buttons) pointer(15,e); });
   w.key = e => {
     if (e.isComposing || w.input?.composing) return;
+    if (w.dragging && e.type === "keydown" && e.key === "Escape") {
+      e.preventDefault(); send(17); return;
+    }
     if (w.menu && e.key==="Escape") { e.preventDefault(); send(30,[0]); return; }
     if (e.type==="keydown" && w.editor) {
       if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End",
@@ -209,7 +285,7 @@ EM_JS(double, window_field, (int key), {
     case -3: return w.height;
     case -4: return w.canvas.width;
     case -5: return w.canvas.height;
-    case -6: return +w.inside(document.activeElement);
+    case -6: return +w.hasFocus();
     case -7: return +document.hidden;
     case -8: return +matchMedia("(prefers-color-scheme: dark)").matches;
     case -9: return +/Mac|iPhone|iPad/.test(navigator.platform);
@@ -227,6 +303,29 @@ EM_JS(int, window_string, (int key, uint8_t *dst), {
 int scoop_window_web_string(int key, uint8_t *dst) { return window_string(key, dst); }
 
 EM_JS(void, prevent_key_default, (), {
-  Module["scoopWindow"].keyEvent?.preventDefault();
+  const event = Module["scoopWindow"].keyEvent;
+  if (event?.type === "keydown" || event?.type === "keyup") event.preventDefault();
 });
 void scoop_window_web_prevent_key_default(void) { prevent_key_default(); }
+
+EM_JS(void, prevent_wheel_default, (), {
+  const event = Module["scoopWindow"].keyEvent;
+  if (event?.type === "wheel") event.preventDefault();
+});
+void scoop_window_web_prevent_wheel_default(void) { prevent_wheel_default(); }
+
+EM_JS(void, cursor_update, (int icon, int visible), {
+  const w = Module["scoopWindow"];
+  if (icon >= 0) w.cursor = ["","text","crosshair","pointer","grab","grabbing",
+                             "not-allowed","ew-resize","ns-resize"][icon];
+  if (visible >= 0) w.cursorHidden = !visible;
+  w.updateCursor();
+});
+int64_t scoop_window_cursor_icon(void *owner, int icon) {
+  cursor_update(icon, -1);
+  return 0;
+}
+int64_t scoop_window_cursor_visible(void *owner, int visible) {
+  cursor_update(-1, visible);
+  return 0;
+}

@@ -6,16 +6,37 @@ EM_JS(void, setup_clipboard, (), {
     const w = Module["scoopWindow"];
     w.command = (code, menu) => {
         const send = () => w.send(menu ? 30 : 45,[code]);
-        if (code !== 6 || w.clipboard) { send(); return; }
-        const client = w.input, active = w.menu;
-        const valid = () => !w.closed && client === w.input && active === w.menu;
+        const cut = code === 4;
+        if ((!cut && code !== 6) || w.clipboard) { send(); return; }
+        const client = w.input, active = w.menu, revision = client?.revision;
+        const sequence = client?.sequence, request = w.clipboardRequest = {};
+        const valid = () => !w.closed && request === w.clipboardRequest &&
+            client === w.input && active === w.menu && revision === client?.revision &&
+            sequence === client?.sequence && !client?.composing && w.hasFocus();
         const fail = () => {
             if (!valid()) return;
             if (menu) w.send(30,[0]);
-            w.canvas.dispatchEvent(new CustomEvent("scoopclipboarderror",{detail:"read"}));
+            w.canvas.dispatchEvent(new CustomEvent("scoopclipboarderror",{detail:cut ? "write" : "read"}));
         };
+        if (cut) {
+            if (!client || client.anchor === client.cursor || !navigator.clipboard?.writeText ||
+                !(w.commands & 1) || client.applied !== sequence) { fail(); return; }
+            const text = client.text.slice(Math.min(client.anchor,client.cursor), Math.max(client.anchor,client.cursor));
+            let writing;
+            try { writing = navigator.clipboard.writeText(text); }
+            catch (_) { fail(); return; }
+            writing.then(() => {
+                if (!valid() || !(w.commands & 1)) return;
+                w.written = text;
+                try { send(); } finally { w.written = undefined; }
+            }, fail);
+            return;
+        }
         if (!navigator.clipboard?.readText) { fail(); return; }
-        navigator.clipboard.readText().then(text => {
+        let reading;
+        try { reading = navigator.clipboard.readText(); }
+        catch (_) { fail(); return; }
+        reading.then(text => {
             if (!valid()) return;
             w.clipboard = new Map([["text/plain",text]]);
             try { send(); } finally { w.clipboard = null; }
@@ -90,6 +111,7 @@ int64_t scoop_window_clipboard_add(void *writer,const uint8_t *type,int64_t n,
 EM_JS(int, writer_send, (void *writer), {
     const w=Module["scoopWindow"];
     const formats=w.writers.get(writer);
+    if (w.written !== undefined) return formats.get("text/plain") === w.written ? 0 : -2;
     if (w.clipboard?.setData) {
         try {
             for (const [type,text] of formats) w.clipboard.setData(type,text);
@@ -98,7 +120,10 @@ EM_JS(int, writer_send, (void *writer), {
     }
     if (!navigator.clipboard?.writeText || !formats.has("text/plain")) return -2;
     const client=w.input;
-    navigator.clipboard.writeText(formats.get("text/plain")).catch(() => {
+    let writing;
+    try { writing = navigator.clipboard.writeText(formats.get("text/plain")); }
+    catch (_) { return -2; }
+    writing.catch(() => {
         if (!w.closed && w.input===client)
             w.canvas.dispatchEvent(new CustomEvent("scoopclipboarderror",{detail:"write"}));
     });
