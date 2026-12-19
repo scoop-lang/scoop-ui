@@ -2,6 +2,7 @@ package scoop.surface
 
 import scoop.graphics.*
 import scoop.graphics.native.readPixelsInto
+import scoop.graphics.native.webgl.WebGLContext
 import scoop.window.*
 
 internal fun createRendererHost(): RendererHost = CanvasHost()
@@ -10,14 +11,50 @@ private class CanvasHost : RendererHost {
     private var closed = false
     public override fun create(window: Window, proxy: ApplicationProxy): WindowRenderer {
         if (closed) throw IllegalStateException()
-        return CanvasRenderer(window)
+        @Unsafe {
+            val requested = requestedRenderer()
+            val device = if (requested == 0) None else WebGLContext.tryCreate()
+            val gpu = when (device) {
+                case Some(_) -> true
+                case None -> false
+            }
+            if (!gpu && requested == 1) throw GraphicsException("WebGL 2 unavailable")
+            if (bindRenderer(if (gpu) 1 else 0) == 0)
+                throw GraphicsException(
+                    if (requested == 2)
+                        "WebGL 2 and Canvas 2D unavailable"
+                    else
+                        "Canvas 2D unavailable"
+                )
+            return CanvasRenderer(window, device)
+        }
     }
     public override fun close() {
         closed = true
     }
 }
 
-private class CanvasRenderer(private val window: Window) : WindowRenderer {
+private class CanvasRenderer(private val window: Window, initial: WebGLContext?) : WindowRenderer {
+    private var device = initial
+    private var lost = false
+    private val observer: Closeable? = when (initial) {
+        case None -> None
+        case Some(_) ->
+            Some(
+                window
+                    .observeWebGLContext { unavailable ->
+                        if (unavailable) {
+                            lose()
+                        } else if (lost) {
+                            device = Some(
+                                WebGLContext.tryCreate() ?:
+                                    throw GraphicsException("restore WebGL 2 context")
+                            )
+                            lost = false
+                        }
+                    }
+            )
+    }
     private var metrics: WindowMetrics? = None
     private var target: CanvasTarget? = None
     private var wanted = false
@@ -35,32 +72,94 @@ private class CanvasRenderer(private val window: Window) : WindowRenderer {
     public override fun acquire(): FrameAcquisition {
         val current = metrics ?: return FrameAcquisition.Deferred
         val size = current.physicalSize
-        if (!size.isDrawable) return FrameAcquisition.Deferred
+        if (!size.isDrawable || !isCurrent(current)) return FrameAcquisition.Deferred
         if (target?.size != Some(size) || target?.scale != Some(current.scaleFactor)) {
             target?.close()
             target = None
-            target = Some(CanvasTarget(size, current.scaleFactor))
+            try {
+                target = Some(
+                    when (device) {
+                        case None -> RasterTarget(size, current.scaleFactor)
+                        case Some(val gpu) -> GpuTarget(size, current.scaleFactor, gpu)
+                    }
+                )
+            } catch (error: GraphicsException) {
+                if (!deviceLost()) throw error
+                return FrameAcquisition.Deferred
+            }
         }
         painting = true
         return FrameAcquisition.Ready(CanvasFrame(this, current, target!!))
     }
 
-    fun isCurrent(value: WindowMetrics): Boolean = metrics == Some(value)
+    private fun lose() {
+        if (lost) return
+        lost = true
+        device?.abandon()
+        if (!painting) releaseTargets()
+    }
+
+    private fun releaseTargets() {
+        target?.close()
+        target = None
+        device?.close()
+        device = None
+    }
+
+    fun deviceLost(): Boolean {
+        if (device?.isLost == Some(true)) lose()
+        return lost
+    }
+
+    fun isCurrent(value: WindowMetrics): Boolean {
+        val size = value.physicalSize
+        @Unsafe {
+            return metrics ==
+                Some(value) &&
+                !deviceLost() &&
+                currentCanvas(size.width, size.height) !=
+                0
+        }
+    }
 
     fun finish() {
         painting = false
-        if (wanted && window.state == WindowState.Open) window.requestRedraw()
+        if (lost) releaseTargets()
+        if (!lost && wanted && window.state == WindowState.Open) window.requestRedraw()
     }
 
     public override fun close() {
         metrics = None
-        target?.close()
-        target = None
+        observer?.close()
+        releaseTargets()
     }
 }
 
-private class CanvasTarget(val size: PhysicalSize, val scale: Double) : Closeable {
-    val raster = RasterSurface(size.width, size.height, scale)
+private interface CanvasTarget : Closeable {
+    val size: PhysicalSize
+    val scale: Double
+    fun draw(block: (Canvas) -> Unit)
+    fun present(): Boolean
+}
+
+private class GpuTarget(
+    override val size: PhysicalSize,
+    override val scale: Double,
+    device: WebGLContext
+) : CanvasTarget {
+    private val target = device.target(size.width, size.height, scale)
+    public override fun draw(block: (Canvas) -> Unit) {
+        target.draw(block)
+    }
+    public override fun present(): Boolean = target.present()
+    public override fun close() {
+        target.close()
+    }
+}
+
+private class RasterTarget(override val size: PhysicalSize, override val scale: Double) :
+    CanvasTarget {
+    private val raster = RasterSurface(size.width, size.height, scale)
     private val pixels: Ptr<Byte> = allocate()
     private fun allocate(): Ptr<Byte> {
         @Unsafe {
@@ -74,7 +173,10 @@ private class CanvasTarget(val size: PhysicalSize, val scale: Double) : Closeabl
             }
         }
     }
-    fun present(): Boolean {
+    public override fun draw(block: (Canvas) -> Unit) {
+        raster.draw(block)
+    }
+    public override fun present(): Boolean {
         @Unsafe {
             raster.readPixelsInto(pixels)
             return presentPixels(pixels, size.width, size.height) != 0
@@ -93,14 +195,34 @@ private class CanvasFrame(
     private val metrics: WindowMetrics,
     private val target: CanvasTarget
 ) : RenderFrame {
+    private var inContent = false
     public override fun draw(block: (Canvas) -> Unit) {
-        target.raster.draw(block)
+        try {
+            target
+                .draw { canvas ->
+                    inContent = true
+                    block(canvas)
+                    inContent = false
+                }
+        } catch (error: GraphicsException) {
+            // A failed borrow can race context loss. Content exceptions always propagate.
+            if (inContent || !renderer.deviceLost()) throw error
+        }
     }
     public override fun submit(): Boolean = renderer.isCurrent(metrics) && target.present()
     public override fun close() {
         renderer.finish()
     }
 }
+
+@Extern(name = "scoop_surface_web_renderer")
+private fun requestedRenderer(): Int
+
+@Extern(name = "scoop_surface_web_bind")
+private fun bindRenderer(webgl: Int): Int
+
+@Extern(name = "scoop_surface_web_current")
+private fun currentCanvas(width: Int, height: Int): Int
 
 @Extern(name = "scoop_surface_web_pixels")
 private fun createPixels(width: Int, height: Int): Ptr<Byte>?

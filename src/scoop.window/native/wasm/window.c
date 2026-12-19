@@ -9,7 +9,9 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
                          const uint8_t *title, int title_size), {
   const w = Module["scoopWindow"];
   const canvas = w.canvas;
-  if (!canvas || w.retire || !canvas.getContext("2d")) return 0;
+  const owner = Symbol.for("scoop.window.owner");
+  if (typeof HTMLCanvasElement === "undefined" || !(canvas instanceof HTMLCanvasElement) ||
+      canvas.ownerDocument !== document || w.retire || canvas[owner]) return 0;
   const abort = new AbortController();
   const listen = (node, name, fn, capture=false) =>
     node.addEventListener(name, fn, {signal: abort.signal, capture});
@@ -53,7 +55,7 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
       timer = setTimeout(() => send(2), Math.min(2147483647, Math.ceil(seconds * 1000)));
   };
   w.requestFrame = () => {
-    if (!disposed && !document.hidden && !raf && canvas.width && canvas.height)
+    if (!disposed && !document.hidden && !w.glLost && !raf && canvas.width && canvas.height)
       raf = requestAnimationFrame(() => { raf = undefined; send(3); });
   };
   // Window positions, IME and accessibility all use the content box.
@@ -74,8 +76,9 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
     w.scale = scale;
     w.width = rect.width;
     w.height = rect.height;
-    canvas.width = Math.ceil(rect.width * scale);
-    canvas.height = Math.ceil(rect.height * scale);
+    const width = Math.ceil(rect.width * scale), height = Math.ceil(rect.height * scale);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     w.locate?.();
     w.place?.();
     if (w.ready) send(4);
@@ -89,6 +92,13 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
   const observerSize = new ResizeObserver(resize);
   w.detach = () => {
     disposed = w.closed = true;
+    delete canvas[owner];
+    // A trap can bypass native teardown. Do not retain the old SDK registry
+    // through the element, or unlink a later owner's registration.
+    const registered = canvas.GLctxObject;
+    if (w.webgl && registered) queueMicrotask(() => {
+      if (canvas.GLctxObject === registered) delete canvas.GLctxObject;
+    });
     abort.abort();
     clearTimeout(timer);
     cancelAnimationFrame(raf);
@@ -105,6 +115,7 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
       else canvas.setAttribute(k,v);
     }
   };
+  canvas[owner] = true;
   canvas.tabIndex = 0;
   canvas.setAttribute("aria-label", new TextDecoder().decode(HEAPU8.subarray(title, title+title_size)));
   canvas.style.touchAction = "none";
@@ -115,6 +126,21 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
     if (document.hidden) { cancelAnimationFrame(raf); raf = undefined; }
     else resize();
     send(5);
+  });
+  listen(canvas,"webglcontextlost",e => {
+    if (w.activeRenderer !== "webgl2") return;
+    e.preventDefault();
+    if (w.glLost) return;
+    w.glLost = true;
+    cancelAnimationFrame(raf);
+    raf = undefined;
+    send(7);
+  });
+  listen(canvas,"webglcontextrestored",() => {
+    if (!w.glLost) return;
+    w.glLost = false;
+    resize();
+    send(8);
   });
   listen(canvas,"focus",() => send(6));
   listen(canvas,"blur",e => { if (!w.inside(e.relatedTarget)) send(6); });
