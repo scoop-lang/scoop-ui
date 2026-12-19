@@ -16,7 +16,9 @@ scoop pm package -p scoop:scoop.graphics --list
 
 ## WebAssembly GC
 
-使用 Emscripten 7.0.5 和支持 Wasm GC 与标准异常处理的浏览器。先看[离屏绘制](examples/wasm-graphics/README.md)和[可直接部署的编辑器](examples/wasm-editor/README.md)。浏览器应用通过一张 HTML 画布挂载，Skia 负责绘制，Canvas 2D 负责呈现。输入法和辅助功能使用与这张画布关联的 DOM 节点。字体需随应用部署。
+使用 Emscripten 7.0.5 和支持 Wasm GC 与标准异常处理的浏览器。先看[离屏绘制](examples/wasm-graphics/README.md)和[可直接部署的编辑器](examples/wasm-editor/README.md)。浏览器应用通过一张 HTML 画布挂载。Skia 支持默认的 CPU 光栅化和显式选择的 WebGL 2。输入法和辅助功能使用与画布关联的 DOM 节点。字体需随应用部署。
+
+[完整 Gallery](src/scoop.ui.component/examples/shadcn/web/README.md) 与桌面和移动端共用页面。它显式请求 `renderer: "auto"`，显示实际后端，也可另起画布在 CPU 上重启。[直接绘制示例](examples/wasm-webgl) 展示了如何用 Ganesh 绘制、提交和丢弃一帧。需要具备异步实例化和 WebGL 2 链接支持的配套工具链。
 
 ## 第三方输入
 

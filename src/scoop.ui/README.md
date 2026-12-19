@@ -2,7 +2,7 @@
 
 声明式 UI 的组件与状态基础层。View 描述界面，Component 负责组合与生命周期，Element 负责测量和场景输出；UiHost 将这些内容接到已有 Window、Surface、输入和字体资源。标准控件由 `scoop.ui.component` 提供。
 
-浏览器入口沿用 runUiApplication，返回后由宿主继续投递事件。通过构建选项 --web-resource 传入字体，页面向 app.mjs 的默认导出传递 canvas 和 write。等待返回的挂载对象，调用 close() 关闭并等待 done。完整示例见[浏览器编辑器](https://github.com/scoop-lang/scoop-ui/tree/codex/wasmgc-web/examples/wasm-editor)。
+浏览器入口沿用 runUiApplication，返回后由宿主继续投递事件。通过构建选项 --web-resource 传入字体，页面向 app.mjs 的默认导出传递 canvas、write 和可选的 renderer。默认使用 raster。选择 webgl2 或 auto 时可从返回对象的 renderer 读取实际后端。完整多主题示例见 [Gallery](../scoop.ui.component/examples/shadcn/web/README.md)。等待返回的挂载对象，调用 close() 关闭并等待 done。完整示例见[浏览器编辑器](https://github.com/scoop-lang/scoop-ui/tree/codex/wasmgc-web/examples/wasm-editor)。
 
 ## 主要 API
 

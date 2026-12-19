@@ -1,0 +1,40 @@
+# 浏览器里的 Scoop UI Gallery
+
+这个入口与桌面、iOS、HarmonyOS 共用 [Gallery 源码](../src)。页面只管理画布、加载、重启和错误。搜索、导航、五套主题、中文问卷和其他演示由 Scoop UI 绘制。示例数据只存于当前实例。
+
+## 本地构建
+
+使用支持异步实例化和 WebGL 2 的 Scoop 工具链，安装 `wasm32-unknown-wasmgc` 系统库并激活 Emscripten 7.0.5。需要包含 Web 选源的 UI 库和与之配套的 Skia 目标归档。当前分支联调可在配套的 Scoop 仓库使用 `tests/web/prepare.py` 的 `--ui-root` 和 `--base-root` 指定两个源码根，它会在隔离的本地 registry 里准备依赖。该脚本的输出入口是 `gallery.html`。
+
+已具备对应依赖时，在本目录运行以下命令。
+
+```sh
+out="$(mktemp -d)"
+scoop build . --target wasm32-unknown-wasmgc --release \
+  --web-resource fonts/Gallery-DejaVuSans.ttf \
+  --web-resource fonts/Gallery-NotoSansSC-Regular.otf \
+  -o "$out/gallery.web"
+cp index.html "$out/"
+mkdir "$out/licenses"
+cp fonts/*-LICENSE.txt ../../../../../vendor/skia/*LICENSE* "$out/licenses/"
+python3 -m http.server 8000 --bind 127.0.0.1 --directory "$out"
+```
+
+用支持 Wasm GC 和标准异常处理的浏览器打开 [本地页面](http://127.0.0.1:8000/)。发布时原样复制输出目录，确认服务器按 JavaScript 模块和 WebAssembly 的 MIME 类型返回 `.mjs` 与 `.wasm`。支持部署在子路径。正式站点用 HTTPS，以便使用浏览器剪贴板。不要直接双击 HTML。
+
+## 使用和排障
+
+- 页面显式选择 `auto`。底栏显示实际后端。画布尚未绑定 GL 且设备不可用时使用 `raster`。GL 丢失期间等待恢复，成功后保留原来的示例、输入和主题。
+- **Restart on CPU** 会关闭旧实例、替换画布并清空本次编辑。**Restart** 同样会清空编辑，再次自动选择。**Close** 关闭实例及其待处理任务。
+- 宽度小于 720 个 CSS 像素时使用单栏的 **Examples** 返回目录。通过 **Appearance** 修改主题、明暗、文本方向和动画。宽屏直接显示左右两栏。
+- 加载前会读取资源清单中的每个文件。出现 HTTP 错误时检查相对路径、大小写及完整部署情况。图标、GIF 和精灵图来自共享示例的内嵌资源，无需远程业务服务。
+- 每个窗口都有自己的协程作用域。浏览器入口借用窗口截止时间唤醒任务，关闭时取消父任务。桌面和移动入口继续使用原生事件循环。
+
+## 字体
+
+`fonts/` 中的文件是从下列固定版本生成的示例子集。生成规则取自共享 `.scoop` 源码和一组用于编辑、双向文字、组合字符及缺字替换的样本，见 [subset_fonts.py](subset_fonts.py)。字体按顺序补齐码点，保留布局特性。仅覆盖样本，任意粘贴的字符可能显示缺字，emoji 采用单色字形。
+
+- [DejaVu Sans](https://raw.githubusercontent.com/matplotlib/matplotlib/3455bfaeaf50e26c1dc6a1fa2c62017352f222a5/lib/matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf) 由 Bitstream、Tavmjong Bah 和 DejaVu 贡献者提供。见 [许可及版权声明](fonts/DejaVu-LICENSE.txt)。
+- [Noto Sans SC Regular](https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf) © 2014–2021 Adobe，使用 [SIL OFL 1.1](fonts/Noto-LICENSE.txt)。
+
+把两个原始字体按链接中的文件名放在同一目录，运行 `uv run --with fonttools==4.69.1 python subset_fonts.py /path/to/originals`。脚本校验 SHA-256，并在仍有未覆盖的样本时报告具体字符。分发页面时保留这两份许可及所用图形依赖的许可。
