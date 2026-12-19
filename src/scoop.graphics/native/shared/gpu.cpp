@@ -106,7 +106,8 @@ void release_texture(void *pointer) {
 
 extern "C" {
 bool scoop_graphics_canvas_has_gpu(SGCanvas *canvas) {
-  return bool(canvas->context);
+  // A WebGL canvas is GPU-backed but has no native device to lend.
+  return canvas->context && canvas->device.backend != 0;
 }
 SGContext *scoop_graphics_canvas_gpu(SGCanvas *canvas) {
   try {

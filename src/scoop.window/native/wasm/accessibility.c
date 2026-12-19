@@ -4,7 +4,7 @@
 
 // Keep the DOM connected between publications. Nodes are keyed by the
 // provider, so retained focus and actions follow the same Scoop object.
-EM_JS(void, web_node, (int64_t id, int64_t parent, int64_t order, int action, int focus), {
+EM_JS(void, web_node, (int64_t id, int64_t parent, int64_t order, int capabilities), {
     const w = Module["scoopWindow"];
     if (!w.semantics) {
         const root = w.semantics = document.createElement("div");
@@ -19,28 +19,64 @@ EM_JS(void, web_node, (int64_t id, int64_t parent, int64_t order, int action, in
         };
         w.place();
         w.listen(window,"scroll", w.place, true);
-        const target = event => event.target.scoop;
+        // These are SemanticActions.capabilities, shared by all projections.
+        const invoke=1, toggle=2, focusNode=8, contextMenu=64, scrollBack=256, scrollForward=512;
+        const setNumber=2048, increment=4096, decrement=8192;
+        const select=16384, expand=32768, dismiss=65536;
+        const target = event => {
+            const el = event.target;
+            if (!el.scoop || w.nodes?.get(el.scoop.id) !== el || !el.isConnected ||
+                el.closest('[aria-hidden="true"],[aria-disabled="true"]')) return;
+            return el.scoop;
+        };
+        const perform = (e,n,action,position=0) => {
+            e.preventDefault();
+            w.send(31,[Number(n.id),action,position]);
+        };
         const act = e => {
             const n = target(e);
-            if (n && n.action >= 0) {
-                e.preventDefault();
-                w.send(31,[Number(n.id),n.action]);
-            }
+            if (!n || e.repeat) return;
+            const mask = n.capabilities;
+            if (mask & invoke) perform(e,n,0);
+            else if (mask & toggle) perform(e,n,1);
+            else if (mask & select) perform(e,n,15);
+            else if (mask & expand) perform(e,n,e.target.getAttribute("aria-expanded")==="true" ? 18 : 17);
+            else if (mask & focusNode) perform(e,n,3);
         };
-        root.addEventListener("click",act);
+        root.addEventListener("click", act);
         root.addEventListener("keydown",e => {
-            if (e.key === " " || e.key === "Enter") act(e);
-            else w.key(e);
+            const n = target(e);
+            if (!n) return;
+            const mask = n.capabilities;
+            const key = e.key;
+            if (key === " " || key === "Enter") return act(e);
+            if (key === "Escape" && (mask & dismiss)) return perform(e,n,19);
+            if (key === "ContextMenu" && (mask & contextMenu)) return perform(e,n,7);
+            if (key === "ArrowRight" || key === "ArrowUp") {
+                if (mask & increment) return perform(e,n,13);
+                if (key === "ArrowRight" && (mask & expand)) return perform(e,n,17);
+            }
+            if (key === "ArrowLeft" || key === "ArrowDown") {
+                if (mask & decrement) return perform(e,n,14);
+                if (key === "ArrowLeft" && (mask & expand)) return perform(e,n,18);
+            }
+            if (key === "PageUp" && (mask & scrollBack)) return perform(e,n,9);
+            if (key === "PageDown" && (mask & scrollForward)) return perform(e,n,10);
+            if ((mask & setNumber) && (key === "Home" || key === "End")) {
+                const value = e.target.getAttribute(key === "Home" ? "aria-valuemin" : "aria-valuemax");
+                if (value !== null) return perform(e,n,12,Number(value));
+            }
+            w.key(e);
         });
         root.addEventListener("keyup",w.key);
         root.addEventListener("focusin",e => {
             if (w.editor === e.relatedTarget) return;
-            w.send(6);
+            w.focusChange();
             const n = target(e);
-            if (n && w.focused !== n.id) w.send(31,[Number(n.id),3]);
+            if (n && (n.capabilities & focusNode) && w.focused !== n.id) w.send(31,[Number(n.id),3]);
         });
         root.addEventListener("focusout",e => {
-            if (!w.inside(e.relatedTarget)) w.send(6);
+            if (!w.inside(e.relatedTarget)) w.focusChange();
         });
     }
     let el = w.nodes.get(id);
@@ -52,15 +88,15 @@ EM_JS(void, web_node, (int64_t id, int64_t parent, int64_t order, int action, in
     const old = el.scoop;
     old?.text?.remove();
     if (!old || old.parent !== parent || old.order !== order) w.moves.add(el);
-    el.scoop = {id,parent,order,action};
+    el.scoop = {id,parent,order,capabilities};
     for (const attr of el.getAttributeNames()) {
         if (attr === "role" || attr.startsWith("aria-")) el.removeAttribute(attr);
     }
-    el.tabIndex = focus || action >= 0 ? 0 : -1;
+    el.tabIndex = (capabilities & (1|2|8|2048|4096|8192|16384|32768)) ? 0 : -1;
 });
 
-void scoop_window_web_node(int64_t id, int64_t parent, int64_t order, int action, bool focus) {
-    web_node(id, parent, order, action, focus);
+void scoop_window_web_node(int64_t id, int64_t parent, int64_t order, int capabilities) {
+    web_node(id, parent, order, capabilities);
 }
 
 EM_JS(void, web_attribute, (int64_t id, const uint8_t *key, int size, const uint8_t *value, int n), {
@@ -85,6 +121,8 @@ EM_JS(void, web_bounds, (int64_t id, double x, double y, double width, double he
     const el = w.nodes.get(id);
     el.scoop.x = x;
     el.scoop.y = y;
+    el.scoop.width = width;
+    el.scoop.height = height;
     el.style.width = width+"px";
     el.style.height = height+"px";
     w.moves.add(el);
@@ -111,6 +149,7 @@ EM_JS(void, web_publish, (int64_t focus), {
     }
     w.moves.clear();
     const selected = w.nodes.get(focus);
+    w.updateCursor();
     w.focused = focus;
     w.syncLabel?.();
     if (selected && w.inside(document.activeElement) && document.activeElement !== w.editor &&

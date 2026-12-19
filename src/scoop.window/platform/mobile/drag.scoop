@@ -3,16 +3,27 @@ package scoop.window
 import scoop.platform.time.MonotonicTimeSource
 import scoop.time.Duration
 
-/** A drag between Scoop controls in the same mobile scene. */
+internal enum SceneDragSource {
+    Contact(ContactId),
+    Mouse(MouseButton)
+}
+
+internal struct SceneDragOrigin(
+    val pointer: PointerState,
+    val source: SceneDragSource,
+    val cancellation: WindowEvent
+)
+
+/** A local drag between Scoop controls in the same scene. */
 public class DragSession internal constructor(
     private val owner: WindowOwner,
     private val content: DragContent,
     private val initialEffects: DragEffects,
     private val localData: Any?,
-    private val initialContact: ContactState,
+    private val initial: SceneDragOrigin,
     private val completed: (DragResult) -> Unit
 ) : Closeable {
-    private var position = initialContact.pointer
+    private var position = initial.pointer
     private var started = false
     private var closed = false
     private var outcome: DragResult? = None
@@ -87,24 +98,8 @@ public class DragSession internal constructor(
     internal fun start() {
         if (closed || done() || started) return
         started = true
-        owner.capturedDrag = Some(initialContact.id)
-        owner
-            .application
-            .notify(
-                ApplicationEvent
-                    .Window(
-                        owner.id,
-                        WindowEvent
-                            .Contact(
-                                ContactEvent
-                                    .Cancelled(
-                                        initialContact.id,
-                                        PointerCancelReason.SystemOperation,
-                                        position.time
-                                    )
-                            )
-                    )
-            )
+        owner.capturedDrag = Some(initial.source)
+        owner.application.notify(ApplicationEvent.Window(owner.id, initial.cancellation))
         if (available) {
             move(position)
             schedule()
@@ -202,6 +197,7 @@ public class DragSession internal constructor(
         when (owner.dragSession) {
             case Some(val session) ->
                 if (session === this) {
+                    owner.capturedDrag = None
                     owner.dragSession = None
                     @Unsafe {
                         platformDragEnd(owner.pointer!!)
@@ -225,7 +221,7 @@ public class DragSession internal constructor(
 }
 
 /**
- * Starts a local drag from the currently dispatched scene contact. onCompleted receives the final
+ * Starts a local drag from the currently dispatched scene contact or primary mouse press. onCompleted receives the final
  * result during later application event delivery.
  *
  * @throws IllegalStateException If the caller is not the native application's owning thread or another
@@ -241,7 +237,7 @@ public fun Window.beginDrag(
     onCompleted: (DragResult) -> Unit = {}
 ): DragSession {
     owner.requireOpen()
-    val contact = owner.dispatchingContact ?:
+    val origin = owner.dispatchingDrag ?:
         throw WindowException("begin scene drag", WindowErrorKind.InvalidState)
     if (owner.inputBlocked) throw WindowException("begin scene drag", WindowErrorKind.Unavailable)
     when (owner.dragSession) {
@@ -249,7 +245,7 @@ public fun Window.beginDrag(
         case None -> {}
     }
     checkDragContent(content, effects)
-    val session = DragSession(owner, content, effects, localData, contact, onCompleted)
+    val session = DragSession(owner, content, effects, localData, origin, onCompleted)
     owner.dragSession = Some(session)
     try {
         when (preview) {
@@ -264,8 +260,17 @@ public fun Window.beginDrag(
     }
 }
 
+private fun contactOrigin(state: ContactState): SceneDragOrigin = SceneDragOrigin(
+    state.pointer, SceneDragSource.Contact(state.id),
+    WindowEvent
+        .Contact(
+            ContactEvent
+                .Cancelled(state.id, PointerCancelReason.SystemOperation, state.pointer.time)
+        )
+)
+
 internal fun WindowOwner.dispatchContact(event: ContactEvent) {
-    if (capturedDrag == Some(event.id)) {
+    if (capturedDrag == Some(SceneDragSource.Contact(event.id))) {
         when (event) {
             case Moved(val state) -> dragSession?.move(state.pointer)
 
@@ -283,15 +288,15 @@ internal fun WindowOwner.dispatchContact(event: ContactEvent) {
         }
         return
     }
-    dispatchingContact = when (event) {
-        case Began(val state) -> Some(state)
-        case Moved(val state) -> Some(state)
+    dispatchingDrag = when (event) {
+        case Began(val state) -> Some(contactOrigin(state))
+        case Moved(val state) -> Some(contactOrigin(state))
         else -> None
     }
     try {
         application.notify(ApplicationEvent.Window(id, WindowEvent.Contact(event)))
     } finally {
-        dispatchingContact = None
+        dispatchingDrag = None
     }
     dragSession?.start()
 }

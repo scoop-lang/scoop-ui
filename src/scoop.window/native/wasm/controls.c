@@ -5,10 +5,14 @@
 EM_JS(void, web_menu, (double x, double y), {
     const w = Module["scoopWindow"];
     const menu = w.menu = document.createElement("div");
-    const r = w.rect();
+    w.placeMenu = () => {
+        const r = w.rect(), view = window.visualViewport;
+        const left = view?.offsetLeft || 0, top = view?.offsetTop || 0;
+        const right = left + (view?.width || innerWidth), bottom = top + (view?.height || innerHeight);
+        menu.style.left = Math.max(left,Math.min(right-menu.offsetWidth,x+r.left))+"px";
+        menu.style.top = Math.max(top,Math.min(bottom-menu.offsetHeight,y+r.top))+"px";
+    };
     Object.assign(menu.style, {position:"fixed", zIndex:"2147483647",
-        top: Math.max(0, Math.min(innerHeight-240, y+r.top))+"px",
-        left: Math.max(0, Math.min(innerWidth-160, x+r.left))+"px",
         padding:"4px", background:"Canvas", border:"1px solid ButtonBorder"});
     menu.setAttribute("role","menu");
     menu.onpointerdown = e => e.preventDefault();
@@ -26,6 +30,7 @@ EM_JS(void, menu_item, (int code, const uint8_t *label, int size), {
     button.mask = 1 << (code-4);
     button.onclick = () => w.command(code,true);
     w.menu.append(button);
+    w.placeMenu();
 });
 
 void scoop_window_web_menu_item(int role, const uint8_t *label, int length) {
@@ -41,7 +46,7 @@ void scoop_window_web_menu_update(int flags) { menu_update(flags); }
 EM_JS(void, menu_close, (), {
     const w = Module["scoopWindow"];
     w.menu?.remove();
-    w.menu = null;
+    w.menu = w.placeMenu = null;
 });
 void scoop_window_web_menu_close(void) { menu_close(); }
 
@@ -69,6 +74,7 @@ int64_t scoop_window_drag_preview(void *owner, int width, int height,
 
 EM_JS(void, drag_position, (double x, double y), {
     const w = Module["scoopWindow"];
+    if (!w.dragging) w.beginDrag();
     if (!w.preview) return;
     const r=w.rect();
     Object.assign(w.preview.style, {left:(r.left+x-w.preview.hotX)+"px",
@@ -80,6 +86,8 @@ EM_JS(void, drag_end, (), {
     const w = Module["scoopWindow"];
     w.preview?.remove();
     w.preview = null;
+    w.dragging = false;
+    w.updateCursor();
 });
 void scoop_window_web_drag_end(void *owner) { drag_end(); }
 

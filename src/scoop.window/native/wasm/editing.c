@@ -31,7 +31,35 @@ EM_JS(void, setup_editor, (), {
         Object.assign(w.editor.style, {left:r.left+x+"px",top:r.top+y+"px",
             width:Math.max(1,width)+"px",height:Math.max(1,height)+"px"});
     };
+    const vk = navigator.virtualKeyboard;
+    w.keyboardRect = () => {
+        const k = vk?.boundingRect;
+        if (!k) return [0,0,0,0,0];
+        if (!(k.width > 0 && k.height > 0)) return [1,0,0,0,0];
+        const r = w.rect();
+        const x = Math.max(k.x,r.left), y = Math.max(k.y,r.top);
+        const width = Math.min(k.x+k.width,r.left+r.width)-x;
+        const height = Math.min(k.y+k.height,r.top+r.height)-y;
+        return width > 0 && height > 0 ? [3,x-r.left,y-r.top,width,height] : [2,0,0,0,0];
+    };
+    let keyboard = w.keyboardRect();
+    const locateInput = w.locate;
+    w.locate = () => {
+        locateInput();
+        w.placeMenu?.();
+        const next = w.keyboardRect();
+        if (next.some((n,i) => n !== keyboard[i])) {
+            keyboard = next;
+            w.send(47);
+        }
+    };
     w.listen(window,"scroll", w.locate, true);
+    if (vk) w.listen(vk,"geometrychange", w.locate);
+    if (window.visualViewport) {
+        const change = () => { w.resize(); w.locate(); w.place?.(); };
+        w.listen(visualViewport,"resize",change);
+        w.listen(visualViewport,"scroll",change);
+    }
     w.enable = allowed => {
         if (!!w.editor === allowed) return;
         if (!allowed) {
@@ -84,7 +112,12 @@ EM_JS(void, setup_editor, (), {
         };
         editor.addEventListener("select",syncSelection);
         editor.addEventListener("selectionchange",syncSelection);
-        editor.addEventListener("compositionstart", () => { if (active()) input.composing = true; });
+        editor.addEventListener("compositionstart", () => {
+            if (!active()) return;
+            syncSelection();
+            input.composing = true;
+            input.committed = undefined;
+        });
         editor.addEventListener("compositionupdate", e => {
             if (active() && input.composing && e.data) edit(42,e.data);
         });
@@ -92,31 +125,40 @@ EM_JS(void, setup_editor, (), {
             if (!active() || !input.composing) return;
             input.composing = false;
             edit(e.data ? 43 : 42, e.data || "");
-            input.committed = e.data;
-            queueMicrotask(() => { input.committed = undefined; input.restore(); });
+            const committed = input.committed = {text:e.data, revision:input.revision};
+            queueMicrotask(() => {
+                if (input.committed === committed) input.committed = undefined;
+                input.restore();
+            });
         });
         editor.addEventListener("beforeinput", e => {
             if (!active() || e.isComposing || input.composing) return;
-            if (e.cancelable) e.preventDefault();
-            else return;
+            const committed = input.committed;
+            input.committed = undefined;
+            if (!e.cancelable || w.busy || input.sequence !== input.applied) return;
             switch (e.inputType) {
             case "insertText":
-            case "insertReplacementText":
-                if (e.data && e.data !== input.committed) {
-                    syncSelection();
-                    edit(43,e.data);
-                }
-                break;
+            case "insertFromComposition":
+                if (!e.data) return;
+                e.preventDefault();
+                if (committed?.text === e.data && committed.revision === input.revision) return;
+                syncSelection();
+                edit(43,e.data);
+                return;
             case "deleteContentBackward": w.send(46,[0]); break;
             case "deleteContentForward": w.send(46,[1]); break;
             case "insertParagraph":
             case "insertLineBreak": w.send(46,[2]); break;
             case "historyUndo": w.send(45,[8]); break;
             case "historyRedo": w.send(45,[9]); break;
+            default: return;
             }
+            e.preventDefault();
         });
         editor.addEventListener("input", e => {
             if (!active() || input.composing || e.isComposing) return;
+            input.committed = undefined;
+            if (input.sequence !== input.applied) { input.restore(); return; }
             // Non-cancellable autocomplete and mobile edits report the new
             // value. Replace just the changed scalar range in the old snapshot.
             const a = Array.from(input.text), b = Array.from(editor.value);
@@ -128,12 +170,14 @@ EM_JS(void, setup_editor, (), {
                 edit(43, b.slice(start,b.length-end).join(""),
                     encoder.encode(a.slice(0,start).join("")).length,
                     encoder.encode(a.slice(0,a.length-end).join("")).length);
+            else syncSelection();
             input.restore();
         });
         editor.addEventListener("keydown",w.key);
         editor.addEventListener("keyup",w.key);
+        editor.addEventListener("focus",w.focusChange);
         editor.addEventListener("blur", e => {
-            if (active() && !w.inside(e.relatedTarget)) w.send(6);
+            if (active() && !w.inside(e.relatedTarget)) w.focusChange();
         });
         editor.focus({preventScroll:true});
         w.send(40,[id]);
@@ -220,7 +264,13 @@ EM_JS(int, keyboard_request, (int64_t connection, int visible), {
 int64_t scoop_window_keyboard_request(void *window,int64_t connection,int visible,void *input) {
     return keyboard_request(connection,visible);
 }
+EM_JS(int, keyboard_state, (double *bounds), {
+    const [status,x,y,width,height] = Module["scoopWindow"].keyboardRect();
+    HEAPF64.set([x,y,width,height], bounds/8);
+    return status;
+});
 SWSoftwareKeyboard scoop_window_keyboard_state(void *window) {
-    // The page cannot infer visibility from the viewport size.
-    return (SWSoftwareKeyboard){.state = 0};
+    double bounds[4];
+    int status = keyboard_state(bounds);
+    return (SWSoftwareKeyboard){status,bounds[0],bounds[1],bounds[2],bounds[3]};
 }
