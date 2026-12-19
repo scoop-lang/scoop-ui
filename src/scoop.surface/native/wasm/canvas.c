@@ -4,27 +4,33 @@
 
 EM_JS(int, renderer, (), {
   const request = Module["scoopWindow"].renderer;
+  if (request === "webgpu") return 3;
   return request === "webgl2" ? 1 : request === "auto" ? 2 : 0;
 });
 
-EM_JS(int, bind_renderer, (int webgl), {
+EM_JS(int, bind_renderer, (int backend), {
   const w = Module["scoopWindow"];
-  if (!webgl) {
+  if (backend === 3) {
+    if (!w.gpuContext || w.gpuError) return 0;
+    w.activeRenderer = "webgpu";
+    return 1;
+  }
+  if (!backend) {
     try { w.ctx2d = w.canvas.getContext("2d"); } catch (_) { return 0; }
     if (!w.ctx2d) return 0;
   }
-  w.activeRenderer = webgl ? "webgl2" : "raster";
+  w.activeRenderer = backend ? "webgl2" : "raster";
   return 1;
 });
 
 EM_JS(int, is_current, (int width, int height), {
   const w = Module["scoopWindow"];
-  return !w.closed && !w.glLost && !document.hidden &&
+  return !w.closed && !w.glLost && !w.gpuError && !document.hidden &&
     w.canvas.width === width && w.canvas.height === height;
 });
 
 int scoop_surface_web_renderer(void) { return renderer(); }
-int scoop_surface_web_bind(int webgl) { return bind_renderer(webgl); }
+int scoop_surface_web_bind(int backend) { return bind_renderer(backend); }
 int scoop_surface_web_current(int width, int height) { return is_current(width, height); }
 
 uint8_t *scoop_surface_web_pixels(int width, int height) {

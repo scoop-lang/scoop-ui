@@ -2,7 +2,26 @@
 
 窗口上的绘图、帧调度和输入区域层。SurfaceHost 将 graphics 目标接到已有 Application／Window，提供按需绘制、动画、精确命中、焦点、事件路由和原生文本输入。
 
-在 Web 目标上，SurfaceHost 沿用窗口事件和按需绘制。每帧向借用的 Skia 画布绘制。默认的 `raster` 经 Canvas 2D 提交，`webgl2` 使用 Ganesh 和设备内合成，`auto` 在取得 GL 上下文前可回退到 CPU。绘制失败或丢弃的帧不会提交。上下文丢失时暂停绘制，恢复后用新目标重画。已绑定 GL 的画布切换到 CPU 需要新的画布和实例。尺寸和输入采用 CSS 像素，设备缩放已由渲染目标应用。页面需要为 canvas 指定独立于位图大小的 CSS 宽高。
+在 Web 目标上，SurfaceHost 沿用窗口事件和按需绘制。每帧向借用的 Skia 画布绘制。默认的 `raster` 经 Canvas 2D 提交，`webgl2` 使用 Ganesh 和设备内合成，`auto` 在取得 GL 上下文前可回退到 CPU。绘制失败或丢弃的帧不会提交。WebGL 上下文丢失时暂停绘制，恢复后用新目标重画。已绑定 GL 的画布切换到 CPU 需要新的画布和实例。尺寸和输入采用 CSS 像素，设备缩放已由渲染目标应用。页面需要为 canvas 指定独立于位图大小的 CSS 宽高。
+
+## 选择 WebGPU
+
+从 0.1.5 起可以选择 Skia Graphite。需要支持 `renderer: "webgpu"` 的 Scoop 工具链、Emscripten 7.0.5 和提供 WebGPU 的安全上下文。注册表中的图形库带有双后端 Wasm 静态库。从源码准备 sysroot 时使用 [WebGPU 构建选项](https://github.com/scoop-lang/scoop/blob/main/docs/wasm/web-ui/WEBGPU.md)。
+
+```sh
+EMCC_CFLAGS="--use-port=emdawnwebgpu -Wno-unused-command-line-argument" \
+  scoop build --target wasm32-unknown-wasmgc --release --cache-dir target/cache-webgpu -o app.web
+```
+
+使用独立缓存目录区分 SDK 配置。Emscripten 会给已完成预处理的输入再次传入头文件路径，命令中只关闭对应的未使用参数警告。普通构建无需设置这个变量。
+
+```js
+import run from "./app.web/app.mjs"
+const app = await run({ canvas: document.querySelector("canvas"), renderer: "webgpu" })
+await app.done
+```
+
+启动时并行申请设备和编译 Wasm。显式请求失败会报错。设备丢失会使 `done` 拒绝，调用方可以重新挂载。要切换到其他后端，使用新画布。主动关闭时调用 `app.close()`，等待 `app.done` 收尾。`auto` 仍先尝试 WebGL 2。WebGPU 在本地 Gallery 上缩短了首屏时间，也会增加下载量，建议按实际部署环境测量。
 
 ## 主要 API
 
@@ -20,9 +39,9 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.graphics" = "0.1.0"
+"scoop:scoop.graphics" = "0.1.5"
 "scoop:scoop.window" = "0.1.0"
-"scoop:scoop.surface" = "0.1.1"
+"scoop:scoop.surface" = "0.1.5"
 ```
 
 以下片段使用公开 API：
