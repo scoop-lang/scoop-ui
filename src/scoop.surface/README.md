@@ -6,6 +6,8 @@
 
 ## 选择 WebGPU
 
+Wasm 应用建议使用 Surface 0.1.6 或更高版本。它要求 Graphics 和 Window 至少为 0.1.5，保证 WebGPU 与 WebGL 2 两条路径所需的接口都可用。
+
 从 0.1.5 起可以选择 Skia Graphite。需要支持 `renderer: "webgpu"` 的 Scoop 工具链、Emscripten 7.0.5 和提供 WebGPU 的安全上下文。注册表中的图形库带有双后端 Wasm 静态库。从源码准备 sysroot 时使用 [WebGPU 构建选项](https://github.com/scoop-lang/scoop/blob/main/docs/wasm/web-ui/WEBGPU.md)。
 
 ```sh
@@ -40,8 +42,8 @@ await app.done
 ```toml
 [dependencies]
 "scoop:scoop.graphics" = "0.1.5"
-"scoop:scoop.window" = "0.1.0"
-"scoop:scoop.surface" = "0.1.5"
+"scoop:scoop.window" = "0.1.5"
+"scoop:scoop.surface" = "0.1.6"
 ```
 
 以下片段使用公开 API：
