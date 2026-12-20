@@ -79,7 +79,7 @@ SGCanvas *scoop_graphics_target_canvas(SGTarget *target, double scale) {
     if (!target->prepareWrite())
       return nullptr;
     auto result =
-        std::make_unique<SGCanvas>(target->surface, target->context,
+        std::make_unique<SGCanvas>(target->surface, target->resources(),
                                    (float)scale, target->gl, target->glSurface);
     result->device = target->device;
     return result.release();
@@ -116,6 +116,11 @@ int32_t scoop_graphics_target_read(SGTarget *target, uint8_t *bytes) {
 }
 SGImage *scoop_graphics_target_snapshot(SGTarget *target) {
   try {
+#if defined(__EMSCRIPTEN__) && defined(SK_GRAPHITE)
+    // Portable snapshots require synchronous readback, unavailable on WebGPU.
+    if (target->graphite)
+      return nullptr;
+#endif
     auto result = target->surface->makeImageSnapshot();
     if (result && target->context) {
       if (!scoop_graphics_target_submit(target, true))

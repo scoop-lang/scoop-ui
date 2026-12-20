@@ -83,29 +83,47 @@ struct SGPaint : SGObject {
   std::vector<SkColor4f> colors;
   std::vector<float> positions;
 };
+// GPU resources keep their originating device alive. Raster resources have
+// neither owner and can be used with any canvas.
+struct SGResourceContext {
+  sk_sp<GrDirectContext> ganesh;
+#if defined(__EMSCRIPTEN__) && defined(SK_GRAPHITE)
+  std::shared_ptr<struct SGWebGPUDevice> graphite;
+#endif
+  SGResourceContext(sk_sp<GrDirectContext> gr = nullptr)
+      : ganesh(std::move(gr)) {}
+  explicit operator bool() const {
+#if defined(__EMSCRIPTEN__) && defined(SK_GRAPHITE)
+    if (graphite)
+      return true;
+#endif
+    return static_cast<bool>(ganesh);
+  }
+  bool operator==(const SGResourceContext &) const = default;
+};
 struct SGImage : SGObject {
-  sk_sp<GrDirectContext> context;
+  SGResourceContext context;
   sk_sp<SkImage> image;
-  explicit SGImage(sk_sp<SkImage> i, sk_sp<GrDirectContext> c = nullptr,
+  explicit SGImage(sk_sp<SkImage> i, SGResourceContext c = {},
                    std::shared_ptr<SGGLState> state = {})
       : context(std::move(c)), image(std::move(i)) {
     gl = std::move(state);
   }
 };
 struct SGDrawing : SGObject {
-  sk_sp<GrDirectContext> context;
+  SGResourceContext context;
   sk_sp<SkPicture> picture;
   bool independentTiles;
-  SGDrawing(sk_sp<SkPicture> p, sk_sp<GrDirectContext> c, bool tiles,
+  SGDrawing(sk_sp<SkPicture> p, SGResourceContext c, bool tiles,
             std::shared_ptr<SGGLState> state = {})
       : context(std::move(c)), picture(std::move(p)), independentTiles(tiles) {
     gl = std::move(state);
   }
 };
 struct SGFilter : SGObject {
-  sk_sp<GrDirectContext> context;
+  SGResourceContext context;
   sk_sp<SkImageFilter> filter;
-  explicit SGFilter(sk_sp<SkImageFilter> f, sk_sp<GrDirectContext> c = nullptr,
+  explicit SGFilter(sk_sp<SkImageFilter> f, SGResourceContext c = {},
                     std::shared_ptr<SGGLState> state = {})
       : context(std::move(c)), filter(std::move(f)) {
     gl = std::move(state);
@@ -121,6 +139,16 @@ struct SGContext : SGObject {
   SGDeviceInfo device = {};
 };
 struct SGTarget : SGObject {
+#if defined(__EMSCRIPTEN__) && defined(SK_GRAPHITE)
+  std::shared_ptr<SGWebGPUDevice> graphite;
+#endif
+  SGResourceContext resources() const {
+    SGResourceContext result(context);
+#if defined(__EMSCRIPTEN__) && defined(SK_GRAPHITE)
+    result.graphite = graphite;
+#endif
+    return result;
+  }
   sk_sp<SkSurface> surface;
   sk_sp<GrDirectContext> context;
   SGDeviceInfo device = {};
@@ -154,8 +182,8 @@ struct SGClip {
   }
 };
 struct SGCanvas : SGObject {
+  SGResourceContext context;
   sk_sp<SkSurface> surface;
-  sk_sp<GrDirectContext> context;
   SGDeviceInfo device = {};
   std::shared_ptr<SGRecording> recording;
   SkCanvas *canvas;
@@ -164,9 +192,9 @@ struct SGCanvas : SGObject {
   int base;
   std::vector<std::shared_ptr<const SGClip>> clips;
   std::vector<std::unique_ptr<SGOpacityLayer>> opacityLayers;
-  SGCanvas(sk_sp<SkSurface> s, sk_sp<GrDirectContext> c, float dpi,
+  SGCanvas(sk_sp<SkSurface> s, SGResourceContext c, float dpi,
            std::shared_ptr<SGGLState> state = {}, void *nativeSurface = nullptr)
-      : surface(std::move(s)), context(std::move(c)),
+      : context(std::move(c)), surface(std::move(s)),
         canvas(surface->getCanvas()), scale(dpi),
         viewport(
             SkRect::MakeWH(surface->width() / dpi, surface->height() / dpi)),
@@ -177,7 +205,7 @@ struct SGCanvas : SGObject {
     canvas->scale(dpi, dpi);
   }
   explicit SGCanvas(const SGCanvas &parent)
-      : surface(parent.surface), context(parent.context), device(parent.device),
+      : context(parent.context), surface(parent.surface), device(parent.device),
         recording(parent.recording), canvas(parent.canvas), scale(parent.scale),
         viewport(parent.viewport), base(canvas->getSaveCount()),
         clips(1, parent.clips.back()) {
@@ -185,10 +213,10 @@ struct SGCanvas : SGObject {
     glSurface = parent.glSurface;
     canvas->save();
   }
-  SGCanvas(sk_sp<SkSurface> s, sk_sp<GrDirectContext> c,
+  SGCanvas(sk_sp<SkSurface> s, SGResourceContext c,
            std::shared_ptr<SGRecording> r, SkRect bounds,
            std::shared_ptr<SGGLState> state = {})
-      : surface(std::move(s)), context(std::move(c)), recording(std::move(r)),
+      : context(std::move(c)), surface(std::move(s)), recording(std::move(r)),
         canvas(recording->recorder.getRecordingCanvas()), scale(1),
         viewport(bounds), base(canvas->getSaveCount()), clips(1) {
     gl = std::move(state);
@@ -205,7 +233,7 @@ struct SGCanvas : SGObject {
 };
 
 inline bool sg_compatible(const SGCanvas *canvas,
-                          const sk_sp<GrDirectContext> &context) {
+                          const SGResourceContext &context) {
   return !context || canvas->context == context;
 }
 struct SGGeometry : SGObject {
