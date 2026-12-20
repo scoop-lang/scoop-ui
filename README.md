@@ -20,6 +20,8 @@ scoop pm package -p scoop:scoop.graphics --list
 
 [完整 Gallery](src/scoop.ui.component/examples/shadcn/web/README.md) 与桌面和移动端共用页面。它显式请求 `renderer: "auto"`，显示实际后端，也可另起画布在 CPU 上重启。[直接绘制示例](examples/wasm-webgl) 展示了如何用 Ganesh 绘制、提交和丢弃一帧。需要具备异步实例化和 WebGL 2 链接支持的配套工具链。
 
+[在线体验 UI Gallery](https://registry.scoop-lang.org/artifacts/ui-gallery/index.html)。在 GitHub Actions 中手动运行 [Publish UI Gallery](.github/workflows/publish-ui-gallery.yml)，即可用所选分支的示例源码和 registry 已发布的 UI 库更新演示。工作流复用 Release 的 R2 配置，将页面、Wasm 包、字体和许可文件上传到 `registry` 桶的 `artifacts/ui-gallery/` 目录，再从公网下载页面和应用资源，逐一比对构建结果。
+
 ## 第三方输入
 
 `skia` 位于 `vendor/`。固定版本、上游源码或数据以及第三方许可随各目录维护。
