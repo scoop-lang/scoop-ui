@@ -4,6 +4,8 @@
 
 Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个实例一个场景，初始化后由浏览器投递输入、截止时间和重绘。页面通过挂载结果的 close() 和 done 管理关闭。桌面多窗口和系统菜单只在相应平台提供。
 
+从 0.1.5 起，Web 窗口通过 `Window.observeWebGLContext` 通知 WebGL 2 上下文丢失与恢复。使用 Surface 时由渲染器管理这项订阅。WebGPU 的设备丢失通过应用的 `done` 报告。
+
 ## 主要 API
 
 | 需求 | 入口 |
@@ -21,7 +23,7 @@ Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个
 
 ```toml
 [dependencies]
-"scoop:scoop.window" = "0.1.1"
+"scoop:scoop.window" = "0.1.5"
 ```
 
 以下片段使用公开 API：
