@@ -111,9 +111,9 @@ void *scoop_graphics_text_paragraph_begin(void *pointer, void *style_pointer,
                                           int64_t length) {
   try {
     auto result = std::make_unique<STParagraphBuilder>(
-        static_cast<STFonts *>(pointer)->snapshot());
+        *static_cast<STFonts *>(pointer));
     result->style.setTextStyle(
-        static_cast<STTextStyle *>(style_pointer)->style);
+        result->resolve(static_cast<STTextStyle *>(style_pointer)->style));
     result->style.setTextAlign((sgt::TextAlign)alignment);
     result->style.setTextDirection((sgt::TextDirection)direction);
     result->style.setApplyRoundingHack(false);
@@ -134,7 +134,8 @@ int32_t scoop_graphics_text_paragraph_run(void *pointer, void *style_pointer,
     if ((uint64_t)length + builder->text.size() > INT32_MAX)
       return -1;
     builder->text.append(text, (size_t)length);
-    builder->runs.push_back({std::string(text, (size_t)length), style});
+    builder->runs.push_back(
+        {std::string(text, (size_t)length), builder->resolve(style)});
     return 1;
   } catch (...) {
     return 0;
@@ -156,7 +157,7 @@ int32_t scoop_graphics_text_paragraph_inline(void *pointer,
     if (start > INT32_MAX - 3)
       return -1;
     builder->text.append("\xef\xbf\xbc", 3);
-    builder->runs.push_back({{}, style, true});
+    builder->runs.push_back({{}, builder->resolve(style), true});
     builder->inlines.push_back({start, start + 3});
     return 1;
   } catch (...) {
