@@ -56,7 +56,7 @@ fun main() {
 
 FontCollection 在创建时取得系统字体快照，也可只使用显式登记的字体。Paragraph 与 TextLayout 是拥有资源的对象，按创建线程使用和关闭；字体比例、locale、方向及换行选项通过明确的样式传入。
 
-从 0.1.5 起，同一别名下显式登记的多个字面可以互补。排版时先匹配字重、宽度和倾斜样式，缺字时按登记顺序尝试该别名下的其余字面，再继续查找 `TextStyle.families` 中的下一个字体族。这个过程在关闭系统回退时也有效，适用于将多份 Web 字体登记为 `sans-serif` 的应用。
+从 0.1.6 起，同一别名下显式登记的多个字面可以互补。排版时先匹配字重、宽度和倾斜样式，缺字时按登记顺序尝试该别名下的其余字面，再继续查找 `TextStyle.families` 中的下一个字体族。这个过程在关闭系统回退时也有效，适用于将多份 Web 字体登记为 `sans-serif` 的应用。
 
 shaping 与字体回退依照目标的 SkParagraph／HarfBuzz／SkUnicode 和系统后端。HMOS 使用公开系统字体配置与 FreeType，普通 FontCollection 可排版中文和 emoji。
 
