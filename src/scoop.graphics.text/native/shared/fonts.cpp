@@ -37,24 +37,69 @@ STFonts::STFonts(sk_sp<SkFontMgr> manager, bool enabled)
   }
 }
 
-sk_sp<sgt::FontCollection> STFonts::snapshot() const {
-  auto result = sk_make_sp<sgt::FontCollection>();
+// Private provider keys cannot collide with a UTF-8 family name from Scoop.
+static SkString face_key(const SkTypeface &face) {
+  SkString key("\xff");
+  key.appendU32(face.uniqueID());
+  return key;
+}
+
+STParagraphBuilder::STParagraphBuilder(const STFonts &source)
+    : fonts(sk_make_sp<sgt::FontCollection>()) {
   auto assets = sk_make_sp<sgt::TypefaceFontProvider>();
-  for (const auto &entry : entries)
+  for (const auto &entry : source.entries)
     assets->registerTypeface(entry.face, entry.family);
-  for (const auto &entry : system_aliases) {
+
+  // SkParagraph selects just one face per family. Make the other explicit
+  // faces individually addressable without touching the system style sets.
+  const int families = assets->countFamilies();
+  for (int i = 0; i < families; ++i) {
+    auto styles = assets->createStyleSet(i);
+    if (styles->count() < 2)
+      continue;
+    SkString name;
+    assets->getFamilyName(i, &name);
+    multi_face_families.emplace(name.c_str(), styles);
+    for (int j = 0; j < styles->count(); ++j) {
+      auto face = styles->createTypeface(j);
+      assets->registerTypeface(face, face_key(*face));
+    }
+  }
+  for (const auto &entry : source.system_aliases) {
     const bool explicit_family = std::any_of(
-        entries.begin(), entries.end(),
+        source.entries.begin(), source.entries.end(),
         [&](const STFontEntry &value) { return value.family == entry.family; });
     if (!explicit_family)
       assets->registerTypeface(entry.face, entry.family);
   }
-  result->setAssetFontManager(assets);
-  if (fallback)
-    result->setDefaultFontManager(system);
+  fonts->setAssetFontManager(assets);
+  if (source.fallback)
+    fonts->setDefaultFontManager(source.system);
   else
-    result->disableFontFallback();
-  return result;
+    fonts->disableFontFallback();
+}
+
+sgt::TextStyle STParagraphBuilder::resolve(sgt::TextStyle value) const {
+  if (multi_face_families.empty())
+    return value;
+  std::vector<SkString> families;
+  for (const auto &name : value.getFontFamilies()) {
+    // Keep the normal weight/width/slant match first. Try the remaining
+    // faces in registration order before moving on to the next family.
+    families.push_back(name);
+    auto found = multi_face_families.find(name.c_str());
+    if (found == multi_face_families.end())
+      continue;
+    const auto &styles = found->second;
+    auto primary = styles->matchStyle(value.getFontStyle());
+    for (int i = 0; i < styles->count(); ++i) {
+      auto face = styles->createTypeface(i);
+      if (face != primary)
+        families.push_back(face_key(*face));
+    }
+  }
+  value.setFontFamilies(std::move(families));
+  return value;
 }
 
 extern "C" {

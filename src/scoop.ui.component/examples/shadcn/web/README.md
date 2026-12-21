@@ -32,9 +32,9 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory "$out"
 
 ## 字体
 
-`fonts/` 中的文件是从下列固定版本生成的示例子集。生成规则取自共享 `.scoop` 源码和一组用于编辑、双向文字、组合字符及缺字替换的样本，见 [subset_fonts.py](subset_fonts.py)。字体按顺序补齐码点，保留布局特性。仅覆盖样本，任意粘贴的字符可能显示缺字，emoji 采用单色字形。
+`fonts/` 保留以下两个上游文件的原始内容，合计约 9.1 MB。浏览器启动时加载两份字体，`scoop.graphics.text` 0.1.5 起支持同一 `sans-serif` 别名下的字形回退。DejaVu Sans 负责西文等字符，Noto Sans SC 补齐中文，搜索框和问卷可以显示源码之外的常用汉字。两份字体都未收录的字符仍可能缺字，支持的 emoji 为单色。
 
 - [DejaVu Sans](https://raw.githubusercontent.com/matplotlib/matplotlib/3455bfaeaf50e26c1dc6a1fa2c62017352f222a5/lib/matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf) 由 Bitstream、Tavmjong Bah 和 DejaVu 贡献者提供。见 [许可及版权声明](fonts/DejaVu-LICENSE.txt)。
 - [Noto Sans SC Regular](https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf) © 2014–2021 Adobe，使用 [SIL OFL 1.1](fonts/Noto-LICENSE.txt)。
 
-把两个原始字体按链接中的文件名放在同一目录，运行 `uv run --with fonttools==4.69.1 python subset_fonts.py /path/to/originals`。脚本校验 SHA-256，并在仍有未覆盖的样本时报告具体字符。分发页面时保留这两份许可及所用图形依赖的许可。
+如需还原字体，下载上述文件，在文件名前加 `Gallery-` 并放入 `fonts/`。在该目录运行 `shasum -a 256 -c SHA256SUMS` 可核对原始文件。分发页面时保留这两份许可及所用图形依赖的许可。

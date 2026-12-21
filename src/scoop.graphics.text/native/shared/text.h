@@ -17,6 +17,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sgt = skia::textlayout;
@@ -58,7 +59,6 @@ struct STFonts : STObject {
   std::vector<STFontEntry> system_aliases;
   bool fallback;
   STFonts(sk_sp<SkFontMgr> manager, bool enabled);
-  sk_sp<sgt::FontCollection> snapshot() const;
 };
 struct STTextStyleData {
   STColor color;
@@ -88,8 +88,11 @@ struct STParagraphBuilder : STObject {
   std::string text;
   std::vector<STRichRun> runs;
   std::vector<STRange> inlines;
-  explicit STParagraphBuilder(sk_sp<sgt::FontCollection> source)
-      : fonts(std::move(source)) {}
+  explicit STParagraphBuilder(const STFonts &source);
+  sgt::TextStyle resolve(sgt::TextStyle value) const;
+
+private:
+  std::unordered_map<std::string, sk_sp<SkFontStyleSet>> multi_face_families;
 };
 struct STTextData {
   std::recursive_mutex mutex;
