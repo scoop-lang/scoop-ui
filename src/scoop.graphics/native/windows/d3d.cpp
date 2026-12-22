@@ -18,7 +18,7 @@ SGContext *scoop_graphics_d3d_context(IDXGIAdapter1 *adapter,
     backend.fQueue.retain(queue);
     auto result = std::make_unique<SGContext>();
     result->context = GrDirectContexts::MakeD3D(backend);
-    result->device = {2, adapter, device, queue};
+    result->device = {2, adapter, device, queue, nullptr, 0};
     return result->context ? result.release() : nullptr;
   } catch (...) {
     return nullptr;

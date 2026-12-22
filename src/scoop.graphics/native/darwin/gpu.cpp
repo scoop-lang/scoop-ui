@@ -32,12 +32,12 @@ bool sg_gpu_drain_native(const SGDeviceInfo &device) {
 extern "C" bool scoop_graphics_metal_texture_matches(const void *, const void *,
                                                      int32_t, int32_t,
                                                      uint64_t);
-GrBackendFormat sg_gpu_format(uint64_t format) {
+GrBackendFormat sg_gpu_format(const SGDeviceInfo &, uint64_t format) {
   return scoop_graphics_metal_format_supported(format)
              ? GrBackendFormats::MakeMtl(format)
              : GrBackendFormat{};
 }
-bool sg_gpu_srgb(uint64_t format) { return format == 71; }
+bool sg_gpu_srgb(const SGDeviceInfo &, uint64_t format) { return format == 71; }
 GrBackendTexture sg_gpu_import(const SGDeviceInfo &device,
                                SGTextureInfo texture, int width, int height,
                                uint64_t format) {

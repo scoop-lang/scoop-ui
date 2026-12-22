@@ -23,8 +23,8 @@ std::unique_ptr<SGCompletion> sg_gpu_completion(const SGDeviceInfo &,
                                                 const GrBackendTexture &);
 bool sg_gpu_drain_native(const SGDeviceInfo &);
 
-GrBackendFormat sg_gpu_format(uint64_t format);
-bool sg_gpu_srgb(uint64_t format);
+GrBackendFormat sg_gpu_format(const SGDeviceInfo &device, uint64_t format);
+bool sg_gpu_srgb(const SGDeviceInfo &device, uint64_t format);
 GrBackendTexture sg_gpu_import(const SGDeviceInfo &, SGTextureInfo, int width,
                                int height, uint64_t format);
 SGTextureInfo sg_gpu_texture(const GrBackendTexture &);

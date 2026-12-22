@@ -9,6 +9,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <cstdlib>
 #include <cstring>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-value"
@@ -177,7 +178,7 @@ SGContext *scoop_graphics_gles_context(int32_t platform, void *connection,
       return nullptr;
     auto result = std::make_unique<SGContext>();
     result->context = gl->context;
-    result->device = {3, gl->display, gl->native, nullptr};
+    result->device = {3, gl->display, gl->native, nullptr, nullptr, 0};
     result->gl = std::move(gl);
     return result.release();
   } catch (...) {
@@ -217,8 +218,11 @@ SGContext *scoop_graphics_gles_gtk_context(void *display) {
       return nullptr;
     auto result = std::make_unique<SGContext>();
     result->context = gl->context;
-    result->device = {3, gl->display, gl->native, nullptr};
+    result->device = {3, gl->display, gl->native, nullptr, nullptr, 0};
     result->gl = std::move(gl);
+    if (g_getenv("SCOOP_RENDERER_DEBUG"))
+      g_printerr("Scoop: Ganesh GLES on %s (GtkGLArea)\n",
+                 glGetString(GL_RENDERER));
     return result.release();
   } catch (...) {
     return nullptr;

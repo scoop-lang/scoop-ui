@@ -132,7 +132,7 @@ SGContext *scoop_graphics_hmos_context() {
       return nullptr;
     auto result = std::make_unique<SGContext>();
     result->context = gl->context;
-    result->device = {3, gl->display, gl->native, nullptr};
+    result->device = {3, gl->display, gl->native, nullptr, nullptr, 0};
     result->gl = std::move(gl);
     return result.release();
   } catch (...) {

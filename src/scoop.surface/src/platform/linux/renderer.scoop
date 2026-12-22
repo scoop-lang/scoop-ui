@@ -3,14 +3,44 @@ package scoop.surface
 import scoop.graphics.*
 import scoop.graphics.native.RenderTarget
 import scoop.graphics.native.linux.GLESContext
+import scoop.graphics.native.linux.VulkanContext
+import scoop.platform.env.environmentVariable
 import scoop.window.*
 import scoop.window.native.*
 
 internal fun createRendererHost(): RendererHost = LinuxRendererHost()
 
+private enum LinuxDevice {
+    GL(GLESContext),
+    Vk(VulkanContext)
+}
+
+@Unsafe
+private fun createDevice(display: Ptr<Unit>): LinuxDevice {
+    val requested = environmentVariable("SCOOP_RENDERER")?.decodeUtf8() ?: "auto"
+    if (requested == "vulkan") return LinuxDevice.Vk(VulkanContext.createGtk(display))
+    if (requested == "auto" || requested == "") {
+        try {
+            return LinuxDevice.Vk(VulkanContext.createGtk(display))
+        } catch (_: GraphicsException) {
+            // Fall back only during the first device selection, never mid-frame.
+        }
+    } else if (requested != "gles") {
+        throw GraphicsException("SCOOP_RENDERER must be gles, vulkan or auto")
+    }
+    return LinuxDevice.GL(GLESContext.createGtk(display))
+}
+
+private fun LinuxDevice.drain() {
+    when (this) {
+        case GL(val gl) -> gl.drain()
+        case Vk(val vk) -> vk.drain()
+    }
+}
+
 private class LinuxRendererHost : RendererHost {
     private var closed = false
-    private var context: GLESContext? = None
+    private var context: LinuxDevice? = None
     /** Creates a renderer bound to the window's native surface and lease. */
     public override fun create(window: Window, proxy: ApplicationProxy): WindowRenderer {
         if (closed) throw IllegalStateException(Some("renderer host is closed"))
@@ -21,7 +51,7 @@ private class LinuxRendererHost : RendererHost {
                 val view = when (lease.handle) {
                     case Gtk(_, val view) -> view
                 }
-                val device = context ?: GLESContext.createGtk(linuxSurfaceDisplay(view))
+                val device = context ?: createDevice(linuxSurfaceDisplay(view))
                 context = Some(device)
                 val renderer = LinuxWindowRenderer(window, proxy, lease, device)
                 renderer.install(view)
@@ -36,10 +66,17 @@ private class LinuxRendererHost : RendererHost {
     public override fun close() {
         if (closed) return
         closed = true
-        val failure = cleanupFailure(None) { context?.abandon() }
-        val closedFailure = cleanupFailure(failure) { context?.close() }
+        val previous = context
         context = None
-        throwFailure(closedFailure)
+        val device = previous ?: return
+        when (device) {
+            case GL(val gl) -> {
+                val failure = cleanupFailure(None) { gl.abandon() }
+                throwFailure(cleanupFailure(failure) { gl.close() })
+            }
+
+            case Vk(val vk) -> vk.close()
+        }
     }
 }
 
@@ -47,7 +84,7 @@ private class LinuxWindowRenderer(
     private val window: Window,
     private val proxy: ApplicationProxy,
     private val lease: NativeWindowLease,
-    private val context: GLESContext
+    private val context: LinuxDevice
 ) : WindowRenderer {
     private var native: Ptr<Unit>? = None
     private var callback: ForeignCallback<(Ptr<Unit>, Int) -> Int>? = None
@@ -65,11 +102,14 @@ private class LinuxWindowRenderer(
             native = Some(
                 linuxSurfaceCreate(
                     view,
-                    context.gtkContext,
+                    when (context) {
+                        case GL(val gl) -> Some(gl.gtkContext)
+                        case Vk(_) -> None
+                    },
                     registration.function,
                     registration.context
                 ) ?:
-                    throw GraphicsException("create GTK GLES window target")
+                    throw GraphicsException("create GTK window target")
             )
             callback = Some(registration)
         } catch (error: Throwable) {
@@ -115,7 +155,7 @@ private class LinuxWindowRenderer(
                     value.physicalSize.height,
                     value.scaleFactor
                 ),
-                "configure GTK GLES window target"
+                "configure GTK window target"
             )
         }
         metrics = Some(value)
@@ -153,14 +193,15 @@ private class LinuxWindowRenderer(
             if (result.pointer == None) return FrameAcquisition.Deferred
             val frame = result.pointer!!
             try {
-                val target = context
-                    .gtkTarget(
-                        linuxFrameSurface(frame),
-                        configuration.physicalSize.width,
-                        configuration.physicalSize.height,
-                        configuration.scaleFactor
-                    )
-                return FrameAcquisition.Ready(LinuxFrame(window, frame, target, configuration))
+                val size = configuration.physicalSize
+                val scale = configuration.scaleFactor
+                val target = when (context) {
+                    case GL(val gl) ->
+                        gl.gtkTarget(linuxFrameSurface(frame), size.width, size.height, scale)
+                    case Vk(val vk) -> vk.gtkTarget(size.width, size.height, scale)
+                }
+                return FrameAcquisition
+                    .Ready(LinuxFrame(window, frame, context, target, configuration))
             } catch (error: Throwable) {
                 linuxFrameClose(frame);
                 throw error
@@ -211,6 +252,7 @@ private class LinuxWindowRenderer(
 private class LinuxFrame(
     private val window: Window,
     private val native: Ptr<Unit>,
+    private val context: LinuxDevice,
     private val target: RenderTarget,
     private val configuration: WindowMetrics
 ) : RenderFrame {
@@ -238,10 +280,13 @@ private class LinuxFrame(
             if (current < 0) throw GraphicsException("check GTK frame configuration")
             if (current == 0) return false
         }
-        target.submit()
-        window.prePresentNotify()
         @Unsafe
         {
+            when (context) {
+                case GL(_) -> target.submit()
+                case Vk(val vk) -> vk.presentGtk(target, linuxFrameSurface(native))
+            }
+            window.prePresentNotify()
             val result = linuxFramePresent(native)
             if (result < 0) throw GraphicsException("present GTK frame")
             submitted = true
@@ -253,7 +298,7 @@ private class LinuxFrame(
         if (closed) return
         closed = true
         var failure: Throwable? = None
-        if (!submitted) failure = cleanupFailure(failure) { target.abort() }
+        if (!submitted && !target.isClosed) failure = cleanupFailure(failure) { target.abort() }
         failure = cleanupFailure(failure) { target.close() }
         @Unsafe
         {
@@ -273,34 +318,34 @@ private struct LinuxAcquiredFrame(val pointer: Ptr<Unit>?, val status: Int)
 @Extern(name = "scoop_surface_gtk_display")
 private fun linuxSurfaceDisplay(view: Ptr<Unit>): Ptr<Unit>
 
-@Extern(name = "scoop_surface_gles_create")
+@Extern(name = "scoop_surface_gtk_create")
 private fun linuxSurfaceCreate(
     view: Ptr<Unit>,
-    context: Ptr<Unit>,
+    context: Ptr<Unit>?,
     callback: FunPtr<(Ptr<Unit>, Int) -> Int>,
     data: Ptr<Unit>
 ): Ptr<Unit>?
 
-@Extern(name = "scoop_surface_gles_configure")
+@Extern(name = "scoop_surface_gtk_configure")
 private fun linuxSurfaceConfigure(surface: Ptr<Unit>, width: Int, height: Int, scale: Double): Int
 
-@Extern(name = "scoop_surface_gles_demand")
+@Extern(name = "scoop_surface_gtk_demand")
 private fun linuxSurfaceDemand(surface: Ptr<Unit>, required: Boolean, drawable: Boolean): Int
 
-@Extern(name = "scoop_surface_gles_acquire")
+@Extern(name = "scoop_surface_gtk_acquire")
 private fun linuxSurfaceAcquire(surface: Ptr<Unit>): LinuxAcquiredFrame
 
-@Extern(name = "scoop_surface_gles_close")
+@Extern(name = "scoop_surface_gtk_close")
 private fun linuxSurfaceClose(surface: Ptr<Unit>): Int
 
-@Extern(name = "scoop_surface_gles_frame_surface")
+@Extern(name = "scoop_surface_gtk_frame_surface")
 private fun linuxFrameSurface(frame: Ptr<Unit>): Ptr<Unit>
 
-@Extern(name = "scoop_surface_gles_frame_current")
+@Extern(name = "scoop_surface_gtk_frame_current")
 private fun linuxFrameCurrent(frame: Ptr<Unit>): Int
 
-@Extern(name = "scoop_surface_gles_present")
+@Extern(name = "scoop_surface_gtk_present")
 private fun linuxFramePresent(frame: Ptr<Unit>): Int
 
-@Extern(name = "scoop_surface_gles_frame_close")
+@Extern(name = "scoop_surface_gtk_frame_close")
 private fun linuxFrameClose(frame: Ptr<Unit>)

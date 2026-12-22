@@ -1,0 +1,263 @@
+# Keep the registry jobs aligned with the pinned scoop-base-cones publish-cone.yml.
+# The native job builds Skia from the tagged UI checkout, including its platform patches.
+name: Package and publish one UI Cone
+
+on:
+  workflow_call:
+    inputs:
+      scoop-version:
+        description: Official Scoop release selected by CI
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+      publish:
+        type: boolean
+        default: false
+    secrets:
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  TOOLS_REF: 151c2248196a7ef5790cd40433bb9788330a51d84f6126f37c95fb919e4df7b3
+  SCOOP_VERSION: ${{ inputs.scoop-version }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      plan: ${{ steps.select.outputs.plan }}
+      matrix: ${{ steps.select.outputs.matrix }}
+      native: ${{ steps.select.outputs.native }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: project
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop
+          ref: v${{ env.SCOOP_VERSION }}
+          path: compiler
+          sparse-checkout: compiler/target-data
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop-base-cones
+          ref: ${{ env.TOOLS_REF }}
+          path: tools
+          sparse-checkout: scripts/registry
+          persist-credentials: false
+      - id: select
+        name: Match the tag to its manifest and target inputs
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python3 tools/scripts/registry/release.py plan project compiler "$TAG"
+
+  native:
+    needs: plan
+    if: needs.plan.outputs.native == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: project
+          sparse-checkout: |
+            .github/scripts
+            scripts
+            ${{ contains(matrix.recipes, 'skia') && 'vendor/skia' || '' }}
+          persist-credentials: false
+      - if: contains(matrix.recipes, 'gtk') || contains(matrix.recipes, 'tray') || contains(matrix.target, 'llvm-mingw')
+        uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop
+          ref: v${{ env.SCOOP_VERSION }}
+          path: compiler
+          sparse-checkout: |
+            scripts
+            compiler/target-data
+            sysroot/libraries
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop-base-cones
+          ref: ${{ env.TOOLS_REF }}
+          path: tools
+          sparse-checkout: |
+            scripts/registry
+            .github/actions/install-scoop
+            .github/actions/install-emscripten
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: ./tools/.github/actions/install-scoop
+        with:
+          version: ${{ env.SCOOP_VERSION }}
+          target: ${{ matrix.os == 'hmos' && matrix.target || '' }}
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+      - if: runner.os == 'macOS'
+        name: Install native build tools
+        run: brew install cmake ninja
+      - if: runner.os == 'Linux'
+        name: Install native build dependencies
+        run: |
+          packages=(build-essential cmake ninja-build zlib1g-dev)
+          if [[ "$TARGET" == *-linux-gnu ]]; then
+            packages+=(pkg-config libgtk-4-dev libadwaita-1-dev libdbusmenu-glib-dev libegl-dev libgles-dev libfontconfig-dev libfreetype-dev)
+          fi
+          sudo apt-get update
+          sudo apt-get install -y "${packages[@]}"
+      - if: matrix.target == 'wasm32-unknown-wasmgc'
+        uses: ./tools/.github/actions/install-emscripten
+      - name: Build the selected UI inputs
+        env:
+          CONE_RECIPES: ${{ toJSON(matrix.recipes) }}
+        run: python project/.github/scripts/build_ui_inputs.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.target }}
+          path: native-work/${{ matrix.target }}.tar
+          if-no-files-found: error
+          retention-days: 2
+
+  package:
+    needs: [plan, native]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.native.result == 'success' || needs.native.result == 'skipped') }}
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: project
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop-base-cones
+          ref: ${{ env.TOOLS_REF }}
+          path: tools
+          sparse-checkout: |
+            scripts/registry
+            .github/actions/install-scoop
+          persist-credentials: false
+      - uses: ./tools/.github/actions/install-scoop
+        with:
+          version: ${{ env.SCOOP_VERSION }}
+      - if: needs.plan.outputs.native == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: native-archives
+          merge-multiple: true
+      - if: needs.plan.outputs.native == 'true'
+        name: Collect each target separately
+        run: |
+          for archive in native-archives/*.tar; do
+            target=$(basename "$archive" .tar)
+            mkdir -p "native/$target"
+            tar -xf "$archive" -C "native/$target"
+          done
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Build the source archive, target archives and registry index
+        env:
+          CONE_PLAN: ${{ needs.plan.outputs.plan }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/registry-package"
+          "$RUNNER_TEMP/registry-package/bin/pip" install 'tomli-w>=1.2,<2'
+          "$RUNNER_TEMP/registry-package/bin/python" tools/scripts/registry/release.py package project native candidate
+      - name: Verify the search entry and version metadata
+        run: |
+          jq -e '
+            .search == 1 and (.packages | length == 1) and
+            (.packages[0] | .group and .name and .description and
+              (.categories | length > 0) and (.keywords | length > 0))
+          ' candidate/packages.json
+          jq -e '.metadata | .repository and (.authors | length > 0)' candidate/metadata/*/*/*.json
+      - if: ${{ !inputs.publish }}
+        uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop
+          ref: v${{ env.SCOOP_VERSION }}
+          path: compiler
+          sparse-checkout: tooling/registry
+          persist-credentials: false
+      - if: ${{ !inputs.publish }}
+        name: Test publication, retry and conflict handling in a local S3 bucket
+        run: |
+          "$RUNNER_TEMP/registry-package/bin/pip" install 'boto3>=1.38,<2' 'moto[s3]>=5.1,<6'
+          "$RUNNER_TEMP/registry-package/bin/python" tools/scripts/registry/test_publication.py compiler/tooling/registry candidate
+      - uses: actions/upload-artifact@v7
+        with:
+          name: registry-candidate
+          path: candidate/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: package
+    # The optional native job is skipped for source-only packages.
+    if: ${{ !cancelled() && needs.package.result == 'success' && inputs.publish }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Require a push of the exact release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/tags/$TAG" ]]
+      - uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop-base-cones
+          ref: ${{ env.TOOLS_REF }}
+          path: tools
+          sparse-checkout: |
+            scripts/registry
+            .github/actions/install-scoop
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop
+          ref: v${{ env.SCOOP_VERSION }}
+          path: compiler
+          sparse-checkout: tooling/registry
+          persist-credentials: false
+      - uses: ./tools/.github/actions/install-scoop
+        with:
+          version: ${{ env.SCOOP_VERSION }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: registry-candidate
+          path: candidate
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Install registry writer dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/registry-upload"
+          "$RUNNER_TEMP/registry-upload/bin/pip" install 'boto3>=1.38,<2'
+      - name: Publish archives and refresh the package index and catalog
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT_URL: ${{ vars.R2_ENDPOINT_URL }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+        run: |
+          : "${AWS_ACCESS_KEY_ID:?Set the R2_ACCESS_KEY_ID repository secret}"
+          : "${AWS_SECRET_ACCESS_KEY:?Set the R2_SECRET_ACCESS_KEY repository secret}"
+          : "${R2_BUCKET_NAME:?Set the R2_BUCKET_NAME repository variable}"
+          "$RUNNER_TEMP/registry-upload/bin/python" tools/scripts/registry/upload.py compiler/tooling/registry candidate

@@ -24,11 +24,13 @@ scoop pm package -p scoop:scoop.graphics --list
 
 ## 第三方输入
 
-`skia` 位于 `vendor/`。固定版本、上游源码或数据以及第三方许可随各目录维护。
+Skia 的[构建脚本](scripts/README.md)、[源码归档、补丁和第三方许可](vendor/skia/README.md)都在本仓库。单独检出 `scoop-ui` 即可准备 Skia 静态库及头文件。
+
+图形规范包括 [GPU](docs/specs/SCOOP-GRAPHICS-GPU-SPEC.md)、[图形效果](docs/specs/SCOOP-GRAPHICS-EFFECTS-SPEC.md)、[文字](docs/specs/SCOOP-GRAPHICS-TEXT-SPEC.md) 和 [SVG](docs/specs/SCOOP-GRAPHICS-SVG-SPEC.md)。窗口呈现与帧生命周期见 [Surface](docs/specs/SCOOP-SURFACE-SPEC.md) 和 [Surface Frame](docs/specs/SCOOP-SURFACE-FRAME-SPEC.md)。
 
 图标更新入口是 `scripts/update_lucide.py`，以 `--check` 核对当前生成文件。
 
-跨目标原生库和兼容当前发行布局的构建入口见 [Scoop 构建说明](https://github.com/scoop-lang/scoop/blob/codex/release-components-registry/scripts/README.md)。
+其他工具链组件的准备方式见 [Scoop 构建说明](https://github.com/scoop-lang/scoop/blob/main/scripts/README.md)。
 
 ## CI 与 registry 发布
 
@@ -47,4 +49,4 @@ git push origin refs/tags/scoop/scoop.icons.lucide/v0.1.2
 
 在仓库 **Settings → Secrets and variables → Actions** 配置两个 secrets `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`，以及两个 variables `R2_ENDPOINT_URL`（R2 S3 API endpoint）和 `R2_BUCKET_NAME`（`registry`）。标签发布先写入 `archives/` 下的归档和 `metadata/<group>/<name>/<version>.json` 版本详情，再条件更新单包索引和 `packages.json` 搜索目录。上传中断可从 Actions 重跑失败作业。上传时若该版本已存在且元数据与归档相同，会跳过归档和单包索引的写入，保留撤回状态并重新同步目录。内容冲突时发布失败，不能覆盖已有版本。
 
-CI 和 Release 每次运行都从[官网发行索引](https://release.scoop-lang.org/latest.toml)读取一次最新版本。各平台检查、打包和发布共用这一版 Scoop，原生构建和 registry 发布脚本取自对应的 Scoop 版本标签。发布任务保留手动部署的 `index.html`，页面按目录读取各包的版本和构建目标。
+CI 和 Release 每次运行都从[官网发行索引](https://release.scoop-lang.org/latest.toml)读取一次最新版本。各平台检查、打包和发布共用这一版 Scoop，Skia 使用本次发布的 UI 提交中的脚本、源码和补丁，Wasm 同时启用 WebGL 2 与 WebGPU。目标清单、GTK 和托盘开发头、MinGW 工具准备及 registry 写入工具仍取自对应的 Scoop 版本标签。打包流程沿用固定版本的 scoop-base-cones 发布工具。发布任务保留手动部署的 `index.html`，页面按目录读取各包的版本和构建目标。
