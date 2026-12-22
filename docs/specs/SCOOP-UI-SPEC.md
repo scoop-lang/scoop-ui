@@ -1075,7 +1075,7 @@ SurfaceContent 的生命周期见 [Surface 的对象与所有权](../surface/DES
 
 高频普通进度可以在业务交付层按时间合并，只保留最新快照；跨线程实现用同步保护的 latest 值和至多一个待执行投递，入队失败及取消时释放该交付状态。完成、失败、取消及时交付，停止接受该任务的迟到进度；任务被替换后在应用结果时检查业务身份。State 的同轮合并不代替跨线程消息合并，进度交付策略留在业务层。隐藏／无 drawable 不能阻止业务状态、任务结局和清理，不依赖可见帧处理这些工作。
 
-对应下层合同见[窗口集成](SCOOP-WINDOW-SPEC.md#8-asyncio-集成)、[asyncio 宿主接入](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-ASYNCIO-SPEC.md#113-宿主接入合同)与[HTTP 下载](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-HTTP-CLIENT-SPEC.md#95-文件下载)；使用示例与取舍见[UI 设计](../ui/DESIGN.md#92-异步下载与-ui-线程)。
+对应下层合同见[窗口集成](SCOOP-WINDOW-SPEC.md#8-asyncio-集成)、[asyncio 宿主接入](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/specs/SCOOP-ASYNCIO-SPEC.md#113-宿主接入合同)与[HTTP 下载](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/specs/SCOOP-HTTP-CLIENT-SPEC.md#95-文件下载)；使用示例与取舍见[UI 设计](../ui/DESIGN.md#92-异步下载与-ui-线程)。
 
 具体控制器和显示节流策略归独立下载示例及其业务模型，不加入框架生产依赖或公共接口。组件可在 ComponentScope 中登记普通 Closeable 控制器：关闭时停止接受新发布并取消自己的 Job／后台计算，异步 finally 继续由现有宿主驱动。示例以真实 Thread 执行已下载文件的 SHA-256，线程内创建并关闭文件、缓冲区和 Digest，终态在计算及资源清理之后投递。应用持有活动线程集合，正常终态在 owner 回收句柄并移除任务，事件循环退出后取消并 join 尚未回收的线程；不能依赖可能被拒绝或丢弃的业务 post 完成最终清理。组件卸载不 join 任意后台工作。共享 State、HttpClient、外部字体等借用对象仍由应用所有者关闭；组件卸载不改变其他窗口对共享模型的正常订阅。
 

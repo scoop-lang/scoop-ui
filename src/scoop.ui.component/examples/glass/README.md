@@ -23,4 +23,4 @@ target/release/scoop test src/scoop.ui.component --example glass --release
 
 2026-11-23 的 release 验证覆盖 macOS arm64 Metal 窗口，并用原生滚轮事件复核了同一组像素断言。graphics 的 Raster／Metal 测试也在 Rosetta x86_64 上运行通过。
 
-2026-11-28 的 macOS arm64 release 验证通过新增的 10 阶段窗口测试；下层合成 API 的 Raster／Metal 像素和场景缓存验收见 [SkSL 实施说明](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/graphics/sksl/DESIGN.md#6-验证入口)。
+2026-11-28 的 macOS arm64 release 验证通过新增的 10 阶段窗口测试；下层合成 API 的 Raster／Metal 像素和场景缓存验收见 [SkSL 实施说明](../../../../docs/graphics/sksl/DESIGN.md#6-验证入口)。

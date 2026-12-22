@@ -8,7 +8,7 @@ wasm32 GC 使用同一份 SkParagraph、SkShaper、HarfBuzz 与 ICU，应用以�
 
 `scoop.graphics.text` 是普通 Scoop Cone，负责富文本内容、字体来源、shaping、段落排版及文字／行内对象的几何查询。直接绘图程序和 UI 控件使用同一套公共能力。它依赖实际使用的 core／std／platform 和 `scoop.graphics`，不依赖 window、surface、ui 或控件库。
 
-Cone 名称为 `scoop:scoop.graphics.text`，公共 package 为 `scoop.graphics.text`，源码目录为 `src/scoop.graphics.text/`。命名上属于 graphics 的文本排版领域，编译单元仍独立；依赖、导入和 internal 可见性遵守普通 Cone 规则，共享名称前缀不产生跨 Cone 内部访问权。`scoop.text` 是 scoop.std 已有的文本处理 package，负责字符串操作、数值文本转换和 Hex，见[标准库规范](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-STDLIB-SPEC.md)；其含义和现有 API 保持。
+Cone 名称为 `scoop:scoop.graphics.text`，公共 package 为 `scoop.graphics.text`，源码目录为 `src/scoop.graphics.text/`。命名上属于 graphics 的文本排版领域，编译单元仍独立；依赖、导入和 internal 可见性遵守普通 Cone 规则，共享名称前缀不产生跨 Cone 内部访问权。`scoop.text` 是 scoop.std 已有的文本处理 package，负责字符串操作、数值文本转换和 Hex，见[标准库规范](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/specs/SCOOP-STDLIB-SPEC.md)；其含义和现有 API 保持。
 
 | 层 | 目标职责 |
 | --- | --- |

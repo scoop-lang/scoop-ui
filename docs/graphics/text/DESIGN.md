@@ -8,7 +8,7 @@
 
 新增需求是把字体、字号和样式混排提升为公共内容描述，并让图片及任意自绘控件参与段落断行与行高计算。TextLayout 作为排版结果保留；内容、样式继承和行内 metrics 是其上游输入，控件挂载及绘制是其下游使用者。
 
-使用 `scoop.graphics.text` 表达图形领域的文本排版；`scoop.text` 已由 scoop.std 用于字符串操作、数值转换和 Hex，见[标准库规范](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-STDLIB-SPEC.md)。排版库仍是独立 Cone，位于 `src/scoop.graphics.text/`，与 graphics 通过普通依赖连接。
+使用 `scoop.graphics.text` 表达图形领域的文本排版；`scoop.text` 已由 scoop.std 用于字符串操作、数值转换和 Hex，见[标准库规范](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/specs/SCOOP-STDLIB-SPEC.md)。排版库仍是独立 Cone，位于 `src/scoop.graphics.text/`，与 graphics 通过普通依赖连接。
 
 拆为普通 `scoop.graphics.text` Cone，依赖 graphics 的几何、颜色和画布；字体与文字 API 随之迁出 graphics。Canvas.drawText 扩展定义在 graphics.text，维持单向依赖。surface 继续接收 Rect caret，不持有文本内容，不因本次拆分依赖 graphics.text。ui 通过本 Cone 内的 `scoop.ui.text` 公共适配包使用 graphics.text。
 

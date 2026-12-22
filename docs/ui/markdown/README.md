@@ -1,6 +1,6 @@
 # Markdown 编辑器 API 导航
 
-`scoop.ui.markdown` 在 [Markdown 文档模型](https://github.com/scoop-lang/scoop/blob/main/docs/markdown/README.md)的基础上提供编辑器和预览。公共接口见[编辑器规范](../../specs/SCOOP-UI-MARKDOWN-SPEC.md)，实现见[设计说明](DESIGN.md)。
+`scoop.ui.markdown` 在 [Markdown 文档模型](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/markdown/README.md)的基础上提供编辑器和预览。公共接口见[编辑器规范](../../specs/SCOOP-UI-MARKDOWN-SPEC.md)，实现见[设计说明](DESIGN.md)。
 
 | 任务 | 入口与材料 |
 | --- | --- |

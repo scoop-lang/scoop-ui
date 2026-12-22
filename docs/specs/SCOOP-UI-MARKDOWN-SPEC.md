@@ -1,6 +1,6 @@
 # Scoop Markdown 编辑器规范
 
-日期：2026-12-08。本文定义内置 Markdown 组件和写作示例的公开合同，结构与所有权见[编辑器设计](../ui/markdown/DESIGN.md)，本机验证见[交互说明](../ui/markdown/INTERACTIONS.md)和[性能记录](../ui/markdown/PERFORMANCE.md)。文档模型遵守[Markdown 文档规范](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-MARKDOWN-SPEC.md)。
+日期：2026-12-08。本文定义内置 Markdown 组件和写作示例的公开合同，结构与所有权见[编辑器设计](../ui/markdown/DESIGN.md)，本机验证见[交互说明](../ui/markdown/INTERACTIONS.md)和[性能记录](../ui/markdown/PERFORMANCE.md)。文档模型遵守[Markdown 文档规范](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/specs/SCOOP-MARKDOWN-SPEC.md)。
 
 ## 1. 分层
 

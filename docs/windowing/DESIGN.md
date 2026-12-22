@@ -25,7 +25,7 @@ Scoop 尚未发布任何版本。语言、库 API、runtime ABI、native 产物�
 | [EventLoopHost](https://github.com/scoop-lang/scoop-base-cones/blob/main/src/scoop.asyncio/src/loop/host/host.scoop) | 已迁入 Windows 分支的 EventLoopNotification 与 watch；remove 等 ready 退出 | 提供真实窗口宿主适配 |
 | [MainDispatchHost](https://github.com/scoop-lang/scoop-base-cones/blob/main/src/scoop.asyncio/platform/darwin/main_dispatch_host.scoop) | 主队列通知及 ForeignCallback 保活／异常观察 | 继续验证菜单跟踪、拖动和模态，不把 CFRunLoop 测试当成完整 AppKit 验收 |
 
-[实施记录](https://github.com/scoop-lang/scoop/blob/main/docs/asyncio-backends/PROGRESS.md)已报告 Darwin／GNU／musl、Linux 6.1、取消竞争和定向 moving GC 验收。本次复核 Darwin 常规 release 测试及真实 AppKit 模态／菜单 tracking，未重跑 Linux 或完整 GC stress 专测。[性能记录](https://github.com/scoop-lang/scoop/blob/main/docs/asyncio-backends/PERFORMANCE.md)是窗口接入前的基线；本阶段不预设新窗口层具有性能优势。
+[实施记录](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/asyncio-backends/PROGRESS.md)已报告 Darwin／GNU／musl、Linux 6.1、取消竞争和定向 moving GC 验收。本次复核 Darwin 常规 release 测试及真实 AppKit 模态／菜单 tracking，未重跑 Linux 或完整 GC stress 专测。[性能记录](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/asyncio-backends/PERFORMANCE.md)是窗口接入前的基线；本阶段不预设新窗口层具有性能优势。
 
 当前工作是窗口系统集成。主线已实现 IOCP、manual-reset event 通知及对应 attach 路径；窗口集成直接采用这组接口，不再另建 wake-source enum 或旧宿主兼容层。接口、实现和实际调用方已同步，见第 4 节。平台基础的 I/O 验收不等于对应窗口后端已经完成。
 
@@ -119,7 +119,7 @@ runWithAsyncio 在主线程、原生应用可服务后、首个业务事件前�
 
 NewEvents／AboutToWait 按外部事件或业务投递形成的一轮逻辑批次发送一次；用 session.post 交付这些通知产生的内部唤醒不再开一轮相同通知。纯 I/O／watch 维护唤醒也不自动制造新的 AboutToWait，避免 Wait 模式中“通知待等待 → post 唤醒 → 再通知”形成空转。
 
-采用 Windows 分支已实现的通知类型及 `EventLoopHost.watch(notification, ready)`。ActiveApplication 不继承 EventLoopHost，普通窗口 API 不公开描述符；目标通知合同与主线迁移位置见[asyncio 规范 11.3](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-ASYNCIO-SPEC.md#113-宿主接入合同)：
+采用 Windows 分支已实现的通知类型及 `EventLoopHost.watch(notification, ready)`。ActiveApplication 不继承 EventLoopHost，普通窗口 API 不公开描述符；目标通知合同与主线迁移位置见[asyncio 规范 11.3](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/specs/SCOOP-ASYNCIO-SPEC.md#113-宿主接入合同)：
 
 ```scoop
 public enum EventLoopNotification {

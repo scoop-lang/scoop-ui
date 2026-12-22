@@ -29,4 +29,4 @@ SCOOP_ACCESSIBILITY_TEXT_CLIENT=/absolute/work/ax-text-client \
   --scoop-test-cases 1
 ```
 
-客户端检查现有 Accessibility 权限，不弹出授权提示或修改系统设置。未设置该变量时保留进程内协议验证；两种模式分别记录，均不代替 VoiceOver 或其他平台验证。完整范围和实际结果见[统一计划](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/interaction-polish/PLAN.md)及[实施记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/interaction-polish/PROGRESS.md)。
+客户端检查现有 Accessibility 权限，不弹出授权提示或修改系统设置。未设置该变量时保留进程内协议验证；两种模式分别记录，均不代替 VoiceOver 或其他平台验证。完整范围和实际结果见[统一计划](../../../../docs/ui/interaction-polish/PLAN.md)及[实施记录](../../../../docs/ui/interaction-polish/PROGRESS.md)。

@@ -22,4 +22,4 @@ cat /tmp/scoop-markdown-editor-events/events.jsonl
 
 其他 filter 使用新的空事件目录，单独启动进程。必须核对 begin、空 failures 的 end 和 complete；open 的退出状态不能代替测试协议。原始日志与临时 app 保存在仓库外。普通验证使用 release，本轮只验证本机 macOS arm64。
 
-性能程序默认嵌入 data 中两份原始规范语料。显式设置 SCOOP_MARKDOWN_PERF_CORPUS 可从目录读取同名文件，SCOOP_MARKDOWN_PERF_CASE 选择单场景。完整指标与结果见 [性能记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/markdown/PERFORMANCE.md)。
+性能程序默认嵌入 data 中两份原始规范语料。显式设置 SCOOP_MARKDOWN_PERF_CORPUS 可从目录读取同名文件，SCOOP_MARKDOWN_PERF_CASE 选择单场景。完整指标与结果见 [性能记录](../../../../docs/ui/markdown/PERFORMANCE.md)。
