@@ -2,6 +2,8 @@
 
 本仓库维护 21 个 Scoop Cone。每个库的源码、原生胶水、测试和示例位于同一 `src/scoop.*` 目录。根 `Cone.toml` 列出工作区成员。
 
+[UI 文档索引](docs/README.md)汇总框架、控件、图形、窗口和桌面规范，以及各平台的实现与性能验证记录。
+
 ## 开发
 
 从仓库根运行以下命令。选择与源码配套的已准备 Scoop sysroot，内含系统库、公共 C 头及本目标的原生开发输入。
@@ -22,11 +24,11 @@ scoop pm package -p scoop:scoop.graphics --list
 
 [在线体验 UI Gallery](https://registry.scoop-lang.org/artifacts/ui-gallery/index.html)。在 GitHub Actions 中手动运行 [Publish UI Gallery](.github/workflows/publish-ui-gallery.yml)，即可用所选分支的示例源码和 registry 已发布的 UI 库更新演示。工作流复用 Release 的 R2 配置，将页面、Wasm 包、字体和许可文件上传到 `registry` 桶的 `artifacts/ui-gallery/` 目录，再从公网下载页面和应用资源，逐一比对构建结果。
 
-## 第三方输入
+## Skia 与图标
 
 Skia 的[构建脚本](scripts/README.md)、[源码归档、补丁和第三方许可](vendor/skia/README.md)都在本仓库。单独检出 `scoop-ui` 即可准备 Skia 静态库及头文件。
 
-图形规范包括 [GPU](docs/specs/SCOOP-GRAPHICS-GPU-SPEC.md)、[图形效果](docs/specs/SCOOP-GRAPHICS-EFFECTS-SPEC.md)、[文字](docs/specs/SCOOP-GRAPHICS-TEXT-SPEC.md) 和 [SVG](docs/specs/SCOOP-GRAPHICS-SVG-SPEC.md)。窗口呈现与帧生命周期见 [Surface](docs/specs/SCOOP-SURFACE-SPEC.md) 和 [Surface Frame](docs/specs/SCOOP-SURFACE-FRAME-SPEC.md)。
+图形规范包括 [GPU](docs/specs/SCOOP-GRAPHICS-GPU-SPEC.md)、[图形效果](docs/specs/SCOOP-GRAPHICS-EFFECTS-SPEC.md)、[文字](docs/specs/SCOOP-GRAPHICS-TEXT-SPEC.md) 和 [SVG](docs/specs/SCOOP-GRAPHICS-SVG-SPEC.md)。窗口呈现与帧生命周期见 [Surface](docs/specs/SCOOP-SURFACE-SPEC.md) 和 [原生窗口区域](docs/specs/SCOOP-SURFACE-FRAME-SPEC.md)。
 
 图标更新入口是 `scripts/update_lucide.py`，以 `--check` 核对当前生成文件。
 

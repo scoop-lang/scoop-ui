@@ -1,8 +1,8 @@
 # Scoop Surface 基础库规范
 
-后续共享 shortcut／caret 和输入序列归属的演进见 [控件基础设计](https://github.com/scoop-lang/scoop/blob/main/docs/ui/component-foundations/DESIGN.md)，按[控件基础实施记录](https://github.com/scoop-lang/scoop/blob/main/docs/ui/component-foundations/PROGRESS.md)逐批交付；下文描述对应批次的现行合同。
+后续共享 shortcut／caret 和输入序列归属的演进见 [控件基础设计](../ui/component-foundations/DESIGN.md)，按[控件基础实施记录](../ui/component-foundations/PROGRESS.md)逐批交付；下文描述对应批次的现行合同。
 
-状态：第一期共享基础层及 macOS 后端已实现。更新：2026-11-03。本文件规定 window 输入前置、graphics 绘图／文本、Surface 宿主、动画和区域输入的当前合同；各项验证、执行环境和未测边界见 [实施记录](https://github.com/scoop-lang/scoop/blob/main/docs/surface/PROGRESS.md)。架构、平台接入和实施顺序见 [Surface 设计](https://github.com/scoop-lang/scoop/blob/main/docs/surface/DESIGN.md)。
+状态：第一期共享基础层及 macOS 后端已实现。更新：2026-11-03。本文件规定 window 输入前置、graphics 绘图／文本、Surface 宿主、动画和区域输入的当前合同；各项验证、执行环境和未测边界见 [实施记录](../surface/PROGRESS.md)。架构、平台接入和实施顺序见 [Surface 设计](../surface/DESIGN.md)。
 
 ## Web 呈现
 
@@ -14,13 +14,13 @@ WebGL 目标使用同一 Ganesh 设备上的 RGBA8 预乘离屏面和默认帧�
 
 ### Raster 帧
 
-通过[窗口规范](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-WINDOW-SPEC.md)的画布后端复用 SurfaceHost、SurfaceWindow、帧调度器、动画时钟、输入路由和场景完成回调。窗口在物理尺寸或 DPR 变化时替换 Skia RasterSurface。`RasterSurface(width, height, scale = 1.0)` 的尺寸和回读按物理像素，正且有限的 scale 指定每个逻辑单位的像素数。将 DPR 作为目标比例交给 RenderTarget，借出画布时只应用一次，捕获的命中和辅助功能几何保持逻辑坐标。绘制完成且画布尺寸仍匹配时，将连续的非预乘 RGBA8 像素交给 Canvas 2D 的 ImageData 和 putImageData。Web 端用 `scoop.graphics.native` 的不安全扩展 `RasterSurface.readPixelsInto(destination: Ptr<Byte>)` 复用图形库的同一回读实现。调用方保证目标至少可写宽 × 高 × 4 字节。窗口重用线性内存中的像素缓冲区，每次呈现按当前 memory.buffer 创建视图，呈现同步结束，不跨帧保存 Wasm 内存视图。提交失败或画布重配时不发布错误的命中区域。静止时不申请帧，帧内失效保留到下一帧。按键路由沿用 consume 和 preventDefault 的结果，在同步投递结束前通知浏览器取消对应的默认动作，避免重复触发焦点导航或快捷键。关闭时停止调度并释放绘制目标。
+通过[窗口规范](SCOOP-WINDOW-SPEC.md)的画布后端复用 SurfaceHost、SurfaceWindow、帧调度器、动画时钟、输入路由和场景完成回调。窗口在物理尺寸或 DPR 变化时替换 Skia RasterSurface。`RasterSurface(width, height, scale = 1.0)` 的尺寸和回读按物理像素，正且有限的 scale 指定每个逻辑单位的像素数。将 DPR 作为目标比例交给 RenderTarget，借出画布时只应用一次，捕获的命中和辅助功能几何保持逻辑坐标。绘制完成且画布尺寸仍匹配时，将连续的非预乘 RGBA8 像素交给 Canvas 2D 的 ImageData 和 putImageData。Web 端用 `scoop.graphics.native` 的不安全扩展 `RasterSurface.readPixelsInto(destination: Ptr<Byte>)` 复用图形库的同一回读实现。调用方保证目标至少可写宽 × 高 × 4 字节。窗口重用线性内存中的像素缓冲区，每次呈现按当前 memory.buffer 创建视图，呈现同步结束，不跨帧保存 Wasm 内存视图。提交失败或画布重配时不发布错误的命中区域。静止时不申请帧，帧内失效保留到下一帧。按键路由沿用 consume 和 preventDefault 的结果，在同步投递结束前通知浏览器取消对应的默认动作，避免重复触发焦点导航或快捷键。关闭时停止调度并释放绘制目标。
 
 ## 1. 范围与依赖
 
 第一期提供基本 2D 绘图与 Path、动画、文本布局、指定区域的输入响应。它们是后续 component 的基础；本期不提供组件树、声明式 DSL、通用布局容器、完整文本编辑器或手势识别系统。
 
-基础 Cone 统一使用 `scoop.surface` 名称，类型为 SurfaceHost／SurfaceWindow／SurfaceWindowState，原生入口以 `scoop_surface_` 为前缀，不提供旧名称的兼容入口。上层由 [`scoop.ui` 自绘框架](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-UI-SPEC.md)和独立的 [`scoop.ui.component` 控件库](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-UI-COMPONENT-SPEC.md)组成；框架、公共文本适配、基础控件／容器、主题展示及后台下载组合已完成 macOS aarch64 实施和 x86_64 补验。本期新增独立[公共样式库](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-UI-STYLE-SPEC.md)及其[主题绘图／几何协议](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-UI-THEME-SPEC.md)，Surface 不依赖或识别这些上层类型。
+基础 Cone 统一使用 `scoop.surface` 名称，类型为 SurfaceHost／SurfaceWindow／SurfaceWindowState，原生入口以 `scoop_surface_` 为前缀，不提供旧名称的兼容入口。上层由 [`scoop.ui` 自绘框架](SCOOP-UI-SPEC.md)和独立的 [`scoop.ui.component` 控件库](SCOOP-UI-COMPONENT-SPEC.md)组成；框架、公共文本适配、基础控件／容器、主题展示及后台下载组合已完成 macOS aarch64 实施和 x86_64 补验。本期新增独立[公共样式库](SCOOP-UI-STYLE-SPEC.md)及其[主题绘图／几何协议](SCOOP-UI-THEME-SPEC.md)，Surface 不依赖或识别这些上层类型。
 
 字体和 Paragraph／TextLayout 已迁入独立 [`scoop.graphics.text`](SCOOP-GRAPHICS-TEXT-SPEC.md)，内容输入统一为 StyledText／SpanStyle，并提供行内对象的测量输入和位置结果。Surface 的帧、动画、输入区域与 Rect caret 不反向依赖 graphics.text 或 UI；使用文本的示例和测试直接声明依赖。
 
@@ -44,7 +44,7 @@ HarmonyApplication 的逻辑 Window 使用相同 SurfaceHost / SurfaceContent。
 
 帧机会使用按需 NativeVSync 请求。系统回调线程只记录 ready 状态，并以 uv_async 唤醒 owner；EGL、Skia、托管回调及 SurfaceContent 均在 owner 上执行。进程共享一个 NativeVSync 接收器，其回调状态保留到进程退出，不假定 Destroy 能排空用户回调。窗口关闭时从接收器移除注册并清除托管回调，uv_async 退休后释放窗口通知状态；在途系统回调只访问仍存活的接收器。取消需求后不续订，隐藏 / 零尺寸 / Surface 销毁立即停止有效帧需求；恢复由真实宿主状态变化触发。
 
-普通帧提交不调用 glFinish；目标更换和 renderer 关闭时先完成需要回收的 GPU 工作，再释放 EGLSurface 和 OHNativeWindow 引用。共享 EGL display 由 graphics 保留，renderer 不调用 eglTerminate。完整目标与应用验收见[鸿蒙 UI 实施记录](https://github.com/scoop-lang/scoop/blob/main/docs/harmonyos/UI-IMPLEMENTATION.md)。
+普通帧提交不调用 glFinish；目标更换和 renderer 关闭时先完成需要回收的 GPU 工作，再释放 EGLSurface 和 OHNativeWindow 引用。共享 EGL display 由 graphics 保留，renderer 不调用 eglTerminate。完整目标与应用验收见[鸿蒙 UI 实施记录](../harmonyos/UI-IMPLEMENTATION.md)。
 
 ## 2. 几何与绘制
 
@@ -116,9 +116,9 @@ OffscreenSurface.snapshot 返回不可变合成 Image；GPU 路径保留 GPU 图
 
 ### 2.2 图集、精灵与帧序列
 
-`Image.region` 借用整幅图片或整数源矩形。用 `ImageAtlas.fromImage` 从精灵表导入区域，或用 `Canvas.buildImageAtlas` 把区域、自绘内容打包到兼容的不可变页面。区域的线性采样隔离相邻内容。图集保活源页，关闭后使其借出的区域失效。批量 `drawSprites` 保留输入次序和每项的仿射变换、透明度，详见[图集设计 §1～2](https://github.com/scoop-lang/scoop/blob/main/docs/graphics/atlas/DESIGN.md)。
+`Image.region` 借用整幅图片或整数源矩形。用 `ImageAtlas.fromImage` 从精灵表导入区域，或用 `Canvas.buildImageAtlas` 把区域、自绘内容打包到兼容的不可变页面。区域的线性采样隔离相邻内容。图集保活源页，关闭后使其借出的区域失效。批量 `drawSprites` 保留输入次序和每项的仿射变换、透明度，详见[图集设计 §1～2](../graphics/atlas/DESIGN.md)。
 
-`FrameSequence.of` 独立保活各帧页面。每帧时长为正，有限播放次数包括首轮，缺省播放一次，None 无限循环。`sample` 以精确 Duration 和左闭右开区间确定当前帧与下一边界，播完保留末帧。短 GIF 由 `FrameSequence.decodeGif` 生成完整显示帧，大图可通过 `GifDecoder` 按需解码。GIF 缺省或零延时取 100 毫秒，所有正延时原样保留，局部更新和处置按逻辑画布合成。静图 Image.decode 的 PNG／JPEG 合同保持独立。资源寿命和失败语义见[图集设计 §3](https://github.com/scoop-lang/scoop/blob/main/docs/graphics/atlas/DESIGN.md#3-帧序列和-gif)。
+`FrameSequence.of` 独立保活各帧页面。每帧时长为正，有限播放次数包括首轮，缺省播放一次，None 无限循环。`sample` 以精确 Duration 和左闭右开区间确定当前帧与下一边界，播完保留末帧。短 GIF 由 `FrameSequence.decodeGif` 生成完整显示帧，大图可通过 `GifDecoder` 按需解码。GIF 缺省或零延时取 100 毫秒，所有正延时原样保留，局部更新和处置按逻辑画布合成。静图 Image.decode 的 PNG／JPEG 合同保持独立。资源寿命和失败语义见[图集设计 §3](../graphics/atlas/DESIGN.md#3-帧序列和-gif)。
 
 ## 3. 字体与文本布局
 
@@ -128,7 +128,7 @@ Surface 只接收局部 Rect caret，并通过区域几何转换为窗口 IME �
 
 ## 4. Surface 宿主与帧
 
-D7 的原生窗框／输入区域登记与 Accepted 发布合同见[Surface 原生窗口区域规范](SCOOP-SURFACE-FRAME-SPEC.md)。实际平台验证见[原生桌面实施记录](https://github.com/scoop-lang/scoop/blob/main/docs/desktop-ui/PROGRESS.md)。
+D7 的原生窗框／输入区域登记与 Accepted 发布合同见[Surface 原生窗口区域规范](SCOOP-SURFACE-FRAME-SPEC.md)。实际平台验证见[原生桌面实施记录](../desktop-ui/PROGRESS.md)。
 
 SurfaceHost 包装 ApplicationHandler，管理所附着的 SurfaceWindow，使用现有 Application.run 或 runWithAsyncio。窗口事件、用户绘制、动画采样和区域输入均在窗口 owner 线程串行执行；不启动第二个主循环或另一套任务树。CloseRequested 的接受策略仍由应用决定。
 
@@ -176,7 +176,7 @@ SurfaceHost.attach 成功返回 SurfaceWindow，未发布的附着失败完成�
 
 隐藏、完全遮挡、零尺寸及其他暂不可呈现状态停止无效帧需求，保留 dirty 等待真实的帧机会或配置／可见性恢复，不忙轮询 acquire。原生恢复和新失效能重新请求工作；停止需求与通知交付的交错不能丢失有效请求，也不能形成永不停止的重绘链。
 
-macOS 的需求撤销对应暂停 CAMetalDisplayLink；Windows 对应解除 DXGI frame-latency 的原生等待及不再需要的排队通知。未来移动端的前后台／可见性接入也必须停止相应帧订阅。上层 UI 队列、组件与布局的静止要求另见 [UI 规范第 6.1 节](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-UI-SPEC.md#61-静止时停止渲染工作)。
+macOS 的需求撤销对应暂停 CAMetalDisplayLink；Windows 对应解除 DXGI frame-latency 的原生等待及不再需要的排队通知。未来移动端的前后台／可见性接入也必须停止相应帧订阅。上层 UI 队列、组件与布局的静止要求另见 [UI 规范第 6.1 节](SCOOP-UI-SPEC.md#61-静止时停止渲染工作)。
 
 ## 5. 动画
 
@@ -204,7 +204,7 @@ SurfaceWindow 用 WindowDeadline 安排不参与帧驱动的有限动画最近�
 
 `AnimationTimeline.group(frameEnabled = true)` 创建同一时间轴拥有的 AnimationGroup。group.value 与 timeline.value 支持相同值类型；组拥有这些值，close 关闭其剩余动画，时间轴关闭同时关闭组。组的 isFrameEnabled 与每个值的 isFrameEnabled 相与，不覆盖值的显式设置；恢复组时按同一个当前时间采样，完成回调仍排队。组没有独立时钟或嵌套调度器，供 UI 将一个挂载作用域的动画与平滑滚动一起退出离屏帧需求。创建、读写与关闭均使用时间轴 owner 线程。
 
-时间轴和动画组可创建借用 FrameSequence 的 FramePlayer。每个播放器独立开始、暂停、取消或重播，按当前单调时间直接取帧。离散播放向所属窗口登记下一次换帧或完成期限，合并到现有一次性 deadline。不可见实例撤销换帧需求，恢复时按经过时间取帧。有限播放最多保留结束期限，单帧无限播放无需唤醒。[播放状态与停帧](https://github.com/scoop-lang/scoop/blob/main/docs/graphics/atlas/DESIGN.md#4-播放器与-ui-展示)
+时间轴和动画组可创建借用 FrameSequence 的 FramePlayer。每个播放器独立开始、暂停、取消或重播，按当前单调时间直接取帧。离散播放向所属窗口登记下一次换帧或完成期限，合并到现有一次性 deadline。不可见实例撤销换帧需求，恢复时按经过时间取帧。有限播放最多保留结束期限，单帧无限播放无需唤醒。[播放状态与停帧](../graphics/atlas/DESIGN.md#4-播放器与-ui-展示)
 
 ## 6. 区域、输入与焦点
 
