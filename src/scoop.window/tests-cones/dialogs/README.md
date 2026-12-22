@@ -16,7 +16,7 @@ Linux 分别配置 SCOOP_WINDOW_BACKEND=x11／wayland 和对应 GDK_BACKEND，�
 GDK_DEBUG=portals scoop test src/scoop.window --test-cone dialogs --release --sysroot sysroot --ignored --filter NativePortalTests
 ```
 
-该用例观察 GTK 实际连接的 FileChooser 请求、系统 portal 返回的 request handle 和 Close；四种入口均在受理后执行真实 TCP，再取消并等待 session 退休，最后覆盖无窗口 Application 目标。原生观察器不替换服务或生成选择结果。需要已安装且可用的 xdg-desktop-portal 及桌面后端；协议受理和取消不等同于跨进程面板的前台选择／视觉验收。验证结果见[实施记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/desktop-ui/PROGRESS.md)。
+该用例观察 GTK 实际连接的 FileChooser 请求、系统 portal 返回的 request handle 和 Close；四种入口均在受理后执行真实 TCP，再取消并等待 session 退休，最后覆盖无窗口 Application 目标。原生观察器不替换服务或生成选择结果。需要已安装且可用的 xdg-desktop-portal 及桌面后端；协议受理和取消不等同于跨进程面板的前台选择／视觉验收。验证结果见[实施记录](../../../../docs/desktop-ui/PROGRESS.md)。
 
 原生路径的独立 ABI 测试位于所属 Window Cone，可以在没有 GUI 的进程中运行。它从 C 返回包含非法 UTF-8 字节或 Windows 非配对 surrogate 的路径，经过实际对话框编码／解码函数后，再由 C 核对原始字节和长度。
 

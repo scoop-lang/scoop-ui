@@ -2,13 +2,13 @@
 
 wasm32 GC 使用同一份 SkParagraph、SkShaper、HarfBuzz 与 ICU，应用以字体字节显式构建字体集合，使用 FreeType 解析。排版、字形回退、基线、绘制、命中与选区遵守下文的坐标和标量索引合同。该目标不提供原生文件路径、系统字体枚举及变化监控。调用者负责按依赖关系显式关闭资源。
 
-日期：2026-11-03。状态：原有独立文本能力及 UI 接入已完成 macOS aarch64 实施和 x86_64 补验，包括字体、StyledText／TextSpan／SpanStyle、Paragraph／TextLayout、行内对象及文字绘制查询。原有 x86_64 使用 Apple Silicon 上的 Rosetta，范围见 [UI 实施记录](https://github.com/scoop-lang/scoop/blob/main/docs/ui/PROGRESS.md)；第 6.1 节新增导航按[基础交互实施记录](https://github.com/scoop-lang/scoop/blob/main/docs/ui/foundations/PROGRESS.md)先验证 aarch64。取舍、迁移和调研依据见 [文本排版设计](https://github.com/scoop-lang/scoop/blob/main/docs/graphics/text/DESIGN.md)。UI 接入见 [UI 规范第 7.5 节](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-UI-SPEC.md#75-公共文本接入)。
+日期：2026-11-03。状态：原有独立文本能力及 UI 接入已完成 macOS aarch64 实施和 x86_64 补验，包括字体、StyledText／TextSpan／SpanStyle、Paragraph／TextLayout、行内对象及文字绘制查询。原有 x86_64 使用 Apple Silicon 上的 Rosetta，范围见 [UI 实施记录](../ui/PROGRESS.md)；第 6.1 节新增导航按[基础交互实施记录](../ui/foundations/PROGRESS.md)先验证 aarch64。取舍、迁移和调研依据见 [文本排版设计](../graphics/text/DESIGN.md)。UI 接入见 [UI 规范第 7.5 节](SCOOP-UI-SPEC.md#75-公共文本接入)。
 
 ## 1. 定位与依赖
 
 `scoop.graphics.text` 是普通 Scoop Cone，负责富文本内容、字体来源、shaping、段落排版及文字／行内对象的几何查询。直接绘图程序和 UI 控件使用同一套公共能力。它依赖实际使用的 core／std／platform 和 `scoop.graphics`，不依赖 window、surface、ui 或控件库。
 
-Cone 名称为 `scoop:scoop.graphics.text`，公共 package 为 `scoop.graphics.text`，源码目录为 `src/scoop.graphics.text/`。命名上属于 graphics 的文本排版领域，编译单元仍独立；依赖、导入和 internal 可见性遵守普通 Cone 规则，共享名称前缀不产生跨 Cone 内部访问权。`scoop.text` 是 scoop.std 已有的文本处理 package，负责字符串操作、数值文本转换和 Hex，见[标准库规范](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-STDLIB-SPEC.md)；其含义和现有 API 保持。
+Cone 名称为 `scoop:scoop.graphics.text`，公共 package 为 `scoop.graphics.text`，源码目录为 `src/scoop.graphics.text/`。命名上属于 graphics 的文本排版领域，编译单元仍独立；依赖、导入和 internal 可见性遵守普通 Cone 规则，共享名称前缀不产生跨 Cone 内部访问权。`scoop.text` 是 scoop.std 已有的文本处理 package，负责字符串操作、数值文本转换和 Hex，见[标准库规范](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/specs/SCOOP-STDLIB-SPEC.md)；其含义和现有 API 保持。
 
 | 层 | 目标职责 |
 | --- | --- |
@@ -26,13 +26,13 @@ macOS 和 iOS 使用 Skia Apple Unicode，以 Core Foundation 的分词、断行
 
 当前实施批次先以 macOS aarch64 的 CoreText 与真实离屏／Metal 绘图为验收目标，本期功能完成后统一补验 x86_64。拆分时一起移动已有的 DirectWrite 工厂及目标选择，避免保留两套文本所有权；Windows 的新增接入和运行验收留待后续。共享文本模型仍按本规范实现，目标平台的可用性以已交付的 Cone 源码和验证记录为准。
 
-Linux GNU 阶段使用 Skia 的 Fontconfig／FreeType 字体工厂，并沿用同一 HarfBuzz、ICU、段落布局和 UTF-8 索引合同；字体文件、集合和布局继续由所属资源持有。系统字体依 Fontconfig 查询，不能假定 macOS 字体名称存在。集合创建时按 Fontconfig 的配置替换与默认规则解析 `sans-serif`、`serif`、`monospace`，保存匹配到的实际 family，之后的段落快照复用该选择。固定字体测试使用仓库已有字体输入，真实显示通过 GLES／EGL 的 Wayland 和 X11 Surface 验证；实施范围和结果见 [Linux GUI 记录](https://github.com/scoop-lang/scoop/blob/main/docs/linux-gui/PROGRESS.md)。
+Linux GNU 阶段使用 Skia 的 Fontconfig／FreeType 字体工厂，并沿用同一 HarfBuzz、ICU、段落布局和 UTF-8 索引合同；字体文件、集合和布局继续由所属资源持有。系统字体依 Fontconfig 查询，不能假定 macOS 字体名称存在。集合创建时按 Fontconfig 的配置替换与默认规则解析 `sans-serif`、`serif`、`monospace`，保存匹配到的实际 family，之后的段落快照复用该选择。固定字体测试使用仓库已有字体输入，真实显示通过 GLES／EGL 的 Wayland 和 X11 Surface 验证；实施范围和结果见 [Linux GUI 记录](../linux-gui/PROGRESS.md)。
 
 鸿蒙从公开的 `OH_Drawing_GetSystemFontConfigInfo` 读取字体目录、通用家族、别名、字重映射和语言回退组；使用同一固定 Skia 的 FreeType 读取实际字体。集合保存配置快照，创建时解析 sans-serif / serif / monospace，普通查询和绘图不重新扫描目录。缺字匹配按调用方 BCP 47 语言优先级、适用的系统回退组及实际字形覆盖选择，沿用 ICU 的语言 / script 解析；SDK 的 opaque 字体对象不与本库 Skia 类型混用。自定义字体登记、关闭 systemFallback、字体目录查询、TTC / 可变字体与 UTF-8 边界均遵守以下公共合同。必要配置或通用字体缺失报告 GraphicsException，不静默退回硬编码的实验字体文件。
 
 本期支持段落内多字体／字号／样式混排，以及不可分割的行内图片和控件盒子。完整编辑文档、撤销、剪贴板系统接入、accessibility 树、分页、浮动元素和跨多行图文绕排不属于本库本期交付；文本位置、替代文字与选择几何则在本期有明确合同。
 
-图文绕排、分栏与区域续排列为后续增强，现有内容模型的复用范围、SkParagraph 的边界及实施方向见 [文本排版设计第 8 节](https://github.com/scoop-lang/scoop/blob/main/docs/graphics/text/DESIGN.md#8-后续增强图文绕排分栏与区域续排)。本期的 Paragraph.layout(width) 仍表示固定宽度的段落排版，不提前加入区域流式排版参数或空实现。
+图文绕排、分栏与区域续排列为后续增强，现有内容模型的复用范围、SkParagraph 的边界及实施方向见 [文本排版设计第 8 节](../graphics/text/DESIGN.md#8-后续增强图文绕排分栏与区域续排)。本期的 Paragraph.layout(width) 仍表示固定宽度的段落排版，不提前加入区域流式排版参数或空实现。
 
 ## 2. 内容与样式
 

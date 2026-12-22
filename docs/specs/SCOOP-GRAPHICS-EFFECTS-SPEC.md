@@ -1,6 +1,6 @@
 # Scoop 图像滤镜与图层规范
 
-更新于 2026-11-28。本文扩展 [Surface 规范第 2 节](SCOOP-SURFACE-SPEC.md#2-几何与绘制)的 graphics 合同。基础滤镜与图层优化的历史验证见 [UI 实施记录](https://github.com/scoop-lang/scoop/blob/main/docs/ui/PROGRESS.md)和[基础设施实施记录](https://github.com/scoop-lang/scoop/blob/main/docs/ui/infrastructure/PROGRESS.md)。SkSL 与背景采样的 UI 接入见[公共样式规范](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-UI-STYLE-SPEC.md)和[独立工具栏示例](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.component/examples/glass/README.md)。
+更新于 2026-11-28。本文扩展 [Surface 规范第 2 节](SCOOP-SURFACE-SPEC.md#2-几何与绘制)的 graphics 合同。基础滤镜与图层优化的历史验证见 [UI 实施记录](../ui/PROGRESS.md)和[基础设施实施记录](../ui/infrastructure/PROGRESS.md)。SkSL 与背景采样的 UI 接入见[公共样式规范](SCOOP-UI-STYLE-SPEC.md)和[独立工具栏示例](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui.component/examples/glass/README.md)。
 
 ## 1. 职责与公开对象
 
@@ -51,7 +51,7 @@ restore 将完成后的组内容 R 按 `D * (1 - opacity) + R * opacity` 写回�
 
 backdrop 与普通滤镜一样只在入口借用；图层／绘图记录持有所需的实际原生依赖。bounds 沿 saveLayer 的可选范围提示规则，不建立额外 clip；提示须涵盖组的实际输出及组内背景读取所需的范围，不能只以组件布局盒子代替。进入时的 backdrop 滤镜由 graphics 计算所需外围样本，恢复输出仍受入口的显式 clip 限制。组内后续背景读取以该层实际已有的像素为源，不穿透其像素边界。
 
-实现复用 Skia 的初始化下层与预乘混合能力，不获取 CPU 截图、不逐帧等待 GPU。含此操作的 Drawing 必须令 canRasterizeTiles 为 false；重放时才读取新的目标下层，不能将某一帧的背景固化为可复用像素块。它与 restore／withState 共用保存栈、异常收尾和输入几何，不新增时钟或持续帧需求。UI 对应入口及场景缓存见 [UI 规范 §7.2](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-UI-SPEC.md#72-场景装配与纯绘制)。
+实现复用 Skia 的初始化下层与预乘混合能力，不获取 CPU 截图、不逐帧等待 GPU。含此操作的 Drawing 必须令 canRasterizeTiles 为 false；重放时才读取新的目标下层，不能将某一帧的背景固化为可复用像素块。它与 restore／withState 共用保存栈、异常收尾和输入几何，不新增时钟或持续帧需求。UI 对应入口及场景缓存见 [UI 规范 §7.2](SCOOP-UI-SPEC.md#72-场景装配与纯绘制)。
 
 ## 3. 坐标、生命周期与能耗
 

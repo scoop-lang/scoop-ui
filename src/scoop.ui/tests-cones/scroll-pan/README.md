@@ -18,4 +18,4 @@ scoop test src/scoop.ui --test-cone scroll-pan --release --filter 'contact inert
 
 两项惯性用例用带明确时间的原生 Touch／Pen 样本覆盖 18／31 步：父子共用停止距离、来源与祖先的独立开关、Contain、缩放、停住后释放、系统 momentum 去重，以及一轴到边界而另一轴继续、余速进入 spring。释放后 claim 清理，新输入、显式定位、根减少动画、禁用、公共 Pan.cancel、配置／尺寸变化及关闭都必须停止旧运动；惯性帧不增加用户定位意图。其他用例明确关闭软件惯性，只检查各自的直接位移或边界行为。
 
-触点由受控 native 队列进入真实窗口，不能代替触屏硬件体验；其他平台与真实设备的最终范围见[统一计划](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/interaction-polish/PLAN.md)。需要普通应用身份时先用 --no-run 构建，再按 [Surface README](../../../scoop.surface/README.md) 运行测试应用包。
+触点由受控 native 队列进入真实窗口，不能代替触屏硬件体验；其他平台与真实设备的最终范围见[统一计划](../../../../docs/ui/interaction-polish/PLAN.md)。需要普通应用身份时先用 --no-run 构建，再按 [Surface README](../../../scoop.surface/README.md) 运行测试应用包。

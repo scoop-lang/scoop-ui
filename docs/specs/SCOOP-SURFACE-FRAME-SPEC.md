@@ -1,6 +1,6 @@
 # Scoop Surface 原生窗口区域规范
 
-状态：D7 实施合同。沿用 [Surface 规范](SCOOP-SURFACE-SPEC.md)第 4 节的 Accepted 边界与[原生窗框规范](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-WINDOW-FRAME-SPEC.md)。Window 仍允许无 Surface 的调用方直接提交区域；本接口只负责把真实呈现场景接入该合同。
+状态：D7 实施合同。沿用 [Surface 规范](SCOOP-SURFACE-SPEC.md)第 4 节的 Accepted 边界与[原生窗框规范](SCOOP-WINDOW-FRAME-SPEC.md)。Window 仍允许无 Surface 的调用方直接提交区域；本接口只负责把真实呈现场景接入该合同。
 
 ## 1. 区域句柄与能力
 

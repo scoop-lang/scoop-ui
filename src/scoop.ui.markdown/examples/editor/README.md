@@ -61,4 +61,4 @@ scoop run src/scoop.ui.markdown/examples/editor --release -- \
 
 同 Cone 测试验证参数、文稿、最近文件和保存事务；`tests-cones/window` 使用公开组件和实际 macOS 窗口验证写作、模式切换、稳定挂载、文件链接、附件、格式和异常退出。原生像素检查需要维护 sysroot 中配套的 Skia 开发头。验证过程保留真实输入和工具，使用 release；本轮只要求本机验证。
 
-Markdown 组件的公共配置与生命周期见[库文档](../../README.md)，接口合同与性能结果见[UI 规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-UI-MARKDOWN-SPEC.md)和[性能记录](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/ui/markdown/PERFORMANCE.md)。
+Markdown 组件的公共配置与生命周期见[库文档](../../README.md)，接口合同与性能结果见[UI 规范](../../../../docs/specs/SCOOP-UI-MARKDOWN-SPEC.md)和[性能记录](../../../../docs/ui/markdown/PERFORMANCE.md)。

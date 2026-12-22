@@ -2,7 +2,7 @@
 
 wasm32 GC 通过同一 Skia 目标归档使用 SVG DOM，接受调用者传入的文档字节，在 CPU 画布按相同视口规则绘制。资源由应用显式关闭。外部资源不隐式访问浏览器网络或文件系统。
 
-本库按 [GUI 扩展设计](https://github.com/scoop-lang/scoop/blob/main/docs/desktop-ui/GUI-EXTENSIONS.md) 的 G1 实施，以普通 `scoop.graphics.svg` Cone 依赖 graphics、platform 和 std；不增加语言、runtime 或编译流水线机制。后端为仓库固定版本 Skia 的 SVG DOM。
+本库按 [GUI 扩展设计](../desktop-ui/GUI-EXTENSIONS.md) 的 G1 实施，以普通 `scoop.graphics.svg` Cone 依赖 graphics、platform 和 std；不增加语言、runtime 或编译流水线机制。后端为仓库固定版本 Skia 的 SVG DOM。
 
 ## 1. 支持范围
 
@@ -56,7 +56,7 @@ currentColor 指定本次根 color 覆盖；rootStrokeWidth 指定根图形坐�
 
 ## 4. 验证职责
 
-所属 Cone 的 scoop.test 覆盖真实解析和像素、固定／相对尺寸与非零 viewBox、基本图形和样式、整体透明度、颜色／线宽连续绘制、错误参数、线程／关闭和 Drawing 保活。GPU 测试复用 graphics 的原生测试目标，不新增图形后端。平台结果记录在 [GUI 扩展进度](https://github.com/scoop-lang/scoop/blob/main/docs/desktop-ui/GUI-EXTENSIONS-PROGRESS.md)，不以离屏结果替代窗口与桌面功能验收。
+所属 Cone 的 scoop.test 覆盖真实解析和像素、固定／相对尺寸与非零 viewBox、基本图形和样式、整体透明度、颜色／线宽连续绘制、错误参数、线程／关闭和 Drawing 保活。GPU 测试复用 graphics 的原生测试目标，不新增图形后端。平台结果记录在 [GUI 扩展进度](../desktop-ui/GUI-EXTENSIONS-PROGRESS.md)，不以离屏结果替代窗口与桌面功能验收。
 
 ## 5. Lucide 资源 Cone
 
