@@ -4,10 +4,10 @@
 #include "include/gpu/ganesh/d3d/GrD3DBackendSurface.h"
 #include "include/gpu/ganesh/d3d/GrD3DTypes.h"
 
-GrBackendFormat sg_gpu_format(uint64_t format) {
+GrBackendFormat sg_gpu_format(const SGDeviceInfo &, uint64_t format) {
   return GrBackendFormats::MakeD3D(static_cast<DXGI_FORMAT>(format));
 }
-bool sg_gpu_srgb(uint64_t format) {
+bool sg_gpu_srgb(const SGDeviceInfo &, uint64_t format) {
   return format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 }
 GrBackendTexture sg_gpu_import(const SGDeviceInfo &device,

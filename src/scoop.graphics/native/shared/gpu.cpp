@@ -5,11 +5,12 @@
 #include "include/private/chromium/GrSurfaceCharacterization.h"
 
 namespace {
-SkColorType color_type(int32_t layout, uint64_t format) {
+SkColorType color_type(const SGDeviceInfo &device, int32_t layout,
+                       uint64_t format) {
   switch (layout) {
   case 0:
-    return sg_gpu_srgb(format) ? kSRGBA_8888_SkColorType
-                               : kRGBA_8888_SkColorType;
+    return sg_gpu_srgb(device, format) ? kSRGBA_8888_SkColorType
+                                       : kRGBA_8888_SkColorType;
   case 1:
     return kBGRA_8888_SkColorType;
   case 2:
@@ -134,11 +135,11 @@ SGTarget *scoop_graphics_gpu_buffer(SGContext *device, int32_t width,
                                     int32_t height, uint64_t format,
                                     int32_t layout, bool linear) {
   try {
-    auto info = SkImageInfo::Make(width, height, color_type(layout, format),
-                                  layout >= 4 ? kOpaque_SkAlphaType
-                                              : kPremul_SkAlphaType,
-                                  color_space(linear));
-    auto backend = sg_gpu_format(format);
+    auto info = SkImageInfo::Make(
+        width, height, color_type(device->device, layout, format),
+        layout >= 4 ? kOpaque_SkAlphaType : kPremul_SkAlphaType,
+        color_space(linear));
+    auto backend = sg_gpu_format(device->device, format);
     if (!backend.isValid())
       return nullptr;
     auto characterization =
@@ -231,7 +232,7 @@ SGImage *scoop_graphics_gpu_import(SGContext *device, SGTextureInfo texture,
     auto image = SkImages::BorrowTextureFrom(
         device->context.get(), backend,
         bottomLeft ? kBottomLeft_GrSurfaceOrigin : kTopLeft_GrSurfaceOrigin,
-        color_type(layout, format),
+        color_type(device->device, layout, format),
         alpha == 0   ? kPremul_SkAlphaType
         : alpha == 1 ? kUnpremul_SkAlphaType
                      : kOpaque_SkAlphaType,

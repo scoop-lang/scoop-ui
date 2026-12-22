@@ -1,3 +1,6 @@
+#ifndef __OHOS__
+#include "gpu_vulkan.h"
+#endif
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <atomic>
@@ -7,7 +10,14 @@
 struct GpuFrame {
   std::atomic<int32_t> retains{0}, releases{0}, references{1};
   GLuint texture = 0;
-  ~GpuFrame() { glDeleteTextures(1, &texture); }
+  std::atomic<uint32_t> state{0};
+#ifndef __OHOS__
+  std::unique_ptr<VulkanFrame> vk;
+#endif
+  ~GpuFrame() {
+    if (texture)
+      glDeleteTextures(1, &texture);
+  }
 };
 static void drop(GpuFrame *frame) {
   if (--frame->references == 0)
@@ -18,16 +28,29 @@ static void retain_frame(void *pointer) {
   ++frame->retains;
   ++frame->references;
 }
-static void release_frame(void *pointer, uint32_t) {
+static void release_frame(void *pointer, uint32_t state) {
   auto *frame = static_cast<GpuFrame *>(pointer);
+  frame->state = state;
   ++frame->releases;
   drop(frame);
 }
 extern "C" {
-GpuFrame *scoop_graphics_test_gpu_create(void *, void *, void *, int32_t width,
-                                         int32_t height, uint64_t format) {
+GpuFrame *scoop_graphics_test_gpu_create(void *first, void *second, void *queue,
+                                         int32_t width, int32_t height,
+                                         uint64_t format, uint32_t family) {
   try {
     auto frame = std::make_unique<GpuFrame>();
+#ifndef __OHOS__
+    if (queue) {
+      frame->vk =
+          std::make_unique<VulkanFrame>((VkDevice)second, (VkQueue)queue);
+      if (!frame->vk->init((VkPhysicalDevice)first, family, width, height,
+                           (VkFormat)format))
+        return nullptr;
+      frame->state = VK_IMAGE_LAYOUT_GENERAL;
+      return frame.release();
+    }
+#endif
     glGenTextures(1, &frame->texture);
     glBindTexture(GL_TEXTURE_2D, frame->texture);
     glTexStorage2D(GL_TEXTURE_2D, 1, static_cast<GLenum>(format), width,
@@ -37,7 +60,13 @@ GpuFrame *scoop_graphics_test_gpu_create(void *, void *, void *, int32_t width,
     return nullptr;
   }
 }
-void *scoop_graphics_test_gpu_texture(GpuFrame *) { return nullptr; }
+void *scoop_graphics_test_gpu_texture(GpuFrame *frame) {
+#ifndef __OHOS__
+  if (frame->vk)
+    return frame->vk->image;
+#endif
+  return nullptr;
+}
 uint32_t scoop_graphics_test_gpu_name(GpuFrame *frame) {
   return frame->texture;
 }
@@ -49,6 +78,8 @@ int32_t scoop_graphics_test_gpu_metric(GpuFrame *frame, int32_t kind) {
     return frame->releases;
   case 2:
     return frame->references;
+  case 3:
+    return frame->state;
   default:
     return 0;
   }
@@ -57,9 +88,14 @@ void (*scoop_graphics_test_gpu_retain())(void *) { return retain_frame; }
 void (*scoop_graphics_test_gpu_release())(void *, uint32_t) {
   return release_frame;
 }
-bool scoop_graphics_test_gpu_fill(GpuFrame *, void *, uint32_t texture,
-                                  uint32_t, double r, double g, double b,
-                                  double a) {
+bool scoop_graphics_test_gpu_fill(GpuFrame *frame, void *image,
+                                  uint32_t texture, uint32_t state, double r,
+                                  double g, double b, double a) {
+#ifndef __OHOS__
+  if (frame->vk)
+    return frame->vk->fill((VkImage)image, (VkImageLayout)state,
+                           {{float(r), float(g), float(b), float(a)}});
+#endif
   GLuint fbo = 0;
   glGenFramebuffers(1, &fbo);
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -77,8 +113,14 @@ bool scoop_graphics_test_gpu_fill(GpuFrame *, void *, uint32_t texture,
   return ok && glGetError() == GL_NO_ERROR;
 }
 bool scoop_graphics_test_gpu_close(GpuFrame *frame) {
-  glFinish();
+  bool ok = true;
+#ifndef __OHOS__
+  if (frame->vk)
+    ok = frame->vk->drain();
+  else
+#endif
+    glFinish();
   drop(frame);
-  return true;
+  return ok;
 }
 }

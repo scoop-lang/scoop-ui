@@ -15,7 +15,7 @@ typedef struct {
 } SSAcquired;
 typedef struct {
   GtkWidget *view;
-  GtkGLArea *area;
+  GtkWidget *area;
   GdkGLContext *gl;
   SSCallback callback;
   void *context;
@@ -32,15 +32,13 @@ typedef struct {
 
 static int current(SSSurface *surface) {
   if (surface->closed || surface->width <= 0 || surface->height <= 0 ||
-      !gtk_widget_get_mapped(GTK_WIDGET(surface->area)))
+      !gtk_widget_get_mapped(surface->area))
     return 0;
-  if (gtk_gl_area_get_error(surface->area))
+  if (surface->gl && gtk_gl_area_get_error(GTK_GL_AREA(surface->area)))
     return -1;
-  int scale = gtk_widget_get_scale_factor(GTK_WIDGET(surface->area));
-  return gtk_widget_get_width(GTK_WIDGET(surface->area)) * scale ==
-             surface->width &&
-         gtk_widget_get_height(GTK_WIDGET(surface->area)) * scale ==
-             surface->height;
+  int scale = gtk_widget_get_scale_factor(surface->area);
+  return gtk_widget_get_width(surface->area) * scale == surface->width &&
+         gtk_widget_get_height(surface->area) * scale == surface->height;
 }
 static void notify(SSSurface *surface) {
   if (surface->closed || !surface->wanted || surface->notified ||
@@ -69,6 +67,11 @@ static void resize(GtkGLArea *area, int width, int height, gpointer data) {
 }
 static gboolean tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
   SSSurface *surface = data;
+  // A GtkPicture has no GL render signal. Grant one opportunity per GTK tick.
+  if (!surface->gl && !surface->acquired) {
+    surface->presented = false;
+    surface->ready = true;
+  }
   notify(surface);
   if (!surface->wanted || surface->closed) {
     surface->tick = 0;
@@ -79,8 +82,8 @@ static gboolean tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
 void *scoop_surface_gtk_display(void *view) {
   return gtk_widget_get_display(GTK_WIDGET(view));
 }
-void *scoop_surface_gles_create(void *view, void *gl_context,
-                                SSCallback callback, void *context) {
+void *scoop_surface_gtk_create(void *view, void *gl_context,
+                               SSCallback callback, void *context) {
   for (GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(view)); child;
        child = gtk_widget_get_next_sibling(child))
     if (!GTK_IS_POPOVER(child))
@@ -89,25 +92,34 @@ void *scoop_surface_gles_create(void *view, void *gl_context,
   if (!surface)
     return NULL;
   surface->view = view;
-  surface->gl = g_object_ref(gl_context);
+  surface->gl = gl_context ? g_object_ref(gl_context) : NULL;
   surface->callback = callback;
   surface->context = context;
-  surface->area = GTK_GL_AREA(gtk_gl_area_new());
-  gtk_gl_area_set_allowed_apis(surface->area, GDK_GL_API_GLES);
-  gtk_gl_area_set_required_version(surface->area, 3, 0);
-  gtk_gl_area_set_has_stencil_buffer(surface->area, TRUE);
-  gtk_gl_area_set_auto_render(surface->area, FALSE);
-  g_signal_connect(surface->area, "create-context", G_CALLBACK(create_context),
-                   surface);
-  g_signal_connect(surface->area, "render", G_CALLBACK(render), surface);
-  g_signal_connect(surface->area, "resize", G_CALLBACK(resize), surface);
-  gtk_widget_set_parent(GTK_WIDGET(surface->area), surface->view);
+  if (surface->gl) {
+    surface->area = gtk_gl_area_new();
+    GtkGLArea *area = GTK_GL_AREA(surface->area);
+    gtk_gl_area_set_allowed_apis(area, GDK_GL_API_GLES);
+    gtk_gl_area_set_required_version(area, 3, 0);
+    gtk_gl_area_set_has_stencil_buffer(area, TRUE);
+    gtk_gl_area_set_auto_render(area, FALSE);
+    g_signal_connect(area, "create-context", G_CALLBACK(create_context),
+                     surface);
+    g_signal_connect(area, "render", G_CALLBACK(render), surface);
+    g_signal_connect(area, "resize", G_CALLBACK(resize), surface);
+  } else {
+    surface->area = gtk_picture_new();
+    gtk_picture_set_content_fit(GTK_PICTURE(surface->area),
+                                GTK_CONTENT_FIT_FILL);
+    gtk_picture_set_can_shrink(GTK_PICTURE(surface->area), TRUE);
+    gtk_widget_set_can_target(surface->area, FALSE);
+  }
+  gtk_widget_set_parent(surface->area, surface->view);
   g_object_ref(surface->area);
   gtk_widget_queue_resize(surface->view);
   return surface;
 }
-int32_t scoop_surface_gles_configure(SSSurface *surface, int32_t width,
-                                     int32_t height, double scale) {
+int32_t scoop_surface_gtk_configure(SSSurface *surface, int32_t width,
+                                    int32_t height, double scale) {
   if (surface->closed || width < 0 || height < 0 || scale <= 0)
     return -1;
   if (surface->width != width || surface->height != height ||
@@ -121,24 +133,24 @@ int32_t scoop_surface_gles_configure(SSSurface *surface, int32_t width,
   notify(surface);
   return 1;
 }
-int32_t scoop_surface_gles_demand(SSSurface *surface, bool required,
-                                  bool drawable) {
+int32_t scoop_surface_gtk_demand(SSSurface *surface, bool required,
+                                 bool drawable) {
   surface->wanted = required && drawable;
   if (!surface->wanted) {
     surface->notified = false;
     if (surface->tick) {
-      gtk_widget_remove_tick_callback(GTK_WIDGET(surface->area), surface->tick);
+      gtk_widget_remove_tick_callback(surface->area, surface->tick);
       surface->tick = 0;
     }
   } else {
     if (!surface->tick)
-      surface->tick = gtk_widget_add_tick_callback(GTK_WIDGET(surface->area),
-                                                   tick, surface, NULL);
+      surface->tick =
+          gtk_widget_add_tick_callback(surface->area, tick, surface, NULL);
     notify(surface);
   }
   return 1;
 }
-SSAcquired scoop_surface_gles_acquire(SSSurface *surface) {
+SSAcquired scoop_surface_gtk_acquire(SSSurface *surface) {
   if (surface->acquired)
     return (SSAcquired){NULL, -1};
   surface->notified = false;
@@ -155,24 +167,25 @@ SSAcquired scoop_surface_gles_acquire(SSSurface *surface) {
   surface->ready = false;
   return (SSAcquired){frame, 1};
 }
-void *scoop_surface_gles_frame_surface(SSFrame *frame) {
+void *scoop_surface_gtk_frame_surface(SSFrame *frame) {
   return frame->surface->area;
 }
-int32_t scoop_surface_gles_frame_current(SSFrame *frame) {
+int32_t scoop_surface_gtk_frame_current(SSFrame *frame) {
   return frame->generation == frame->surface->generation
              ? current(frame->surface)
              : 0;
 }
-int32_t scoop_surface_gles_present(SSFrame *frame) {
+int32_t scoop_surface_gtk_present(SSFrame *frame) {
   SSSurface *surface = frame->surface;
-  int status = scoop_surface_gles_frame_current(frame);
+  int status = scoop_surface_gtk_frame_current(frame);
   if (status != 1)
     return status;
   surface->presented = true;
-  gtk_gl_area_queue_render(surface->area);
+  if (surface->gl)
+    gtk_gl_area_queue_render(GTK_GL_AREA(surface->area));
   return 1;
 }
-void scoop_surface_gles_frame_close(SSFrame *frame) {
+void scoop_surface_gtk_frame_close(SSFrame *frame) {
   SSSurface *surface = frame->surface;
   surface->acquired = false;
   if (!surface->presented) {
@@ -181,15 +194,15 @@ void scoop_surface_gles_frame_close(SSFrame *frame) {
   }
   free(frame);
 }
-int32_t scoop_surface_gles_close(SSSurface *surface) {
+int32_t scoop_surface_gtk_close(SSSurface *surface) {
   surface->closed = true;
   surface->wanted = false;
   if (surface->tick)
-    gtk_widget_remove_tick_callback(GTK_WIDGET(surface->area), surface->tick);
+    gtk_widget_remove_tick_callback(surface->area, surface->tick);
   g_signal_handlers_disconnect_by_data(surface->area, surface);
-  gtk_widget_unparent(GTK_WIDGET(surface->area));
+  gtk_widget_unparent(surface->area);
   g_object_unref(surface->area);
-  g_object_unref(surface->gl);
+  g_clear_object(&surface->gl);
   free(surface);
   return 1;
 }

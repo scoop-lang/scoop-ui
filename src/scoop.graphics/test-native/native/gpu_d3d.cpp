@@ -42,7 +42,7 @@ extern "C" {
 GpuFrame *scoop_graphics_test_gpu_create(void *, ID3D12Device *device,
                                          ID3D12CommandQueue *queue,
                                          int32_t width, int32_t height,
-                                         uint64_t format) {
+                                         uint64_t format, uint32_t) {
   try {
     auto frame = std::make_unique<GpuFrame>();
     frame->device = device;

@@ -4,11 +4,38 @@
 
 在 Web 目标上，SurfaceHost 沿用窗口事件和按需绘制。每帧向借用的 Skia 画布绘制。默认的 `raster` 经 Canvas 2D 提交，`webgl2` 使用 Ganesh 和设备内合成，`auto` 在取得 GL 上下文前可回退到 CPU。绘制失败或丢弃的帧不会提交。WebGL 上下文丢失时暂停绘制，恢复后用新目标重画。已绑定 GL 的画布切换到 CPU 需要新的画布和实例。尺寸和输入采用 CSS 像素，设备缩放已由渲染目标应用。页面需要为 canvas 指定独立于位图大小的 CSS 宽高。
 
+## Linux GNU 渲染后端
+
+从 `scoop.surface` 0.1.7 起，Linux 窗口默认优先选择 Vulkan，需要 `scoop.graphics` 0.1.6 或更高版本。
+
+`SCOOP_WINDOW_BACKEND` 选择 Wayland 或 X11，`SCOOP_RENDERER` 选择应用绘图后端。同一 SurfaceHost 的窗口共用首次附着时创建的设备。
+
+| SCOOP_RENDERER | 行为 |
+| --- | --- |
+| `auto`（默认）、未设置或空值 | 优先使用 Vulkan，仅在 Vulkan 或 GTK DMA-BUF 初始化失败时回退到 GLES。 |
+| `vulkan` | 强制使用 Ganesh Vulkan 与 GTK DMA-BUF。初始化失败时抛出 GraphicsException。 |
+| `gles` | 强制使用 Ganesh GLES 与 GtkGLArea。 |
+
+```sh
+SCOOP_RENDERER_DEBUG=1 scoop run src/scoop.surface --example basics --release
+```
+
+调试输出显示实际后端、显卡名称和 DMA-BUF modifier。GTK 自身的合成器由 GSK 选择。Vulkan 路径需要支持 DMA-BUF 和 sync fd 导出的 Vulkan 1.1 驱动、内核的 DMA-BUF sync_file 接口（Linux 6.0 起或带回移的内核），以及 GTK 与驱动共有的 ARGB8888 格式和 modifier。窗口帧先绘制到 Ganesh 管理的 GPU 表面，背景模糊等效果可以就地取样。提交时在 GPU 上将整帧覆盖到 DMA-BUF，再通过图形队列的信号量交给 GTK，应用无需逐帧读回像素。切换后端需重启应用。
+
+从源码验证时，使用含 Vulkan 与 GLES 的 [Skia 构建](../../vendor/skia/README.md) 和同一份源码的 Graphics、Window、Surface。在工作区根 `Cone.toml` 临时设置以下覆盖项，防止依赖解析到尚未包含新接口的发行包。发布前移除这些覆盖项。
+
+```toml
+[overrides]
+"scoop:scoop.graphics" = { path = "src/scoop.graphics" }
+"scoop:scoop.window" = { path = "src/scoop.window" }
+"scoop:scoop.surface" = { path = "src/scoop.surface" }
+```
+
 ## 选择 WebGPU
 
 Wasm 应用建议使用 Surface 0.1.6 或更高版本。它要求 Graphics 和 Window 至少为 0.1.5，保证 WebGPU 与 WebGL 2 两条路径所需的接口都可用。
 
-从 0.1.5 起可以选择 Skia Graphite。需要支持 `renderer: "webgpu"` 的 Scoop 工具链、Emscripten 7.0.5 和提供 WebGPU 的安全上下文。注册表中的图形库带有双后端 Wasm 静态库。从源码准备 sysroot 时使用 [WebGPU 构建选项](https://github.com/scoop-lang/scoop/blob/main/docs/wasm/web-ui/WEBGPU.md)。
+从 0.1.5 起可以选择 Skia Graphite。需要支持 `renderer: "webgpu"` 的 Scoop 工具链、Emscripten 7.0.5 和提供 WebGPU 的安全上下文。注册表中的图形库带有双后端 Wasm 静态库。从源码准备 sysroot 时使用 [WebGPU 构建选项](../../scripts/README.md#wasm-webgpu)。
 
 ```sh
 EMCC_CFLAGS="--use-port=emdawnwebgpu -Wno-unused-command-line-argument" \
@@ -41,9 +68,9 @@ await app.done
 
 ```toml
 [dependencies]
-"scoop:scoop.graphics" = "0.1.5"
+"scoop:scoop.graphics" = "0.1.6"
 "scoop:scoop.window" = "0.1.5"
-"scoop:scoop.surface" = "0.1.6"
+"scoop:scoop.surface" = "0.1.7"
 ```
 
 以下片段使用公开 API：
@@ -93,11 +120,11 @@ Grid 等只需要 `ViewProbe`、`FrameProbe` 和输入辅助的测试声明 `sur
 "scoop.tests:surface-native" = { path = "../scoop-ui/src/scoop.surface/test-native" }
 ```
 
-像素测试可在 `[test-dependencies]` 中声明 `"scoop.tests:surface-pixels" = "0.1.0"`。发布包携带与 graphics 配套的 Skia 头文件。从本目录的源码构建时，使用已准备 sysroot 的目标 `include/skia`。
+像素测试可在 `[test-dependencies]` 中声明 `"scoop.tests:surface-pixels" = "0.1.2"`。发布包携带与 graphics 配套的 Skia 头文件。从本目录的源码构建时，使用已准备 sysroot 的目标 `include/skia`。
 
 ## 示例与参考
 
 - [绘图、拖动与 IME 示例](examples/basics/README.md)
-- [Surface 规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-SURFACE-SPEC.md)
-- [帧调度规范](https://github.com/scoop-lang/scoop/blob/73f3aa0515727c6631b0771d4870764ffb766f1b/docs/specs/SCOOP-SURFACE-FRAME-SPEC.md)
+- [Surface 规范](../../docs/specs/SCOOP-SURFACE-SPEC.md)
+- [帧调度规范](../../docs/specs/SCOOP-SURFACE-FRAME-SPEC.md)
 - [声明式 UI](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.ui/README.md)

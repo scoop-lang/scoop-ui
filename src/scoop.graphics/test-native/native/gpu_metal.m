@@ -58,7 +58,8 @@ uint64_t scoop_graphics_test_gpu_metal_format(void *texture) {
 
 void *scoop_graphics_test_gpu_create(void *first, void *second, void *third,
                                      int32_t width, int32_t height,
-                                     uint64_t format) {
+                                     uint64_t format, uint32_t family) {
+  (void)family;
   (void)third;
   @autoreleasepool {
     SGTestGpuFrame *frame = [SGTestGpuFrame new];

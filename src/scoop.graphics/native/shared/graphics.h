@@ -133,6 +133,8 @@ struct SGFilter : SGObject {
 struct SGDeviceInfo {
   int32_t backend;
   const void *first, *second, *third;
+  const void *fourth;
+  uint32_t family;
 };
 struct SGContext : SGObject {
   sk_sp<GrDirectContext> context;
