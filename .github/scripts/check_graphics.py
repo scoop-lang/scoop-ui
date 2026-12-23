@@ -52,11 +52,22 @@ def main():
         run("check", "--workspace")
         run("test", "src/scoop.graphics", "--filter", "PortableDrawingTest")
         run("test", "src/scoop.graphics.text", "--filter", "LineOutputTest")
-        os.environ["SCOOP_TEST_PDF"] = str(temp / "text-output.pdf")
+        output = temp / "text-output.pdf"
+        output.unlink(missing_ok=True)
+        os.environ["SCOOP_TEST_PDF"] = str(output)
         run("test", "src/scoop.graphics.text", "--test-cone", "output")
-        if target.endswith("-darwin"):
+        if target.endswith("-linux-gnu"):
             subprocess.run(
-                ["swift", ".github/scripts/check_text_output.swift", os.environ["SCOOP_TEST_PDF"]],
+                [
+                    sys.executable,
+                    ".github/scripts/check_text_output.py",
+                    output,
+                ],
+                check=True,
+            )
+        elif target.endswith("-darwin"):
+            subprocess.run(
+                ["swift", ".github/scripts/check_text_output.swift", output],
                 check=True,
             )
         run("test", "src/scoop.ui", "--filter", "SelectionLifetimeTest")
