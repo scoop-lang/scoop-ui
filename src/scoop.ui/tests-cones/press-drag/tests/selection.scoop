@@ -1,0 +1,170 @@
+package scoop.tests.ui.gestures
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.test.*
+import scoop.tests.window.*
+import scoop.ui.*
+import scoop.ui.text.*
+import scoop.window.*
+
+@Test
+private class CrossRegionSelectionTest {
+    @Test(useProcess = true)
+    fun `reverse drag retries on a committed frame and copies across an unloaded region`() {
+        val scenario = SelectionScenario()
+        val probe = GestureProbe(Some({ value, _ -> scenario.advance(value) }))
+        probe.selection = Some(scenario)
+        @Unsafe {
+            val backup = saveNativeClipboard() ?: fail(Some("cannot save clipboard"))
+            try {
+                UiHost { host, active, event -> probe.event(host, active, event) }
+                    .use { host -> Application().run(host) }
+                assertTrue(probe.finished)
+                assertEquals(scenario.created, scenario.disposed)
+                assertEquals(1, scenario.reads)
+            } catch (error: Throwable) {
+                reportGestureFailure(error)
+                throw error
+            } finally {
+                probe.view?.close()
+                assertEquals(0, restoreNativeClipboard(backup))
+            }
+        }
+    }
+}
+
+internal struct RegionPosition(val region: Int, val offset: Long)
+
+private class CompletedRead : Closeable {
+    public override fun close() {}
+}
+
+private class RegionFrame(private val owner: SelectionScenario, private val loaded: Boolean) :
+    TextSelectionFrame<RegionPosition> {
+    public override val contentRevision: Long = 1L
+    public override fun close() {
+        owner.disposed += 1
+    }
+    public override fun hitTest(point: Point, nearest: Boolean): SelectionHit<RegionPosition> {
+        if (point.x > 44.0 && !loaded) return SelectionHit.Hit(RegionPosition(2, 2L))
+        if (point.x < 24.0 && !loaded) return SelectionHit.Pending
+        if (point.x < 24.0) return SelectionHit.Hit(RegionPosition(0, 1L))
+        return SelectionHit.Miss
+    }
+    public override fun rangeAt(position: RegionPosition, unit: SelectionUnit): SelectionRange<
+        RegionPosition
+    >? = Some(
+        SelectionRange(RegionPosition(position.region, 0L), RegionPosition(position.region, 3L))
+    )
+    public override fun caret(position: RegionPosition): Rect? = None
+    public override fun quads(range: SelectionRange<RegionPosition>, visible: Rect): Array<Quad> {
+        if (!loaded) return []
+        return [Transform.rotation(0.3).map(Rect(5.0, 5.0, 15.0, 8.0).toQuad())]
+    }
+}
+
+/** Only one text block is mounted at a time. Region 1 has no text. */
+internal class SelectionScenario : TextSelectionTarget<RegionPosition> {
+    public override val contentRevision: Long = 1L
+    public override val canCopy: Boolean = true
+    private var endpoints: TextSelection<RegionPosition>? = None
+    public override val selection: TextSelection<RegionPosition>? get() = endpoints
+    private var controller: TextSelectionController<RegionPosition>? = None
+    var created = 0
+    var disposed = 0
+    var reads = 0
+    var loaded = false
+    private var ready = false
+    private var phase = 0
+
+    public override fun compare(a: RegionPosition, b: RegionPosition): Int = if (a.region !=
+        b.region
+    )
+        a.region - b.region
+    else
+        (a.offset - b.offset).toInt()
+    public override fun setSelection(value: TextSelection<RegionPosition>?): Boolean {
+        if (endpoints == value) return false
+        endpoints = value
+        return true
+    }
+    public override fun fullRange(): SelectionRange<RegionPosition>? = Some(
+        SelectionRange(RegionPosition(0, 0L), RegionPosition(2, 3L))
+    )
+    public override fun readText(
+        range: SelectionRange<RegionPosition>,
+        complete: (SelectionTextResult) -> Unit
+    ): Closeable {
+        reads += 1
+        assertEquals(SelectionRange(RegionPosition(0, 1L), RegionPosition(2, 2L)), range)
+        complete(SelectionTextResult.Ready("bc\nde"))
+        return CompletedRead()
+    }
+
+    fun mount(scope: ComponentScope, area: InputArea, focus: FocusTarget) {
+        controller = Some(
+            scope
+                .textSelection(
+                    area, focus, this,
+                    TextSelectionOptions(
+                        primarySelection = TextPrimarySelectionOptions(publish = false),
+                        onGeometryNeeded = { _ ->
+                            loaded = true;
+                            scope.requestFrame()
+                        }
+                    )
+                ) { error -> throw error }
+        )
+    }
+    fun scene(context: SceneContext) {
+        created += 1
+        val current = loaded
+        controller!!
+            .present(
+                context,
+                Rect(0.0, 0.0, context.size.width, context.size.height),
+                RegionFrame(this, current)
+            )
+        context
+            .onFrameComplete { result ->
+                if (result.submission == FrameSubmission.Accepted && current) ready = true
+            }
+    }
+    fun advance(probe: GestureProbe) {
+        when (phase) {
+            case 0 -> {
+                probe.button(85.0, 32.0, true)
+                phase = 1
+            }
+
+            case 1 -> {
+                probe.move(28.0, 32.0)
+                phase = 2
+            }
+
+            case 2 -> {
+                if (!ready) return
+                probe.button(28.0, 32.0, false)
+                phase = 3
+            }
+
+            case 3 -> {
+                assertEquals(
+                    Some(TextSelection(RegionPosition(2, 2L), RegionPosition(0, 1L))),
+                    selection
+                )
+                assertTrue(controller!!.execute(TextEditCommand.Copy))
+                assertEquals(Some("bc\nde"), probe.window!!.clipboard.readText())
+                assertTrue(controller!!.execute(TextEditCommand.SelectAll))
+                assertEquals(RegionPosition(2, 3L), selection!!.cursor)
+                assertEquals(0, probe.clicks)
+                probe.finished = true
+                probe.window!!.requestDestroy()
+                phase = 4
+            }
+
+            else -> {}
+        }
+    }
+}

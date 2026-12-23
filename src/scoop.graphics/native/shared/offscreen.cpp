@@ -4,6 +4,8 @@ extern "C" {
 SGTarget *scoop_graphics_offscreen_create(SGCanvas *source, int32_t width,
                                           int32_t height) {
   try {
+    if (!source->surface)
+      return nullptr;
     auto result = std::make_unique<SGTarget>();
     result->context = source->context.ganesh;
 #if defined(__EMSCRIPTEN__) && defined(SK_GRAPHITE)

@@ -1,0 +1,276 @@
+package scoop.ui.text
+
+import scoop.charset.wordBoundaries
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.ui.*
+import scoop.window.*
+import scoop.window.accessibility.*
+
+/** Logical and displayed UTF-8 intervals for a visual line. */
+public struct ReadOnlyTextLine(
+    val range: Utf8Range,
+    val visibleRange: Utf8Range,
+    val hardBreak: Boolean
+)
+
+/** A visible grapheme or group of graphemes sharing a contour in local coordinates. */
+public struct ReadOnlyTextFragment(
+    val range: Utf8Range,
+    val lineIndex: Long,
+    val outline: Quad,
+    val direction: TextDirection
+)
+
+/** Provide separate affinity entries where a boundary has multiple visual positions. */
+public struct ReadOnlyTextCaret(val position: TextPosition, val bounds: Rect)
+
+/** Immutable query data for one semantic text node. Reuse across selection-only updates. */
+public class ReadOnlyTextSnapshot internal constructor(
+    public val text: String,
+    internal val boundaries: Array<Long>,
+    internal val native: NativeTextSource
+) : Closeable {
+    private val thread = currentThreadId()
+    internal val host = SemanticTextHost()
+    public val isClosed: Boolean get() = native.isClosed
+    internal fun checkOpen() {
+        checkUiThread(thread)
+        if (isClosed) throw IllegalStateException(Some("read-only text snapshot is closed"))
+    }
+    public override fun close() {
+        checkUiThread(thread)
+        if (isClosed) return
+        try {
+            host.close()
+        } finally {
+            native.close()
+        }
+    }
+}
+
+private fun checkBoundary(values: Array<Long>, offset: Long) {
+    var low = 0L
+    var high = values.size
+    while (low < high) {
+        val middle = low + (high - low) / 2L
+        if (values[middle] < offset) low = middle + 1L else high = middle
+    }
+    requireUi(low < values.size && values[low] == offset, "invalid text grapheme boundary")
+}
+
+/** Copies geometry and Unicode boundaries into native storage. No layout is required during system queries. */
+public fun readOnlyTextSnapshot(
+    text: String,
+    lines: Array<ReadOnlyTextLine>,
+    fragments: Array<ReadOnlyTextFragment>,
+    carets: Array<ReadOnlyTextCaret>
+): ReadOnlyTextSnapshot {
+    val boundaries = editorGraphemeBytes(text)
+    val words = textBoundaryBytes(text, wordBoundaries(text))
+    val length = if (lines.size == 0L) 0L else lines[lines.size - 1L].range.end
+    val rows = Array<SnapshotLine>(lines.size) { index ->
+        val line = lines[index]
+        val next = if (index == 0L) 0L else lines[index - 1L].range.end
+        val range = line.range
+        val visible = line.visibleRange
+        requireUi(
+            range.start ==
+                next &&
+                range.start <=
+                visible.start &&
+                visible.start <=
+                visible.end &&
+                visible.end <=
+                range.end,
+            "invalid read-only line ranges"
+        )
+        checkBoundary(boundaries, range.end)
+        checkBoundary(boundaries, visible.start)
+        checkBoundary(boundaries, visible.end)
+        SnapshotLine(
+            SemanticTextLine(range.start, range.end, visible.start, visible.end),
+            if (line.hardBreak) 1 else 0
+        )
+    }
+    requireUi(length == text.byteLength, "lines must cover the published text")
+    val shapes = Array<SnapshotFragment>(fragments.size) { index ->
+        val item = fragments[index]
+        requireUi(item.lineIndex >= 0L && item.lineIndex < lines.size, "invalid fragment line")
+        val visible = lines[item.lineIndex].visibleRange
+        val range = item.range
+        requireUi(
+            range.start < range.end && range.start >= visible.start && range.end <= visible.end,
+            "fragment is outside its visible line"
+        )
+        checkBoundary(boundaries, range.start)
+        checkBoundary(boundaries, range.end)
+        checkScrollRect(item.outline.bounds)
+        SnapshotFragment(
+            range.start,
+            range.end,
+            item.lineIndex,
+            item.outline,
+            if (item.direction == TextDirection.Ltr) 1 else 0
+        )
+    }
+    val positions = Array<SnapshotCaret>(carets.size) { index ->
+        val item = carets[index]
+        checkBoundary(boundaries, item.position.byteOffset)
+        checkScrollRect(item.bounds)
+        SnapshotCaret(
+            item.position.byteOffset,
+            if (item.position.affinity == TextAffinity.Upstream) 0 else 1,
+            item.bounds
+        )
+    }
+    return ReadOnlyTextSnapshot(
+        text,
+        boundaries,
+        copySnapshot(boundaries, words, rows, shapes, positions)
+    )
+}
+
+/** Binds selection and actions without rebuilding the immutable layout. Protected text exposes neither. */
+public fun SemanticsHandle.updateReadOnlyText(
+    snapshot: ReadOnlyTextSnapshot,
+    selection: Utf8Selection? = None,
+    properties: SemanticProperties = SemanticProperties(),
+    actions: SemanticActions = SemanticActions(),
+    relations: SemanticRelations = SemanticRelations()
+) {
+    checkOpen()
+    checkSemanticsMutation()
+    snapshot.checkOpen()
+    requireUi(role == SemanticRole.Text, "read-only text requires a text node")
+    when (selection) {
+        case Some(val value) -> {
+            checkBoundary(snapshot.boundaries, value.anchor)
+            checkBoundary(snapshot.boundaries, value.cursor)
+        }
+
+        case None -> {}
+    }
+    val exposed = !properties.protectedText
+    val endpoints = selection
+    updateText(
+        if (exposed) Some(snapshot.host) else None,
+        properties
+            .copy {
+                value = if (exposed) Some(snapshot.text) else None
+                this.selection = if (exposed) endpoints else None
+                readOnly = true
+            },
+        if (exposed && properties.enabled && !properties.hidden && !properties.ignored)
+            actions
+        else
+            SemanticActions(),
+        relations
+    )
+}
+
+/** Registers both the node and its text geometry in the scene's current transform and clip. */
+public fun SceneContext.presentReadOnlyText(
+    handle: SemanticsHandle,
+    snapshot: ReadOnlyTextSnapshot,
+    viewport: Rect
+) {
+    snapshot.checkOpen()
+    val binding = snapshot.host.binding
+    if (!handle.properties.protectedText) {
+        val active = binding ?: throw IllegalStateException(Some("snapshot is not bound"))
+        requireUi(
+            active.active &&
+                active.handle ===
+                handle &&
+                handle.properties.value ==
+                Some(snapshot.text),
+            "read-only text binding does not match this scene"
+        )
+        textSemantics(active, viewport, snapshot.native)
+    }
+    semantics(handle, viewport)
+}
+
+@CLayout
+private struct SnapshotLine(val range: SemanticTextLine, val hardBreak: Int)
+
+@CLayout
+private struct SnapshotFragment(
+    val start: Long,
+    val end: Long,
+    val line: Long,
+    val outline: Quad,
+    val direction: Int
+)
+
+@CLayout
+private struct SnapshotCaret(val byte: Long, val affinity: Int, val bounds: Rect)
+
+private fun copySnapshot(
+    boundaries: Array<Long>,
+    words: Array<Long>,
+    rows: Array<SnapshotLine>,
+    fragments: Array<SnapshotFragment>,
+    carets: Array<SnapshotCaret>
+): NativeTextSource {
+    @Unsafe {
+        return boundaries
+            .withDataPointer { graphemes, count ->
+                @Unsafe {
+                    return@withDataPointer words
+                        .withDataPointer { segments, wordCount ->
+                            @Unsafe {
+                                return@withDataPointer rows
+                                    .withDataPointer { lines, lineCount ->
+                                        @Unsafe {
+                                            return@withDataPointer fragments
+                                                .withDataPointer { shapes, shapeCount ->
+                                                    @Unsafe {
+                                                        return@withDataPointer carets
+                                                            .withDataPointer {
+                                                                positions,
+                                                                positionCount
+                                                                ->
+                                                                @Unsafe {
+                                                                    return@withDataPointer NativeTextSource(
+                                                                        snapshotCreate(
+                                                                            graphemes, count,
+                                                                            segments, wordCount,
+                                                                            lines, lineCount,
+                                                                            shapes, shapeCount,
+                                                                            positions, positionCount
+                                                                        ) ?:
+                                                                            throw IllegalStateException(
+                                                                                Some(
+                                                                                    "cannot copy read-only text snapshot"
+                                                                                )
+                                                                            )
+                                                                    )
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                        }
+                                    }
+                            }
+                        }
+                }
+            }
+    }
+}
+
+@Extern(name = "scoop_ui_read_only_text")
+private fun snapshotCreate(
+    graphemes: Ptr<Long>,
+    count: Long,
+    words: Ptr<Long>,
+    wordCount: Long,
+    rows: Ptr<SnapshotLine>,
+    lineCount: Long,
+    fragments: Ptr<SnapshotFragment>,
+    fragmentCount: Long,
+    carets: Ptr<SnapshotCaret>,
+    caretCount: Long
+): Ptr<Unit>?

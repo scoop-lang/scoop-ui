@@ -1,0 +1,225 @@
+package scoop.graphics.text
+
+import scoop.graphics.*
+import scoop.graphics.native.withSkiaCanvas
+
+/** WithSource attaches only displayed UTF-8 clusters to the positioned glyphs. */
+public enum TextDrawMode {
+    Default, WithSource
+}
+
+/** Half-open line indices in a single layout. */
+public struct TextLineRange(val first: Long, val endExclusive: Long)
+
+private fun TextLayout.checkLines(range: TextLineRange) {
+    resource.get()
+    requireText(
+        range.first >= 0L && range.first <= range.endExclusive && range.endExclusive <= lines.size,
+        "invalid layout line range"
+    )
+}
+
+/** The largest consecutive group of whole line boxes fitting in maxHeight. May be empty. */
+public fun TextLayout.fitLines(first: Long, maxHeight: Double): TextLineRange {
+    checkLines(TextLineRange(first, first))
+    requireText(maxHeight.isFinite() && maxHeight >= 0.0, "invalid page height")
+    var end = first
+    while (end < lines.size) {
+        val rect = lines[end].rect
+        if (rect.y + rect.height - lines[first].rect.y > maxHeight) break
+        end += 1L
+    }
+    return TextLineRange(first, end)
+}
+
+/** Encloses complete line boxes, in layout coordinates, including trailing empty lines. */
+public fun TextLayout.lineBounds(lines: TextLineRange): Rect {
+    checkLines(lines)
+    if (lines.first == lines.endExclusive) return Rect(0.0, 0.0, 0.0, 0.0)
+    val first = this.lines[lines.first].rect
+    var left = first.x
+    var right = left + first.width
+    var bottom = first.y + first.height
+    for (index in lines.first + 1L..<lines.endExclusive) {
+        val rect = this.lines[index].rect
+        if (rect.x < left) left = rect.x
+        if (rect.x + rect.width > right) right = rect.x + rect.width
+        if (rect.y + rect.height > bottom) bottom = rect.y + rect.height
+    }
+    return Rect(left, first.y, right - left, bottom - first.y)
+}
+
+/** Paints at the original paragraph origin, optionally attaching source clusters for vector output. */
+public fun Canvas.drawText(
+    layout: TextLayout,
+    mode: TextDrawMode,
+    origin: Point = Point(0.0, 0.0)
+) {
+    if (mode == TextDrawMode.Default) {
+        drawText(layout, origin)
+        return
+    }
+    paintLines(layout, TextLineRange(0L, layout.lines.size), origin, mode)
+}
+
+/** Paints only these lines. The first line box starts at origin.y and horizontal alignment is retained. */
+public fun Canvas.drawTextLines(
+    layout: TextLayout,
+    lines: TextLineRange,
+    origin: Point = Point(0.0, 0.0),
+    mode: TextDrawMode = TextDrawMode.Default
+) {
+    layout.checkLines(lines)
+    checkTextPoint(origin)
+    if (lines.first == lines.endExclusive) return
+    paintLines(layout, lines, Point(origin.x, origin.y - layout.lines[lines.first].rect.y), mode)
+}
+
+private fun Canvas.paintLines(
+    layout: TextLayout,
+    lines: TextLineRange,
+    origin: Point,
+    mode: TextDrawMode
+) {
+    checkTextPoint(origin)
+    val pointer = layout.resource.get()
+    @Unsafe {
+        withSkiaCanvas(independentTiles = true) { canvas ->
+            @Unsafe {
+                textResult(
+                    textPaintLines(
+                        pointer, canvas, origin, lines.first, lines.endExclusive,
+                        mode == TextDrawMode.WithSource
+                    ),
+                    "paint layout lines"
+                )
+            }
+        }
+    }
+}
+
+@Extern(name = "scoop_graphics_text_paint_lines")
+private fun textPaintLines(
+    layout: Ptr<Unit>,
+    canvas: Ptr<Unit>,
+    origin: Point,
+    first: Long,
+    end: Long,
+    source: Boolean
+): Int
+
+/** Original paragraph bytes, an inserted display string or an unmappable cluster. */
+public enum GlyphSource {
+    Text(TextRange), Synthetic(String), Unavailable
+}
+
+/** Position includes the baseline, shaping offsets and alignment, in layout coordinates. */
+public struct PositionedGlyph(val id: Int, val position: Point, val source: GlyphSource)
+
+/** Metadata for the resolved font instance. Its index is stable only inside this layout. */
+public struct GlyphRunFont(
+    val index: Long,
+    val family: String,
+    val postScriptName: String?,
+    val size: Double,
+    val variations: Array<FontVariation>
+)
+
+/** A visual-order snapshot that stays valid after the layout is closed. */
+public struct GlyphRun(
+    val lineIndex: Long,
+    val font: GlyphRunFont,
+    val direction: TextDirection,
+    val glyphs: Array<PositionedGlyph>
+)
+
+/** Copies displayed runs. Logical text extraction should use source ranges, not visual order. */
+public fun TextLayout.glyphRuns(lines: TextLineRange): Array<GlyphRun> {
+    checkLines(lines)
+    @Unsafe {
+        val runs = ownedText(
+            textRuns(resource.get(), lines.first, lines.endExclusive),
+            "read glyph runs"
+        )
+        try {
+            val pointer = runs.get()
+            return Array<GlyphRun>(textRunCount(pointer)) { index -> readRun(pointer, index) }
+        } finally {
+            runs.close()
+        }
+    }
+}
+
+private fun readRun(pointer: Ptr<Unit>, index: Long): GlyphRun {
+    @Unsafe {
+        val info = textRunInfo(pointer, index)
+        val axes = Array<FontVariation>(info.axes) { axis ->
+            @Unsafe {
+                val value = textRunAxis(pointer, index, axis)
+                return@Array FontVariation(fontString(value.tag), value.value)
+            }
+        }
+        val font = GlyphRunFont(
+            info.font,
+            fontString(info.family),
+            fontName(info.postScript),
+            info.size,
+            axes
+        )
+        val synthetic = fontName(info.synthetic)
+        val glyphs = Array<PositionedGlyph>(info.glyphs) { glyph ->
+            @Unsafe {
+                val value = textRunGlyph(pointer, index, glyph)
+                val source = when (synthetic) {
+                    case Some(val text) -> GlyphSource.Synthetic(text)
+                    case None ->
+                        if (value.range.start < 0L)
+                            GlyphSource.Unavailable
+                        else
+                            GlyphSource.Text(value.range)
+                }
+                return@Array PositionedGlyph(value.id, value.position, source)
+            }
+        }
+        return GlyphRun(
+            info.line,
+            font,
+            if (info.ltr == 1) TextDirection.Ltr else TextDirection.Rtl,
+            glyphs
+        )
+    }
+}
+
+@CLayout
+private struct NativeRunInfo(
+    val line: Long,
+    val font: Long,
+    val axes: Long,
+    val glyphs: Long,
+    val size: Double,
+    val family: NativeFontString,
+    val postScript: NativeFontString,
+    val synthetic: NativeFontString,
+    val ltr: Int
+)
+
+@CLayout
+private struct NativeRunAxis(val tag: NativeFontString, val value: Double)
+
+@CLayout
+private struct NativeGlyph(val position: Point, val range: TextRange, val id: Int)
+
+@Extern(name = "scoop_graphics_text_runs")
+private fun textRuns(layout: Ptr<Unit>, first: Long, end: Long): Ptr<Unit>?
+
+@Extern(name = "scoop_graphics_text_runs_count")
+private fun textRunCount(runs: Ptr<Unit>): Long
+
+@Extern(name = "scoop_graphics_text_run_info")
+private fun textRunInfo(runs: Ptr<Unit>, index: Long): NativeRunInfo
+
+@Extern(name = "scoop_graphics_text_run_axis")
+private fun textRunAxis(runs: Ptr<Unit>, index: Long, axis: Long): NativeRunAxis
+
+@Extern(name = "scoop_graphics_text_run_glyph")
+private fun textRunGlyph(runs: Ptr<Unit>, index: Long, glyph: Long): NativeGlyph

@@ -22,7 +22,7 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.ui" = "0.1.1"
+"scoop:scoop.ui" = "0.1.5"
 "scoop:scoop.ui.component" = "0.1.1"
 ```
 
@@ -38,6 +38,16 @@ class Counter(scope: ComponentScope) : Component(scope) {
     public override fun render(): View = button(f"Clicked ${count.value}", { count.value += 1 })
 }
 ```
+
+## 自绘区域的文字选择
+
+在 `scoop.ui.text` 中实现 `TextSelectionTarget<P>` 保存文档位置、方向和复制权限。视口只提供 `TextSelectionFrame<P>`，按局部坐标查询命中、光标和高亮轮廓。普通段落仍可使用 `SelectableTextHost`。
+
+挂载时调用 `scope.textSelection(area, focus, target, options) { error -> … }`。每次场景先放置输入区域、绘制内容，再调用 `controller.present(context, viewport, frame)`。控制器接管本次独立帧引用，输入只访问已接受的同版本帧。加载中的命中返回 `Pending`，通过 `onGeometryNeeded` 准备下一帧。滚动与缩放保留逻辑端点。
+
+全选只读取端点。复制由目标在 UI 线程同步或异步完成。选区、权限或内容从外部改变后调用 `refresh()`，替换文档还需递增 `contentRevision`。过期回调无法写入剪贴板。可选导航器接收键盘移动方向、首选列与视口。
+
+辅助功能节点以区域自身的 UTF-8 字节为准。用 `readOnlyTextSnapshot` 创建可关闭的字素、行、四边形与光标快照。在更新阶段调用 `updateReadOnlyText`，在场景阶段调用 `presentReadOnlyText` 一次。节点绑定快照期间保持它存活，单独改变选区时可以复用它。
 
 ## 使用约定
 

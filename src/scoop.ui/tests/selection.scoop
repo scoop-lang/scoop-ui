@@ -1,0 +1,126 @@
+package scoop.ui.text
+
+import scoop.graphics.*
+import scoop.surface.FrameSubmission
+import scoop.test.*
+
+private class ReadTicket(val complete: (SelectionTextResult) -> Unit) : Closeable {
+    var closed = 0
+    public override fun close() {
+        closed += 1
+    }
+}
+
+private class SelectionDocument : TextSelectionTarget<Long> {
+    public override var contentRevision: Long = 1L
+    public override var canCopy: Boolean = true
+    private var endpoints: TextSelection<Long>? = Some(TextSelection(20L, 4L))
+    public override val selection: TextSelection<Long>? get() = endpoints
+    val reads = ArrayList<ReadTicket>()
+    var synchronous = false
+    public override fun compare(a: Long, b: Long): Int = if (a < b) -1 else if (a > b) 1 else 0
+    public override fun setSelection(value: TextSelection<Long>?): Boolean {
+        if (endpoints == value) return false
+        endpoints = value
+        return true
+    }
+    public override fun fullRange(): SelectionRange<Long>? = Some(SelectionRange(0L, 100L))
+    public override fun readText(
+        range: SelectionRange<Long>,
+        complete: (SelectionTextResult) -> Unit
+    ): Closeable {
+        assertEquals(SelectionRange(4L, 20L), range)
+        val ticket = ReadTicket(complete)
+        reads.add(ticket)
+        if (synchronous) complete(SelectionTextResult.Ready("inline"))
+        return ticket
+    }
+}
+
+private class FrameProbe(public override val contentRevision: Long) : TextSelectionFrame<Long> {
+    var closed = 0
+    public override fun close() {
+        closed += 1
+    }
+    public override fun hitTest(point: Point, nearest: Boolean): SelectionHit<Long> = SelectionHit
+        .Pending
+    public override fun rangeAt(position: Long, unit: SelectionUnit): SelectionRange<Long>? = None
+    public override fun caret(position: Long): Rect? = None
+    public override fun quads(range: SelectionRange<Long>, visible: Rect): Array<Quad> = []
+}
+
+@Test
+private class SelectionLifetimeTest {
+    @Test
+    fun `clipboard handles synchronous completion supersession revocation and document replacement`() {
+        val document = SelectionDocument()
+        val values = ArrayList<String>()
+        val errors = ArrayList<Throwable>()
+        val reader = SelectionReader<Long>(
+            document,
+            { true },
+            { value -> values.add(value) },
+            { error -> errors.add(error) }
+        )
+        assertTrue(reader.start())
+        assertTrue(reader.start())
+        document.reads[1L].complete(SelectionTextResult.Ready("new"))
+        document.reads[0L].complete(SelectionTextResult.Ready("late"))
+        document.reads[1L].complete(SelectionTextResult.Ready("duplicate"))
+        assertEquals(1L, values.size)
+        assertEquals("new", values[0L])
+        reader.start()
+        document.canCopy = false
+        document.reads[2L].complete(SelectionTextResult.Ready("revoked"))
+        assertFalse(reader.start())
+        document.canCopy = true
+        reader.start()
+        document.contentRevision += 1L
+        document.reads[3L].complete(SelectionTextResult.Ready("other document"))
+        reader.start()
+        document.reads[4L].complete(SelectionTextResult.Unavailable)
+        reader.start()
+        document
+            .reads[5L]
+            .complete(SelectionTextResult.Failed(IllegalStateException(Some("failed"))))
+        assertEquals(1L, errors.size)
+        document.synchronous = true
+        reader.start()
+        assertEquals(2L, values.size)
+        assertEquals("inline", values[1L])
+        document.synchronous = false
+        reader.start()
+        reader.close()
+        document.reads[7L].complete(SelectionTextResult.Ready("closed"))
+        assertEquals(2L, values.size)
+        for (ticket in document.reads)
+            assertEquals(1, ticket.closed)
+    }
+
+    @Test
+    fun `discarded superseded and stale frames never replace accepted geometry`() {
+        val frames = SelectionFrames<Long>()
+        val viewport = Rect(0.0, 0.0, 20.0, 40.0)
+        val a = FrameProbe(0L)
+        val first = PresentedSelection<Long>(a, viewport)
+        frames.stage(first)
+        assertTrue(frames.finish(first, FrameSubmission.Accepted, 0L))
+        val b = FrameProbe(0L)
+        val discarded = PresentedSelection<Long>(b, viewport)
+        frames.stage(discarded)
+        assertFalse(frames.finish(discarded, FrameSubmission.Discarded, 0L))
+        assertTrue(frames.current(0L)!! === first)
+        assertEquals(0, a.closed)
+        val c = FrameProbe(0L)
+        val stale = PresentedSelection<Long>(c, viewport)
+        frames.stage(stale)
+        assertFalse(frames.finish(stale, FrameSubmission.Accepted, 1L))
+        val d = FrameProbe(1L)
+        val candidate = PresentedSelection<Long>(d, viewport)
+        frames.stage(candidate)
+        frames.close()
+        assertFalse(frames.finish(candidate, FrameSubmission.Accepted, 1L))
+        for (frame in [a, b, c, d])
+            assertEquals(1, frame.closed)
+    }
+}

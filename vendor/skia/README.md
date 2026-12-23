@@ -24,7 +24,7 @@ Windows 不依赖外置 `icudtl.dat`；将同一 ICU common 数据通过上游�
 
 各平台从本仓库运行 [Skia 构建脚本](../../scripts/README.md)。
 
-macOS 使用 Ganesh Metal、CPU raster、PathOps、SkParagraph、HarfBuzz、SkUnicode Apple、ICU Bidi、Skia SVG／skresources／Expat 与 PNG／JPEG 解码。关闭 Graphite／Dawn／Vulkan／GL、PDF、工具和其他可选图像编码器。Expat 按上述 DEPS 版本静态构建，不依赖宿主的系统 Expat。`patches/graphics-pathops.patch` 将 PathOps 作为 skia 静态库的直接公共依赖；关闭 PDF／XPS 时仍导出路径相交 API，供区域可见性查询使用。需要 Python、GN、Ninja、Xcode 和 Apple Clang；GN 可经 `--gn` 指定已有可执行文件，普通应用不构建工具、不运行依赖同步程序、不联网。
+macOS 使用 Ganesh Metal、CPU raster、PathOps、SkParagraph、HarfBuzz、SkUnicode Apple、ICU Bidi、Skia SVG／skresources／Expat 与 PNG／JPEG 解码。启用 PDF、zlib 和 HarfBuzz 字体子集。关闭 Graphite／Dawn／Vulkan／GL、工具和其他可选图像编码器。Expat 按上述 DEPS 版本静态构建，不依赖宿主的系统 Expat。`patches/graphics-pathops.patch` 将 PathOps 作为 skia 静态库的直接公共依赖；独立导出路径相交 API，供区域可见性查询使用。需要 Python、GN、Ninja、Xcode 和 Apple Clang；GN 可经 `--gn` 指定已有可执行文件，普通应用不构建工具、不运行依赖同步程序、不联网。
 
 Windows 同一入口将 Metal 换为 Ganesh Direct3D 12，字体使用 DirectWrite；其他启用模块相同。三个完整 Windows target 使用各自的 `--cc`（Microsoft 为 clang-cl，MinGW 为相应 CRT prefix 的 clang），C++ driver 从同一目录选择或通过 `--cxx` 指定。Microsoft 构建在匹配发行配置的 x64 MSVC／Windows SDK 开发环境运行。各 target 使用独立 build-dir，输出仍为目标目录中的 `libscoop_skia.a`，格式为包含对应 COFF 对象的普通 archive。
 
@@ -43,3 +43,7 @@ GN 生成与 Ninja 的 Python 辅助命令都使用启动准备脚本的解释�
 发布一个 `libscoop_skia.a`，合并实际构建的 Skia／SVG／资源／Expat／段落／shaping／Unicode／codec 静态依赖；头文件位于目标资源的 `include/skia`，包含 SVG 公开头文件实际引用的 Skia 内部基础头文件。GUI 组件包同时收集本目录许可，安装后无需额外 sources 包才能取得静态依赖的声明。这些都是普通 Cone native 输入，不进入编译器或 runtime。缓存命中只判断输入更新与输出存在，发生更新后才解包、探测工具和构建。
 
 graphics 绑定使用 `SK_RELEASE`，与预编译的 release Skia 保持相同头文件布局；应用的 Scoop profile 不改变该依赖的 C++ ABI。原生 C++ 标准使用 Cone driver 的 C++20 默认值，公共 Clang warning 选项使用 `-Wmost`，避免 clang-cl 将 `-Wall` 解释为 Microsoft 的全部 warning 等级。
+
+`patches/paragraph-lines.patch` 在固定版本的 SkParagraph 上添加两个非虚入口，按行遍历已布局字形和绘制选中行。字形、源簇、样式和裁剪取自同一份绘制缓存。升级 Skia 时需复核每条前景记录含一个定位字形 run 的约定。常规段落绘制仍走上游入口。
+
+同一份静态归档提供 SkPDF。默认未启用 JPEG 编码，使用原生文档接口时需设置 `SkPDF::Metadata::allowNoJpegs` 或提供成对的 JPEG 编解码回调。包外验证见 [文字输出测试](../../src/scoop.graphics.text/tests-cones/output)，包含两页不同尺寸、字体回退、连字、组合字符、路径和图像。

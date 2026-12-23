@@ -206,6 +206,18 @@ struct SGCanvas : SGObject {
     canvas->save();
     canvas->scale(dpi, dpi);
   }
+  SGCanvas(SkCanvas *external, SkRect bounds)
+      : canvas(external), scale(1), viewport(bounds),
+        base(canvas->getSaveCount()), clips(1) {
+    viewport = canvas->getLocalToDeviceAs3x3().mapRect(bounds);
+    canvas->save();
+    try {
+      canvas->clipRect(bounds);
+    } catch (...) {
+      canvas->restoreToCount(base);
+      throw;
+    }
+  }
   explicit SGCanvas(const SGCanvas &parent)
       : context(parent.context), surface(parent.surface), device(parent.device),
         recording(parent.recording), canvas(parent.canvas), scale(parent.scale),

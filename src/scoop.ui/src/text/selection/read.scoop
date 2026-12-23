@@ -1,0 +1,75 @@
+package scoop.ui.text
+
+/** A read can complete before the producer returns its cancellation handle. */
+private class SelectionRead {
+    var owner: Closeable? = None
+}
+
+/** One independent cancellation slot per destination (clipboard or PRIMARY). */
+internal class SelectionReader<P>(
+    private val target: TextSelectionTarget<P>,
+    private val allowed: () -> Boolean,
+    private val publish: (String) -> Unit,
+    private val onError: (Throwable) -> Unit
+) : Closeable {
+    private var current: SelectionRead? = None
+
+    private fun release(owner: Closeable?) {
+        try {
+            owner?.close()
+        } catch (error: Throwable) {
+            onError(error)
+        }
+    }
+
+    public override fun close() {
+        val previous = current
+        current = None
+        release(previous?.owner ?: None)
+    }
+
+    private fun active(read: SelectionRead): Boolean = when (current) {
+        case Some(val pending) -> pending === read
+        case None -> false
+    }
+
+    fun start(): Boolean {
+        close()
+        if (!allowed() || !target.canCopy) return false
+        val selection = target.selection ?: return false
+        val range = target.ordered() ?: return false
+        val revision = target.contentRevision
+        val read = SelectionRead()
+        current = Some(read)
+        try {
+            val owner = target
+                .readText(range) { result ->
+                    if (!active(read)) return@readText
+                    current = None
+                    try {
+                        if (allowed() &&
+                            target.canCopy &&
+                            revision ==
+                            target.contentRevision &&
+                            target.matches(selection)
+                        ) {
+                            when (result) {
+                                case Ready(val text) -> publish(text)
+                                case Unavailable -> {}
+                                case Failed(val error) -> onError(error)
+                            }
+                        }
+                    } catch (error: Throwable) {
+                        onError(error)
+                    } finally {
+                        release(read.owner)
+                    }
+                }
+            if (active(read)) read.owner = Some(owner) else release(Some(owner))
+        } catch (error: Throwable) {
+            if (active(read)) current = None
+            onError(error)
+        }
+        return true
+    }
+}

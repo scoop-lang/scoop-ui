@@ -1,0 +1,312 @@
+package scoop.ui.text
+
+import scoop.graphics.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.surface.*
+import scoop.ui.*
+import scoop.window.*
+
+/** Attaches selection to an existing input area. The component keeps ownership of area and focus. */
+public fun <P> ComponentScope.textSelection(
+    area: InputArea,
+    focus: FocusTarget,
+    target: TextSelectionTarget<P>,
+    options: TextSelectionOptions = TextSelectionOptions(),
+    navigation: TextSelectionNavigation<P>? = None,
+    onError: (Throwable) -> Unit
+): TextSelectionController<P> {
+    requireBehaviorArea(area)
+    requireUi(
+        !focus.isClosed && focus.area === area,
+        "selection focus must belong to the input area"
+    )
+    return resource {
+        TextSelectionController(this, area, focus, target, options, navigation, onError)
+    }
+}
+
+/** One logical selection across any number of separately laid out regions. */
+public class TextSelectionController<P> internal constructor(
+    internal val scope: ComponentScope,
+    internal val area: InputArea,
+    internal val focus: FocusTarget,
+    internal val target: TextSelectionTarget<P>,
+    initial: TextSelectionOptions,
+    private val navigation: TextSelectionNavigation<P>?,
+    internal val onError: (Throwable) -> Unit
+) : Closeable {
+    private val thread = currentThreadId()
+    internal var options = initial
+    internal var closed = false
+    internal var drag: SelectionDrag<P>? = None
+    private var revision = target.contentRevision
+    private var preferredX: Double? = None
+    private val frames = SelectionFrames<P>()
+    private val previousCommands = area.scope.textCommandAvailability
+    private var installedCommands: TextCommandAvailability? = None
+    private val primary = PrimaryTextSelection(scope.nativeWindow)
+    private val explicitRead = SelectionReader<P>(
+        target, { available() },
+        { text -> scope.nativeWindow.clipboard.writeText(text) }, onError
+    )
+    private val primaryRead = SelectionReader<P>(
+        target,
+        { available() && options.primarySelection.publish && primary.available },
+        { text -> primary.update(Utf8Selection(0L, text.byteLength), Some(text)) }, onError
+    )
+    internal val menu = TextContextMenu(
+        scope, area, { options.contextMenu },
+        { available() && area.scope.activity.hasFocus }, { command -> execute(command) }, false
+    )
+    internal val press = selectionContactPress(this)
+    internal val handles = selectionHandles(this)
+    private val events = area
+        .scope
+        .addEventHandler { context, event -> selectionObserve(this, context, event) }
+    private val defaults = area
+        .scope
+        .addDefaultAction { context, event -> selectionInput(this, context, event) }
+    private val finished = area
+        .scope
+        .addEventFinished { event ->
+            when (event) {
+                case Pointer(
+                    InputPointerEvent.Button(_, MouseButton.Left, ElementState.Released, _)
+                ) -> stopSelectionDrag(this, true)
+                else -> {}
+            }
+        }
+    private val activity = area
+        .scope
+        .observeActivity {
+            if (!closed && scope.isMounted) {
+                if (!area.scope.activity.hasFocus || !area.scope.isInputAllowed) cancelInteraction()
+                commands()
+                scope.requestFrame()
+            }
+        }
+    private val windowActivity = scope
+        .observeWindowActivity { value ->
+            if (!closed && (!value.focused || !value.visible || value.occluded)) cancelInteraction()
+        }
+
+    init {
+        commands()
+    }
+
+    internal fun available(): Boolean = !closed &&
+        scope.isMounted &&
+        !area.isClosed &&
+        options.enabled &&
+        area.scope.isInputAllowed
+
+    internal fun current(): PresentedSelection<P>? = frames.current(target.contentRevision)
+
+    private fun checkOpen() {
+        checkUiThread(thread)
+        if (closed || area.isClosed) throw IllegalStateException(Some("text selection is closed"))
+    }
+
+    private fun commands() {
+        if (closed || area.isClosed) return
+        val enabled = available()
+        val hasSelection = when (target.ordered()) {
+            case Some(_) -> true
+            case None -> false
+        }
+        val hasContent = when (target.fullRange()) {
+            case Some(val range) -> target.compare(range.start, range.end) != 0
+            case None -> false
+        }
+        val value = TextCommandAvailability(
+            copy = enabled && target.canCopy && hasSelection,
+            selectAll = enabled && hasContent
+        )
+        installedCommands = Some(value)
+        area.scope.textCommandAvailability = installedCommands
+        menu.refresh()
+    }
+
+    internal fun publishPrimary() {
+        if (!closed && !primaryRead.start()) primary.close()
+    }
+
+    private fun invalidateReads() {
+        explicitRead.close()
+        primaryRead.close()
+        primary.close()
+    }
+
+    /** Call after external changes to endpoints, permissions or document identity. */
+    public fun refresh() {
+        checkOpen()
+        invalidateReads()
+        if (revision != target.contentRevision) {
+            revision = target.contentRevision
+            cancelInteraction()
+            frames.close()
+        }
+        preferredX = None
+        commands()
+        if (!(drag?.claimed ?: false)) publishPrimary()
+        scope.requestFrame()
+    }
+
+    /** Replaces the selection through the target, including reversed and collapsed ranges. */
+    public fun setSelection(value: TextSelection<P>?): Boolean {
+        checkOpen()
+        cancelInteraction()
+        return applySelection(value, true)
+    }
+
+    internal fun applySelection(value: TextSelection<P>?, publish: Boolean): Boolean {
+        if (closed || !target.setSelection(value) || closed) return false
+        preferredX = None
+        invalidateReads()
+        commands()
+        if (publish) publishPrimary()
+        scope.requestFrame()
+        return true
+    }
+
+    /** Returns false for unsupported commands so that parent handlers may process them. */
+    public fun execute(command: TextEditCommand): Boolean {
+        checkOpen()
+        if (!available()) return false
+        when (command) {
+            case Copy -> return explicitRead.start()
+
+            case SelectAll -> {
+                val range = target.fullRange() ?: return false
+                area.requestFocus()
+                setSelection(Some(TextSelection(range.start, range.end)))
+                return true
+            }
+
+            case Move(val movement, val extend) -> {
+                val frame = current() ?: return false
+                val before = target.selection ?: return false
+                val navigator = navigation ?: return false
+                val result = navigator.move(before, movement, extend, preferredX, frame.viewport) ?:
+                    return false
+                setSelection(Some(result.selection))
+                if (closed) return true
+                preferredX = result.preferredX
+                val latest = current() ?: return true
+                val caret = latest.frame.caret(result.selection.cursor) ?: return true
+                when (options.reveal) {
+                    case Some(val reveal) -> reveal(caret)
+                    case None -> focus.reveal(caret)
+                }
+                return true
+            }
+
+            else -> return false
+        }
+    }
+
+    /** Transfers an independent frame reference, even when drawing fails or submission is discarded. */
+    public fun present(context: SceneContext, viewport: Rect, frame: TextSelectionFrame<P>) {
+        val value = PresentedSelection(frame, viewport)
+        frames.stage(value)
+        try {
+            checkOpen()
+            context.checkOwner(focus.node)
+            checkScrollRect(viewport)
+            if (frame.contentRevision != target.contentRevision) {
+                frames.finish(value, FrameSubmission.Discarded, target.contentRevision)
+                return
+            }
+            val active = area.scope.activity.hasFocus && scope.nativeWindow.isFocused
+            val color = if (active) options.selectionColor else options.inactiveSelectionColor
+            val selected = target.selection
+            context
+                .withState { scene ->
+                    scene.clipRect(viewport)
+                    when (target.ordered()) {
+                        case Some(val range) -> {
+                            val quads = frame.quads(range, viewport)
+                            scene
+                                .draw { paint ->
+                                    for (quad in quads) {
+                                        path { addQuad(quad) }
+                                            .use { outline ->
+                                                paint.canvas.drawPath(outline, Paint(color))
+                                            }
+                                    }
+                                }
+                        }
+
+                        case None -> {}
+                    }
+                    when (selected) {
+                        case Some(val endpoints) ->
+                            handles
+                                .scene(
+                                    scene, viewport, endpoints,
+                                    frame.caret(endpoints.anchor), frame.caret(endpoints.cursor),
+                                    Color(color.red, color.green, color.blue, 1.0)
+                                )
+                        case None -> {}
+                    }
+                }
+            context
+                .onFrameComplete { completion ->
+                    if (!closed &&
+                        frames.finish(value, completion.submission, target.contentRevision)
+                    ) {
+                        handles.accepted()
+                        resumeSelectionDrag(this)
+                    }
+                }
+        } catch (error: Throwable) {
+            frames.finish(value, FrameSubmission.Discarded, revision)
+            throw error
+        }
+    }
+
+    /** Reconfigures interaction while preserving the target's selection. */
+    public fun update(options: TextSelectionOptions) {
+        checkOpen()
+        cancelInteraction()
+        this.options = options
+        val touch = options.touch
+        press
+            .update(
+                options.enabled && touch.enabled, touch.threshold, touch.longPressDelay,
+                touch.multiTap, touch.multiTapInterval
+            )
+        handles.update(options.enabled, touch)
+        refresh()
+    }
+
+    /** Cancels contact and pointer ownership without clearing the selection. */
+    public fun cancelInteraction() {
+        checkUiThread(thread)
+        if (closed) return
+        stopSelectionDrag(this, false)
+        press.cancel()
+        handles.hide()
+        menu.cancel()
+    }
+
+    public override fun close() {
+        checkUiThread(thread)
+        if (closed) return
+        closed = true
+        var failure = cleanupUi(None) { stopSelectionDrag(this, false) }
+        failure = cleanupUi(failure) { invalidateReads() }
+        failure = cleanupUi(failure) { frames.close() }
+        failure = cleanupUi(failure) { menu.close() }
+        failure = cleanupUi(failure) { press.close() }
+        failure = cleanupUi(failure) { handles.close() }
+        failure = cleanupUi(failure) { events.close() }
+        failure = cleanupUi(failure) { defaults.close() }
+        failure = cleanupUi(failure) { finished.close() }
+        failure = cleanupUi(failure) { activity.close() }
+        failure = cleanupUi(failure) { windowActivity.close() }
+        if (!area.isClosed && area.scope.textCommandAvailability == installedCommands)
+            area.scope.textCommandAvailability = previousCommands
+        throwUi(failure)
+    }
+}
