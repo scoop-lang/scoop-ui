@@ -96,7 +96,7 @@ fun drawAnimation(canvas: Canvas, clip: FrameSequence, elapsed: Duration, bounds
 
 ### GIF 解码
 
-固定 Skia 已经通过 Wuffs 提供 GIF codec。构建时按该 Skia 的 DEPS 引入 `wuffs-mirror-release-c` 的 `e3f919ccfe3ef542cfc983a82146070258fb57f8`，接入现有 Skia vendor、许可和 GUI 目标准备流程。静图入口按现有 PNG／JPEG 合同选择 codec，GIF 入口显式选择 GIF decoder。[Skia 构建说明](https://github.com/scoop-lang/scoop/blob/main/scripts/README.md#开发-sysroot) · [Skia 固定依赖](https://github.com/google/skia/blob/f326a1e25fc736704063922b9ce76b527b1c5efe/DEPS) · [GIF 构建开关](https://github.com/google/skia/blob/f326a1e25fc736704063922b9ce76b527b1c5efe/BUILD.gn)
+固定 Skia 已经通过 Wuffs 提供 GIF codec。构建时按该 Skia 的 DEPS 引入 `wuffs-mirror-release-c` 的 `e3f919ccfe3ef542cfc983a82146070258fb57f8`，接入现有 Skia vendor、许可和 GUI 目标准备流程。静图入口接受 PNG、JPEG 和静态 WebP，GIF 入口显式选择 GIF decoder。[Skia 构建说明](https://github.com/scoop-lang/scoop/blob/main/scripts/README.md#开发-sysroot) · [Skia 固定依赖](https://github.com/google/skia/blob/f326a1e25fc736704063922b9ce76b527b1c5efe/DEPS) · [GIF 构建开关](https://github.com/google/skia/blob/f326a1e25fc736704063922b9ce76b527b1c5efe/BUILD.gn)
 
 解码输出为 GIF 逻辑画布上的完整显示帧。让 SkCodec 处理局部矩形偏移、透明索引、前帧依赖和 disposal。按 Skia 的透明画布语义，RestoreBackground 清除相应区域，RestorePrevious 恢复绘制该帧之前的内容。只以 SkCodec 允许的依赖帧填充工作像素并传递 `fPriorFrame`。遇到 RestorePrevious 时，下一帧从被保留的先前画面继续。逐帧成功取得完整像素后写入页并保留元数据，图片格式错误、codec 报告截断或某一帧解码失败时释放本次结果，抛出 `GraphicsException`。[GIF89a 图像与控制扩展](https://giflib.sourceforge.net/gifstandard/GIF89a.html) · [SkCodec 帧依赖与时长](https://github.com/google/skia/blob/f326a1e25fc736704063922b9ce76b527b1c5efe/include/codec/SkCodec.h) · [Skia 透明画布处置规则](https://github.com/google/skia/blob/f326a1e25fc736704063922b9ce76b527b1c5efe/include/codec/SkCodecAnimation.h)
 

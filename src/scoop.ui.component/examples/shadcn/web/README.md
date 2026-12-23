@@ -16,7 +16,7 @@ scoop build . --target wasm32-unknown-wasmgc --release \
   -o "$out/gallery.web"
 cp index.html "$out/"
 mkdir "$out/licenses"
-cp fonts/*-LICENSE.txt ../../../../../vendor/skia/*LICENSE* "$out/licenses/"
+cp fonts/*-LICENSE.txt ../../../../../vendor/skia/*{LICENSE,NOTICE}* "$out/licenses/"
 python3 -m http.server 8000 --bind 127.0.0.1 --directory "$out"
 ```
 

@@ -15,7 +15,7 @@ scoop build "$out/project" --release --target wasm32-unknown-wasmgc \
   --web-resource "$fonts/NotoSansCJK-VF-subset.otf.ttc" \
   -o "$out/site/editor.web"
 mkdir "$out/site/licenses"
-cp vendor/skia/*LICENSE* "$out/site/licenses/"
+cp vendor/skia/*{LICENSE,NOTICE}* "$out/site/licenses/"
 cp "$fonts/Roboto-LICENSE.txt" "$fonts/Noto-LICENSE.txt" "$out/site/licenses/"
 python3 -m http.server 8080 --bind 127.0.0.1 --directory "$out/site"
 ```

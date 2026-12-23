@@ -18,7 +18,7 @@ scoop pm package -p scoop:scoop.graphics --list
 
 ## WebAssembly GC
 
-使用 Emscripten 7.0.5 和支持 Wasm GC 与标准异常处理的浏览器。先看[离屏绘制](examples/wasm-graphics/README.md)和[可直接部署的编辑器](examples/wasm-editor/README.md)。浏览器应用通过一张 HTML 画布挂载。Skia 支持默认的 CPU 光栅化、WebGL 2 和[显式启用的 WebGPU](src/scoop.surface/README.md#选择-webgpu)。输入法和辅助功能使用与画布关联的 DOM 节点。字体需随应用部署。
+使用 Emscripten 7.0.5 和支持 Wasm GC、SIMD128 与标准异常处理的浏览器。先看[离屏绘制](examples/wasm-graphics/README.md)和[可直接部署的编辑器](examples/wasm-editor/README.md)。浏览器应用通过一张 HTML 画布挂载。Skia 支持默认的 CPU 光栅化、WebGL 2 和[显式启用的 WebGPU](src/scoop.surface/README.md#选择-webgpu)。输入法和辅助功能使用与画布关联的 DOM 节点。字体需随应用部署。
 
 [完整 Gallery](src/scoop.ui.component/examples/shadcn/web/README.md) 与桌面和移动端共用页面。它显式请求 `renderer: "auto"`，显示实际后端，也可另起画布在 CPU 上重启。[直接绘制示例](examples/wasm-webgl) 展示了如何用 Ganesh 绘制、提交和丢弃一帧。需要具备异步实例化和 WebGL 2 链接支持的配套工具链。
 
@@ -26,7 +26,7 @@ scoop pm package -p scoop:scoop.graphics --list
 
 ## Skia 与图标
 
-Skia 的[构建脚本](scripts/README.md)、[源码归档、补丁和第三方许可](vendor/skia/README.md)都在本仓库。单独检出 `scoop-ui` 即可准备 Skia 静态库及头文件。
+[scoop-ui-support](https://github.com/scoop-lang/scoop-ui-support) 统一构建 Skia、HarfBuzz 和配套依赖。本仓库维护 [SDK 版本锁](scripts/ui-support.toml) 和[分发许可](vendor/skia/README.md)。按[准备说明](scripts/README.md)可直接安装对应平台的预编译库和头文件。
 
 图形规范包括 [GPU](docs/specs/SCOOP-GRAPHICS-GPU-SPEC.md)、[图形效果](docs/specs/SCOOP-GRAPHICS-EFFECTS-SPEC.md)、[文字](docs/specs/SCOOP-GRAPHICS-TEXT-SPEC.md) 和 [SVG](docs/specs/SCOOP-GRAPHICS-SVG-SPEC.md)。窗口呈现与帧生命周期见 [Surface](docs/specs/SCOOP-SURFACE-SPEC.md) 和 [原生窗口区域](docs/specs/SCOOP-SURFACE-FRAME-SPEC.md)。
 
@@ -47,8 +47,8 @@ git push origin refs/tags/scoop/scoop.icons.lucide/v0.1.2
 
 标签触发的 Release 会查询同一提交在 `main` 上由 push 触发的 CI。已有成功记录时直接复用，未找到或查询失败时运行完整 CI。同一提交发布多个包时，可以等 `main` 的 CI 通过后再分别推送标签。
 
-每个标签单独核对清单，按需从该提交的 vendor 源码构建各目标的原生输入，用 Scoop PM 生成源码包、目标包和索引。工作区引用的本地测试辅助 Cone 也可用自己的坐标发版。先发布新依赖，再发布引用它的库。目标范围优先取清单的 `supported-targets`，旧库未声明时沿用 registry 记录的范围。Actions 中手动运行 **Release** 并输入同样格式的坐标，即可从所选 Git ref 生成可下载的 `registry-candidate` 预演产物。
+每个标签单独核对清单，按需校验并安装各目标的原生输入，用 Scoop PM 生成源码包、目标包和索引。工作区引用的本地测试辅助 Cone 也可用自己的坐标发版。先发布新依赖，再发布引用它的库。目标范围优先取清单的 `supported-targets`，旧库未声明时沿用 registry 记录的范围。Actions 中手动运行 **Release** 并输入同样格式的坐标，即可从所选 Git ref 生成可下载的 `registry-candidate` 预演产物。
 
 在仓库 **Settings → Secrets and variables → Actions** 配置两个 secrets `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`，以及两个 variables `R2_ENDPOINT_URL`（R2 S3 API endpoint）和 `R2_BUCKET_NAME`（`registry`）。标签发布先写入 `archives/` 下的归档和 `metadata/<group>/<name>/<version>.json` 版本详情，再条件更新单包索引和 `packages.json` 搜索目录。上传中断可从 Actions 重跑失败作业。上传时若该版本已存在且元数据与归档相同，会跳过归档和单包索引的写入，保留撤回状态并重新同步目录。内容冲突时发布失败，不能覆盖已有版本。
 
-CI 和 Release 每次运行都从[官网发行索引](https://release.scoop-lang.org/latest.toml)读取一次最新版本。各平台检查、打包和发布共用这一版 Scoop，Skia 使用本次发布的 UI 提交中的脚本、源码和补丁，Wasm 同时启用 WebGL 2 与 WebGPU。目标清单、GTK 和托盘开发头、MinGW 工具准备及 registry 写入工具仍取自对应的 Scoop 版本标签。打包流程沿用固定版本的 scoop-base-cones 发布工具。发布任务保留手动部署的 `index.html`，页面按目录读取各包的版本和构建目标。
+CI 和 Release 每次运行都从[官网发行索引](https://release.scoop-lang.org/latest.toml)读取一次最新版本。各平台检查、打包和发布共用这一版 Scoop，Skia 使用本次发布的 UI 提交中锁定的预编译 SDK，准备各平台 SDK 的作业在 Linux 上运行。Wasm 同时启用 WebGL 2 与 WebGPU。目标清单、GTK 和托盘开发头及 registry 写入工具仍取自对应的 Scoop 版本标签。打包流程沿用固定版本的 scoop-base-cones 发布工具。发布任务保留手动部署的 `index.html`，页面按目录读取各包的版本和构建目标。

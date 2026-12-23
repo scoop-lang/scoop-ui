@@ -118,7 +118,7 @@ OffscreenSurface.snapshot 返回不可变合成 Image；GPU 路径保留 GPU 图
 
 `Image.region` 借用整幅图片或整数源矩形。用 `ImageAtlas.fromImage` 从精灵表导入区域，或用 `Canvas.buildImageAtlas` 把区域、自绘内容打包到兼容的不可变页面。区域的线性采样隔离相邻内容。图集保活源页，关闭后使其借出的区域失效。批量 `drawSprites` 保留输入次序和每项的仿射变换、透明度，详见[图集设计 §1～2](../graphics/atlas/DESIGN.md)。
 
-`FrameSequence.of` 独立保活各帧页面。每帧时长为正，有限播放次数包括首轮，缺省播放一次，None 无限循环。`sample` 以精确 Duration 和左闭右开区间确定当前帧与下一边界，播完保留末帧。短 GIF 由 `FrameSequence.decodeGif` 生成完整显示帧，大图可通过 `GifDecoder` 按需解码。GIF 缺省或零延时取 100 毫秒，所有正延时原样保留，局部更新和处置按逻辑画布合成。静图 Image.decode 的 PNG／JPEG 合同保持独立。资源寿命和失败语义见[图集设计 §3](../graphics/atlas/DESIGN.md#3-帧序列和-gif)。
+`FrameSequence.of` 独立保活各帧页面。每帧时长为正，有限播放次数包括首轮，缺省播放一次，None 无限循环。`sample` 以精确 Duration 和左闭右开区间确定当前帧与下一边界，播完保留末帧。短 GIF 由 `FrameSequence.decodeGif` 生成完整显示帧，大图可通过 `GifDecoder` 按需解码。GIF 缺省或零延时取 100 毫秒，所有正延时原样保留，局部更新和处置按逻辑画布合成。静图 Image.decode 接收 PNG、JPEG 和静态 WebP，拒绝动画 WebP 和不完整像素。CPU 图片可导出 PNG、JPEG 及无损或有损 WebP。资源寿命和失败语义见[图集设计 §3](../graphics/atlas/DESIGN.md#3-帧序列和-gif)。
 
 ## 3. 字体与文本布局
 
@@ -404,7 +404,7 @@ macOS 的 `scoop.surface.configureFpsReportingFromEnvironment()` 显式读取进
 
 两个 macOS 架构的目标库均以 15.0 为最低部署版本，可以直接使用 macOS 14 引入的 CAMetalDisplayLink。[Skia 构建参数](../../scripts/README.md)
 
-Skia 与其 HarfBuzz／ICU 等依赖固定配套输入，由仓库内的 [Skia 构建脚本](../../scripts/build_skia.py) 显式准备为目标原生资源；普通应用使用预编译 Cone 和声明的链接依赖，不自动联网、下载或构建依赖。静态 SVG 由独立的 [scoop.graphics.svg](SCOOP-GRAPHICS-SVG-SPEC.md) 经 withSkiaCanvas 绘制，随 Skia 增加 SVG／skresources／Expat，不进入 Surface 的窗口职责。库行为测试归所属 Cone；实际 Metal 呈现、IME、拖动、混合 DPI 与主循环收尾另行验证并记录，不能用离屏测试代替。
+Skia 与其 HarfBuzz／ICU 等依赖固定配套输入，由 [SDK 安装脚本](../../scripts/build_skia.py) 校验预编译归档并安装为目标原生资源；普通应用使用预编译 Cone 和声明的链接依赖，不自动联网、下载或构建依赖。静态 SVG 由独立的 [scoop.graphics.svg](SCOOP-GRAPHICS-SVG-SPEC.md) 经 withSkiaCanvas 绘制，随 Skia 增加 SVG／skresources／Expat，不进入 Surface 的窗口职责。库行为测试归所属 Cone；实际 Metal 呈现、IME、拖动、混合 DPI 与主循环收尾另行验证并记录，不能用离屏测试代替。
 
 ## 9. Windows 实现与交付
 
@@ -435,6 +435,6 @@ Vulkan 路径在同一 RendererHost 共享实例、设备和图形队列。初�
 
 Skia 绘制在 owner 业务事件边界执行。GtkGLArea 使用 auto-render=false，render signal 交付帧机会。GtkPicture 通过 frame-clock tick 提供帧机会。两条路径仅在有 demand 时注册 tick，回调不递归执行业务 handler。无 demand 时不保留持续 tick；未映射、等待实际内容分配、零尺寸或尚未得到帧机会时返回 Deferred，dirty 保留到下次机会。大小或 generation 变化令旧帧 Discarded，确定的图形设备或 GTK 错误报告 GraphicsException。
 
-[Skia 构建脚本](../../scripts/build_skia.py) 使用本仓库的 [固定源码和补丁](../../vendor/skia/README.md)，启用 GLES／EGL、Vulkan、Fontconfig／FreeType，继续复用共享 HarfBuzz／ICU／图像解码资源。普通应用只消费预编译 `.slib`、头文件和声明的 native 依赖。验收分别覆盖 Wayland 与 X11 的实际的 GLES 与 Vulkan 绘制、resize、隐藏重显、多窗口、帧需求撤销、异常及资源关闭；离屏测试不能替代实际呈现。验证记录须区分真实显示服务器、软件 GPU、合成输入及实际硬件输入。
+[scoop-ui-support](https://github.com/scoop-lang/scoop-ui-support) 使用固定源码和补丁构建 SDK，启用 GLES／EGL、Vulkan、Fontconfig／FreeType，继续复用共享 HarfBuzz／ICU／图像解码资源。普通应用只消费预编译 `.slib`、头文件和声明的 native 依赖。验收分别覆盖 Wayland 与 X11 的实际的 GLES 与 Vulkan 绘制、resize、隐藏重显、多窗口、帧需求撤销、异常及资源关闭；离屏测试不能替代实际呈现。验证记录须区分真实显示服务器、软件 GPU、合成输入及实际硬件输入。
 
 Linux 的 Primary 快捷键使用 Control；macOS 使用 Command。两者沿同一 capture／target／bubble／default 路由，平台修饰键归一之后仍检查重复组合、编辑器让行和 preventDefault。SurfaceHost 可附着 PendingConfigure 窗口，首次配置前保留内容和 dirty；隐藏重显期间暂停 demand，新的配置到来后继续，不将等待配置当作关闭。

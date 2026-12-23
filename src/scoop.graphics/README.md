@@ -18,7 +18,7 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.graphics" = "0.1.7"
+"scoop:scoop.graphics" = "0.1.8"
 ```
 
 以下片段使用公开 API：
@@ -39,6 +39,12 @@ fun main() {
         }
 }
 ```
+
+## 图片读写
+
+`Image.decode` 接收完整的 PNG、JPEG、静态 WebP，按编码方向旋转，拒绝动画 WebP 和不完整的图像。GIF 动画继续使用 `GifDecoder` 或 `FrameSequence.decodeGif`。
+
+`Image.encodePng()` 和 `Image.encodeWebp()` 无损编码并保留透明度。`encodeWebp(quality)` 选择有损压缩。`encodeJpeg(quality = 90, background = Color.White)` 在不透明底色上合成。品质范围为 0 到 100。编码结果独立持有字节，关闭原图后仍可使用。编码只接受可直接读取的 CPU 图像。对 GPU 目标先按平台能力显式调用 `snapshot()`。
 
 ## 外部画布与离线录制
 
@@ -74,7 +80,7 @@ WebGL 2 使用 Ganesh。启用 WebGPU 的 Wasm 应用可以通过 `scoop.graphic
 
 ## 示例与参考
 
-- [从源码构建 Skia](../../scripts/README.md)
+- [安装预编译 Skia](../../scripts/README.md)
 - [绘图与几何合同](../../docs/specs/SCOOP-SURFACE-SPEC.md)
 - [GPU 规范](../../docs/specs/SCOOP-GRAPHICS-GPU-SPEC.md)
 - [图形效果规范](../../docs/specs/SCOOP-GRAPHICS-EFFECTS-SPEC.md)

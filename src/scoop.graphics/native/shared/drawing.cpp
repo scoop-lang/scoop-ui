@@ -1,14 +1,25 @@
 #include "graphics.h"
 #include "include/codec/SkCodec.h"
+#include "include/codec/SkEncodedImageFormat.h"
 #include "include/codec/SkJpegDecoder.h"
 #include "include/codec/SkPixmapUtils.h"
 #include "include/codec/SkPngDecoder.h"
+#include "include/codec/SkWebpDecoder.h"
+#include "include/core/SkData.h"
 #include "include/core/SkBitmap.h"
 #include "include/core/SkPixmap.h"
 #include "include/effects/SkGradient.h"
+#include "include/encode/SkJpegEncoder.h"
+#include "include/encode/SkPngEncoder.h"
+#include "include/encode/SkWebpEncoder.h"
 #include "include/gpu/ganesh/SkSurfaceGanesh.h"
 #include <algorithm>
 #include <cstring>
+
+struct SGEncodedImage : SGObject {
+  sk_sp<SkData> data;
+  explicit SGEncodedImage(sk_sp<SkData> bytes) : data(std::move(bytes)) {}
+};
 
 extern "C" {
 SGPaint *scoop_graphics_paint_create(SGColor color, int32_t style, double width,
@@ -178,10 +189,12 @@ SGImage *scoop_graphics_image_rgba(int32_t width, int32_t height,
 SGImage *scoop_graphics_image_decode(const uint8_t *bytes, int64_t count) {
   try {
     const SkCodecs::Decoder decoders[] = {SkPngDecoder::Decoder(),
-                                          SkJpegDecoder::Decoder()};
+                                          SkJpegDecoder::Decoder(),
+                                          SkWebpDecoder::Decoder()};
     auto codec = SkCodec::MakeFromData(
         SkData::MakeWithCopy(bytes, (size_t)count), decoders);
-    if (!codec)
+    if (!codec || (codec->getEncodedFormat() == SkEncodedImageFormat::kWEBP &&
+                   codec->isAnimated() != SkCodec::IsAnimated::kNo))
       return nullptr;
     auto info = codec->getInfo();
     if (info.alphaType() == kUnpremul_SkAlphaType)
@@ -209,6 +222,64 @@ SGImage *scoop_graphics_image_decode(const uint8_t *bytes, int64_t count) {
   } catch (...) {
     return nullptr;
   }
+}
+// Encoding is CPU-only. GPU targets expose synchronization through snapshot().
+SGEncodedImage *scoop_graphics_image_encode(SGImage *source, int32_t format,
+                                            int32_t quality, SGColor background) {
+  try {
+    SkPixmap pixels;
+    if (source->context || !source->image->peekPixels(&pixels))
+      return nullptr;
+    sk_sp<SkData> data;
+    switch (format) {
+    case 0:
+      data = SkPngEncoder::Encode(pixels, {});
+      break;
+    case 1: {
+      SkJpegEncoder::Options options;
+      options.fQuality = quality;
+      if (pixels.isOpaque()) {
+        data = SkJpegEncoder::Encode(pixels, options);
+      } else {
+        SkBitmap flattened;
+        if (!flattened.tryAllocPixels(sg_info(pixels.width(), pixels.height(),
+                                             kOpaque_SkAlphaType)))
+          return nullptr;
+        SkCanvas canvas(flattened);
+        canvas.clear(sg_color(background));
+        canvas.drawImage(source->image, 0, 0);
+        data = SkJpegEncoder::Encode(flattened.pixmap(), options);
+      }
+      break;
+    }
+    case 2: {
+      SkWebpEncoder::Options options;
+      if (quality < 0)
+        options.fCompression = SkWebpEncoder::Compression::kLossless;
+      else
+        options.fQuality = static_cast<float>(quality);
+      data = SkWebpEncoder::Encode(pixels, options);
+      break;
+    }
+    default:
+      return nullptr;
+    }
+    if (!data || !data->size() || uint64_t(data->size()) > INT64_MAX)
+      return nullptr;
+    return new SGEncodedImage(std::move(data));
+  } catch (...) {
+    return nullptr;
+  }
+}
+int64_t scoop_graphics_encoded_size(SGEncodedImage *image) {
+  return static_cast<int64_t>(image->data->size());
+}
+int32_t scoop_graphics_encoded_copy(SGEncodedImage *image, uint8_t *dest,
+                                    int64_t size) {
+  if (!dest || size != scoop_graphics_encoded_size(image))
+    return 0;
+  std::memcpy(dest, image->data->data(), image->data->size());
+  return 1;
 }
 int32_t scoop_graphics_image_dimension(SGImage *image, bool height) {
   return height ? image->image->height() : image->image->width();

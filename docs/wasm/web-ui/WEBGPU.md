@@ -19,11 +19,11 @@
 
 ## 构建与运行
 
-本地准备系统库和公共头后，激活 Emscripten 7.0.5，从本仓库根目录构建。Skia 的常规构建参数保持不变。要同时编入 Graphite，在准备 Skia 时加 `--webgpu`。此选项仅用于 Wasm GC。SDK 首次使用时会取得 [Emdawnwebgpu port](https://emscripten.org/docs/porting/multimedia_and_graphics/WebGPU-support.html)。
+本地准备系统库和公共头后，激活 Emscripten 7.0.5，从本仓库根目录构建。使用支持 Wasm SIMD128 的运行环境。要选用带 Graphite 的预编译 SDK，在准备 Skia 时加 `--webgpu`。此选项仅用于 Wasm GC。SDK 首次使用时会取得 [Emdawnwebgpu port](https://emscripten.org/docs/porting/multimedia_and_graphics/WebGPU-support.html)。
 
 ```sh
 target=wasm32-unknown-wasmgc
-python3 scripts/build_skia.py --target "$target" --webgpu --gn "$gn" \
+python3 scripts/build_skia.py --target "$target" --webgpu \
   --build-dir "$work/skia" --prefix "$SCOOP_SYSROOT/lib/$target"
 ```
 
