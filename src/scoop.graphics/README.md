@@ -46,7 +46,7 @@ fun main() {
 
 `recordDrawing(bounds) { canvas -> … }` 从单位变换开始，保留传入矩形的非零原点。独立录制只接收设备无关资源。需要继承设备时使用已有的 `Canvas.recordDrawing`。
 
-`scoop.graphics.native.withExternalSkiaCanvas(pointer, size)` 在当前线程借用同一版本 Skia 的活画布，继承变换和裁剪。调用者保持原生目标存活并负责结束页面。回调中不得越过借入的保存层级。离开回调后包装失效，原变换和裁剪恢复。外部画布及独立录制的 `canCreateSurface` 为假，不能创建离屏目标或读取背景。
+`scoop.graphics.native.withExternalSkiaCanvas(pointer, size)` 在当前线程借用同一版本 Skia 的活画布，继承变换和裁剪。宽高须为后端能表示的有限正数。调用者保持原生目标存活并负责结束页面。回调中不得越过借入的保存层级。离开回调后包装失效，原变换和裁剪恢复。外部画布及独立录制的 `canCreateSurface` 为假，不能创建离屏目标或读取背景。
 
 `Image.fromPixels` 复制自上而下的 sRGB RGBA8 或 BGRA8 行。通过 `PixelAlpha` 选择直通、预乘或忽略透明度。`rowBytes` 至少是宽度的四倍，最后一行可以省略填充。`Image.fromRgba` 保持精确长度检查。
 

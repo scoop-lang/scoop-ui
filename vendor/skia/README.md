@@ -20,7 +20,7 @@
 
 iOS 设备和模拟器分别使用 `iphoneos`、`iphonesimulator` SDK。两者的归档均为 arm64 单架构，`patches/ios-arm64.patch` 从上游 iOS arm64 选择中移除额外的 arm64e 切片。两个目标各自链接 SDK 的 zlib、Metal 和 CoreText。
 
-Windows 不依赖外置 `icudtl.dat`；将同一 ICU common 数据通过上游的 C++ 数据生成器编入静态库。`patches/windows-toolchain.patch` 区分 Windows OS 与 MSVC driver 的参数约定，使 Microsoft 和 LLVM-MinGW 分别使用自己的工具链／CRT，并选择内嵌 ICU 数据。补丁同时适配 mingw-w64 为 DirectWrite 重载使用的 `CreateFontFaceReference_`／`GetGlyphImageFormats_` 名称，调用对应的原 COM 接口；MSVC 专用 warning pragma 仅在 `_MSC_VER` 下启用。D3D12MemoryAllocator、SPIRV-Cross 及 zlib 按上述 DEPS 固定版本一并静态合并，不从应用程序当前目录查找数据或下载依赖。
+Windows 不依赖外置 `icudtl.dat`；将同一 ICU common 数据通过上游的 C++ 数据生成器编入静态库。`patches/windows-toolchain.patch` 区分 Windows OS 与 MSVC driver 的参数约定，使 Microsoft 和 LLVM-MinGW 分别使用自己的工具链／CRT，并选择内嵌 ICU 数据。补丁同时适配 mingw-w64 为 DirectWrite 重载使用的 `CreateFontFaceReference_`／`GetGlyphImageFormats_` 名称，调用对应的原 COM 接口；MSVC 专用 warning pragma 与内联语法仅在 `_MSC_VER` 下启用，MinGW 使用 Clang 的内联属性。D3D12MemoryAllocator、SPIRV-Cross 及 zlib 按上述 DEPS 固定版本一并静态合并，不从应用程序当前目录查找数据或下载依赖。
 
 各平台从本仓库运行 [Skia 构建脚本](../../scripts/README.md)。
 
