@@ -28,7 +28,7 @@ bool scoop_test_output_finish(Output *output) {
   auto bytes = output->stream.detachAsData();
   if (!bytes || bytes->size() < 5 || memcmp(bytes->data(), "%PDF-", 5))
     return false;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
   if (const auto *path = std::getenv("SCOOP_TEST_PDF")) {
     std::ofstream file(path, std::ios::binary);
     file.write(static_cast<const char *>(bytes->data()), bytes->size());
