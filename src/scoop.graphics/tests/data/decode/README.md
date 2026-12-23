@@ -14,3 +14,7 @@ value 6. Its compressed pixels are identical; expected output is the original
 2 × 2 image rotated clockwise.
 
 No external images or additional codec dependencies are used.
+
+`two-frames.webp` contains two solid 2 × 2 lossless WebP frames, red then blue,
+each lasting 100 ms. `short.webp` is a single lossless red frame with the last
+three bytes removed. Both fixtures were generated locally.

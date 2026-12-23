@@ -23,7 +23,7 @@
 | Apple TextKit attachment | attributed string 含附件，view provider 处理 view 接入 | 文本描述和 UI 实例分工；这不是 SwiftUI.Text 可以任意嵌入 View 的承诺 |
 | WPF InlineUIContainer | Run／Span 之间可以包含 Button 等 UIElement | 样式范围与原子行内对象采用不同布局语义 |
 
-Skia 固定版本 `f326a1e25fc736704063922b9ce76b527b1c5efe` 提供 addPlaceholder、PlaceholderStyle 及 getRectsForPlaceholders。接入按可见文本范围匹配逻辑对象，保留截断项和零尺寸项，已有 bidi、截断及图片的运行回归。实现时发现并通过[底层补丁](../../../vendor/skia/patches/text-baselines.patch)统一实际绘制基线和对象共同的 ideographic 参照；补丁及目标资源见 [vendor 说明](../../../vendor/skia/README.md)。实际 UI 控件组合已在后续批次完成 macOS 两架构验收。
+Skia 固定版本 `f326a1e25fc736704063922b9ce76b527b1c5efe` 提供 addPlaceholder、PlaceholderStyle 及 getRectsForPlaceholders。接入按可见文本范围匹配逻辑对象，保留截断项和零尺寸项，已有 bidi、截断及图片的运行回归。实现时发现并通过[底层补丁](https://github.com/scoop-lang/scoop-ui-support/blob/v0.1.0/vendor/skia/patches/text-baselines.patch)统一实际绘制基线和对象共同的 ideographic 参照；补丁及目标资源见 [vendor 说明](../../../vendor/skia/README.md)。实际 UI 控件组合已在后续批次完成 macOS 两架构验收。
 
 ## 3. 描述与排版结果
 

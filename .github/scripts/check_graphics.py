@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from build_ui_inputs import WORK, skia_options
+from build_ui_inputs import WORK
 
 
 def main():
@@ -28,22 +28,26 @@ def main():
             if flag.startswith("-I"):
                 shutil.copytree(flag[2:], native / "include/gtk", dirs_exist_ok=True)
 
-    prefix = WORK / "prefix"
-    if not (prefix / "libscoop_skia.a").is_file():
-        WORK.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [sys.executable, "scripts/build_skia.py", "--target", target,
-             "--build-dir", WORK / "skia", "--prefix", prefix, *skia_options(target)],
-            check=True,
-        )
-    shutil.copytree(prefix, native, dirs_exist_ok=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/build_skia.py",
+            "--target",
+            target,
+            "--build-dir",
+            WORK / "skia",
+            "--prefix",
+            native,
+        ],
+        check=True,
+    )
     manifest = Path("Cone.toml")
     original = manifest.read_bytes()
 
     def run(*args):
         subprocess.run([driver, *args, "--release", "--sysroot", sdk], check=True)
 
-    # Registry versions cannot supply the new paragraph symbols until graphics ships.
+    # Test the checked-out bindings against their pinned native SDK.
     try:
         with manifest.open("a") as workspace:
             workspace.write("\n[overrides]\n")
@@ -51,6 +55,7 @@ def main():
                 workspace.write(f'"scoop:scoop.{name}" = {{ path = "src/scoop.{name}" }}\n')
         run("check", "--workspace")
         run("test", "src/scoop.graphics", "--filter", "PortableDrawingTest")
+        run("test", "src/scoop.graphics", "--filter", "ImageDecodingTest")
         run("test", "src/scoop.graphics.text", "--filter", "LineOutputTest")
         output = temp / "text-output.pdf"
         output.unlink(missing_ok=True)
