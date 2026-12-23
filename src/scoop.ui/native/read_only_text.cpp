@@ -24,6 +24,8 @@ struct Snapshot {
   std::vector<int64_t> graphemes, words;
   std::vector<Line> lines;
   std::vector<Fragment> fragments;
+  // Running maximum handles multiple outlines and partly overlapping clusters.
+  std::vector<int64_t> prefix_end;
   std::vector<Caret> carets;
 };
 void retain(void *context) {
@@ -60,8 +62,10 @@ UITextCaret caret(void *context, int64_t byte, int32_t affinity, double) {
 }
 int32_t boxes(void *context, int64_t start, int64_t end, void *target,
               UITextBoxVisitor visitor) {
-  const auto &items = static_cast<Snapshot *>(context)->fragments;
-  for (const auto &item : items) {
+  const auto &v = *static_cast<Snapshot *>(context);
+  const auto first = std::upper_bound(v.prefix_end.begin(), v.prefix_end.end(), start);
+  for (size_t i = first - v.prefix_end.begin(); i < v.fragments.size(); ++i) {
+    const auto &item = v.fragments[i];
     if (item.range.start >= end)
       break;
     if (item.range.end <= start)
@@ -138,6 +142,11 @@ extern "C" UITextSource *scoop_ui_read_only_text(
       v->carets.assign(carets, carets + caret_count);
     std::stable_sort(v->fragments.begin(), v->fragments.end(),
         [](const Fragment &a, const Fragment &b) { return a.range.start < b.range.start; });
+    int64_t last = 0;
+    for (const auto &fragment : v->fragments) {
+      last = std::max(last, fragment.range.end);
+      v->prefix_end.push_back(last);
+    }
     std::vector<UITextLine> rows;
     for (const auto &line : v->lines)
       rows.push_back(line.range);
