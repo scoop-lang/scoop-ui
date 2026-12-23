@@ -1,0 +1,101 @@
+package scoop.ui.text
+
+/** A read can complete before the producer returns its cancellation handle. */
+private class SelectionRead {
+    var owner: Closeable? = None
+    var inlineResult: SelectionTextResult? = None
+}
+
+/** One independent cancellation slot per destination (clipboard or PRIMARY). */
+internal class SelectionReader<P>(
+    private val target: TextSelectionTarget<P>,
+    private val allowed: () -> Boolean,
+    private val publish: (String) -> Unit,
+    private val onError: (Throwable) -> Unit
+) : Closeable {
+    private var current: SelectionRead? = None
+
+    private fun release(owner: Closeable?) {
+        try {
+            owner?.close()
+        } catch (error: Throwable) {
+            onError(error)
+        }
+    }
+
+    public override fun close() {
+        val previous = current
+        current = None
+        release(previous?.owner ?: None)
+    }
+
+    private fun active(read: SelectionRead): Boolean = when (current) {
+        case Some(val pending) -> pending === read
+        case None -> false
+    }
+
+    fun start(): Boolean {
+        close()
+        if (!allowed() || !target.canCopy) return false
+        val selection = target.selection ?: return false
+        val range = target.ordered() ?: return false
+        val revision = target.contentRevision
+        val read = SelectionRead()
+        current = Some(read)
+        val owner = try {
+            target
+                .readText(range) { result ->
+                    if (!active(read)) return@readText
+                    when (read.owner) {
+                        case Some(_) -> finish(read, revision, selection, result)
+                        case None ->
+                            when (read.inlineResult) {
+                                case None -> read.inlineResult = Some(result)
+                                case Some(_) -> {}
+                            }
+                    }
+                }
+        } catch (error: Throwable) {
+            if (active(read)) current = None
+            onError(error)
+            return true
+        }
+        if (!active(read)) {
+            release(Some(owner))
+            return true
+        }
+        read.owner = Some(owner)
+        when (read.inlineResult) {
+            case Some(val result) -> finish(read, revision, selection, result)
+            case None -> {}
+        }
+        return true
+    }
+
+    private fun finish(
+        read: SelectionRead,
+        revision: Long,
+        selection: TextSelection<P>,
+        result: SelectionTextResult
+    ) {
+        current = None
+        try {
+            if (allowed() &&
+                target.canCopy &&
+                revision ==
+                target.contentRevision &&
+                target.matches(selection)
+            ) {
+                when (result) {
+                    case Ready(val text) -> publish(text)
+                    case Unavailable -> {}
+                    case Failed(val error) -> throw error
+                }
+            }
+        } catch (error: Throwable) {
+            onError(error)
+        } finally {
+            release(read.owner)
+        }
+    }
+}

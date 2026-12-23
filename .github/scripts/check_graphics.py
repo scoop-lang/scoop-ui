@@ -1,0 +1,69 @@
+"""Exercise the checkout against its own Skia, even before its Cones are published."""
+
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from build_ui_inputs import WORK, skia_options
+
+
+def main():
+    driver = os.environ["DRIVER"]
+    target = os.environ["TARGET"]
+    temp = Path(os.environ["RUNNER_TEMP"])
+    show = subprocess.check_output(["scoopup", "show"], text=True)
+    root = next(line[6:] for line in show.splitlines() if line.startswith("Root: "))
+    sdk = temp / "drawing-sdk"
+    shutil.copytree(root, sdk, dirs_exist_ok=True)
+    native = sdk / "lib" / target
+    # Copy the same GTK include layout that the release recipe stages on Linux.
+    if target.endswith("-linux-gnu"):
+        flags = subprocess.check_output(
+            ["pkg-config", "--cflags-only-I", "gtk4", "libadwaita-1"], text=True
+        )
+        for flag in shlex.split(flags):
+            if flag.startswith("-I"):
+                shutil.copytree(flag[2:], native / "include/gtk", dirs_exist_ok=True)
+
+    prefix = WORK / "prefix"
+    if not (prefix / "libscoop_skia.a").is_file():
+        WORK.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [sys.executable, "scripts/build_skia.py", "--target", target,
+             "--build-dir", WORK / "skia", "--prefix", prefix, *skia_options(target)],
+            check=True,
+        )
+    shutil.copytree(prefix, native, dirs_exist_ok=True)
+    manifest = Path("Cone.toml")
+    original = manifest.read_bytes()
+
+    def run(*args):
+        subprocess.run([driver, *args, "--release", "--sysroot", sdk], check=True)
+
+    # Registry versions cannot supply the new paragraph symbols until graphics ships.
+    try:
+        with manifest.open("a") as workspace:
+            workspace.write("\n[overrides]\n")
+            for name in ("graphics", "graphics.text", "window", "surface", "ui"):
+                workspace.write(f'"scoop:scoop.{name}" = {{ path = "src/scoop.{name}" }}\n')
+        run("check", "--workspace")
+        run("test", "src/scoop.graphics", "--filter", "PortableDrawingTest")
+        run("test", "src/scoop.graphics.text", "--filter", "LineOutputTest")
+        os.environ["SCOOP_TEST_PDF"] = str(temp / "text-output.pdf")
+        run("test", "src/scoop.graphics.text", "--test-cone", "output")
+        if target.endswith("-darwin"):
+            subprocess.run(
+                ["swift", ".github/scripts/check_text_output.swift", os.environ["SCOOP_TEST_PDF"]],
+                check=True,
+            )
+        run("test", "src/scoop.ui", "--filter", "SelectionLifetimeTest")
+        run("test", "src/scoop.ui", "--filter", "ReadOnlyGeometryTest")
+    finally:
+        manifest.write_bytes(original)
+
+
+if __name__ == "__main__":
+    main()

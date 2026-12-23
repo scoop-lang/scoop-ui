@@ -5,7 +5,7 @@ namespace {
 struct Recording final : SGObject {
   SGResourceContext context;
   sk_sp<SkSurface> surface;
-  SGDeviceInfo device;
+  SGDeviceInfo device = {};
   std::shared_ptr<SGRecording> recording = std::make_shared<SGRecording>();
   SkRect bounds;
 };
@@ -15,10 +15,12 @@ extern "C" {
 SGObject *scoop_graphics_recording_create(SGCanvas *source, SGRect bounds) {
   try {
     auto result = std::make_unique<Recording>();
-    result->surface = source->surface;
-    result->context = source->context;
-    result->device = source->device;
-    result->gl = source->gl;
+    if (source) {
+      result->surface = source->surface;
+      result->context = source->context;
+      result->device = source->device;
+      result->gl = source->gl;
+    }
     result->bounds = sg_rect(bounds);
     SkRTreeFactory factory;
     result->recording->recorder.beginRecording(result->bounds, &factory);

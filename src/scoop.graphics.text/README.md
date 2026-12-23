@@ -18,8 +18,8 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.graphics" = "0.1.0"
-"scoop:scoop.graphics.text" = "0.1.1"
+"scoop:scoop.graphics" = "0.1.7"
+"scoop:scoop.graphics.text" = "0.1.7"
 ```
 
 以下片段使用公开 API：
@@ -49,6 +49,19 @@ fun main() {
         }
 }
 ```
+
+## 复用已排版的行
+
+`layout.fitLines(first, maxHeight)` 返回完整行的半开范围。若 `endExclusive == first`，调用方应换页或处理超高行，避免原地重试。`layout.lineBounds(lines)` 在段落局部坐标中包含空行。
+
+```scoop
+val lines = layout.fitLines(0L, 460.0)
+canvas.drawTextLines(layout, lines, Point(24.0, 24.0), TextDrawMode.WithSource)
+```
+
+绘制只提交所选行，首行框顶部对齐目标 y，水平对齐保留。行内对象由上层以同一平移量绘制。整段绘制可选 `drawText(layout, TextDrawMode.WithSource)`。此模式将本次可见簇附给 Skia，映射失败时抛错。实际提取结果仍取决于输出后端与阅读器。
+
+`layout.glyphRuns(lines)` 返回按绘制顺序排列的独立快照。位置已包含基线、行偏移与塑形偏移。字体索引仅在当前布局内稳定。原文范围使用整段 UTF-8 字节，连字、组合字符和从右到左的文本不能按字形顺序拼接。省略号等合成文本独立标记。
 
 ## 使用约定
 

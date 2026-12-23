@@ -36,7 +36,7 @@ Skia 的[构建脚本](scripts/README.md)、[源码归档、补丁和第三方�
 
 ## CI 与 registry 发布
 
-PR 和 `main` 的 CI 在 Linux x86-64、macOS ARM64 和 Windows x64 检查当前平台的工作区源码，运行 Lucide 图标和终端组件测试。Linux ARM64 作业单独检查 `scoop.graphics`。Linux x86-64 作业还核对图标生成结果、打包所有工作区成员，并走一次 scoop.icons.lucide 的候选包流程。
+PR 和 `main` 的 CI 在 Linux x86-64、macOS ARM64 和 Windows x64 检查当前平台的工作区源码，使用本次提交构建的 Skia 链接图形、文字、UI 测试及双页文档示例，另运行 Lucide 图标和终端组件测试。macOS 用 PDFKit 核对每页文字、尺寸、图像和路径。Linux ARM64 作业单独检查 `scoop.graphics`。Linux x86-64 作业还核对图标生成结果、打包所有工作区成员，并走一次 scoop.icons.lucide 的候选包流程。
 
 每个 Cone 独立发版。先修改并合入对应 `Cone.toml` 的版本，再推送格式为 `<group>/<name>/v<version>` 的标签。下面以 `scoop.icons.lucide 0.1.2` 为例。
 

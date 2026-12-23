@@ -196,6 +196,7 @@ struct STTextLayout : STObject {
   std::shared_ptr<STTextData> data;
   sgt::ParagraphStyle style;
   std::vector<STTextLine> lines;
+  std::vector<SkFont> run_fonts;
   std::vector<size_t> line_ends;
   std::vector<STInlineBox> inlines;
   STLayoutInfo info;

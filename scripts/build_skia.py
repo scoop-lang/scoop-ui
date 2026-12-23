@@ -116,7 +116,9 @@ OPTIONS = {
     "skia_use_dawn": False,
     "skia_use_partition_alloc": False,
     "skia_use_perfetto": False,
-    "skia_enable_pdf": False,
+    "skia_enable_pdf": True,
+    "skia_use_zlib": True,
+    "skia_pdf_subset_harfbuzz": True,
     "skia_enable_svg": True,
     "skia_enable_skottie": False,
     "skia_use_expat": True,
@@ -165,6 +167,7 @@ def prepare(args):
         *([vendor / "patches" / platform_patch] if platform_patch else []),
         vendor / "patches/python-command.patch",
         vendor / "patches/text-baselines.patch",
+        vendor / "patches/paragraph-lines.patch",
         vendor / "patches/graphics-pathops.patch",
     ]
     gn_targets = (

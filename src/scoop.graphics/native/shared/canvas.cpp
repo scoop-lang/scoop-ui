@@ -10,6 +10,17 @@ struct NativeCanvasBorrow final : SGObject {
 } // namespace
 
 extern "C" {
+SGCanvas *scoop_graphics_canvas_external(SkCanvas *canvas, double width,
+                                         double height) {
+  try {
+    return canvas ? new SGCanvas(canvas, SkRect::MakeWH(width, height)) : nullptr;
+  } catch (...) {
+    return nullptr;
+  }
+}
+bool scoop_graphics_canvas_has_surface(SGCanvas *value) {
+  return value->surface != nullptr;
+}
 SGCanvas *scoop_graphics_canvas_scope(SGCanvas *value) {
   try {
     return new SGCanvas(*value);

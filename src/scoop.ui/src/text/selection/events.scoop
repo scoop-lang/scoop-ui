@@ -1,0 +1,343 @@
+package scoop.ui.text
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.window.*
+
+internal class SelectionDrag<P>(
+    val origin: Point,
+    val revision: Long,
+    val unit: SelectionUnit,
+    val initial: SelectionRange<P>,
+    val anchor: P,
+    var claimed: Boolean = false,
+    var retry: Point? = None
+)
+
+private fun clickUnit(count: Int): SelectionUnit = when (editorClickUnit(count)) {
+    case Character -> SelectionUnit.Grapheme
+    case Word -> SelectionUnit.Word
+    case Line -> SelectionUnit.Line
+}
+
+internal fun <P> stopSelectionDrag(host: TextSelectionController<P>, publish: Boolean) {
+    val drag = host.drag ?: return
+    host.drag = None
+    if (drag.claimed && !host.area.isClosed) host.area.scope.cancelPointerClaim()
+    if (publish && drag.claimed && !host.closed) host.publishPrimary()
+}
+
+internal fun <P> selectionObserve(
+    host: TextSelectionController<P>,
+    context: RoutedEventContext,
+    event: InputEvent
+) {
+    if (host.closed) return
+    if (context.phase == RoutedPhase.Notification) {
+        when (event) {
+            case Pointer(InputPointerEvent.Cancelled(_, _)) -> stopSelectionDrag(host, false)
+
+            case FocusChanged(false) -> {
+                if (!host.area.scope.activity.hasFocus) host.cancelInteraction()
+            }
+
+            else -> {}
+        }
+        return
+    }
+    if (!host.available()) return
+    when (event) {
+        case Pointer(
+            InputPointerEvent.Button(val pointer, MouseButton.Left, ElementState.Pressed, val count)
+        ) -> {
+            val point = context.localPosition ?: return
+            val shift = pointer.state.modifiers.shift
+            val unit = if (shift) SelectionUnit.Grapheme else clickUnit(count)
+            val value = selectionAt(host, point, unit) ?: return
+            val anchor = if (shift) host.target.selection?.anchor ?: value.start else value.start
+            val position = pointer.state.logicalPosition
+            host.drag = Some(
+                SelectionDrag(
+                    Point(position.x, position.y),
+                    host.target.contentRevision,
+                    unit,
+                    value,
+                    anchor
+                )
+            )
+        }
+
+        case Pointer(InputPointerEvent.Button(_, MouseButton.Left, ElementState.Released, _)) -> {
+            // A press recognizer on this very same area also owns the pointer route.
+            // Suppress its default click only after selection actually won the drag.
+            if (host.drag?.claimed ?: false) context.consume()
+        }
+
+        case Pointer(InputPointerEvent.Moved(val pointer)) -> {
+            val drag = host.drag ?: return
+            if (drag.revision != host.target.contentRevision) {
+                stopSelectionDrag(host, false)
+                return
+            }
+            val position = pointer.state.logicalPosition
+            if (!drag.claimed) {
+                val x = position.x - drag.origin.x
+                val y = position.y - drag.origin.y
+                val threshold = host.options.dragThreshold
+                if (x * x + y * y < threshold * threshold) return
+                if (!host.area.scope.claimPointer()) {
+                    stopSelectionDrag(host, false)
+                    return
+                }
+                drag.claimed = true
+                host.area.requestFocus(FocusOrigin.Pointer)
+            }
+            if (host.closed) return
+            extendSelectionDrag(host, drag, Point(position.x, position.y))
+            context.consume()
+        }
+
+        else -> {}
+    }
+}
+
+private fun <P> selectionAt(
+    host: TextSelectionController<P>,
+    point: Point,
+    unit: SelectionUnit
+): SelectionRange<P>? {
+    val current = host.current() ?: return None
+    return when (current.frame.hitTest(point, false)) {
+        case Hit(val value) ->
+            if (unit == SelectionUnit.Grapheme)
+                Some(SelectionRange(value, value))
+            else
+                current.frame.rangeAt(value, unit)
+        case Miss -> None
+
+        case Pending -> {
+            host.options.onGeometryNeeded(point)
+            None
+        }
+    }
+}
+
+internal fun <P> resumeSelectionDrag(host: TextSelectionController<P>) {
+    val drag = host.drag ?: return
+    val point = drag.retry ?: return
+    if (!drag.claimed || drag.revision != host.target.contentRevision) {
+        stopSelectionDrag(host, false)
+        return
+    }
+    extendSelectionDrag(host, drag, point)
+}
+
+private fun <P> extendSelectionDrag(
+    host: TextSelectionController<P>,
+    drag: SelectionDrag<P>,
+    window: Point
+) {
+    val current = host.current() ?: return
+    val point = host.area.toLocal(window) ?: return
+    drag.retry = None
+    when (current.frame.hitTest(point, true)) {
+        case Miss -> {}
+
+        case Pending -> {
+            drag.retry = Some(window)
+            host.options.onGeometryNeeded(point)
+        }
+
+        case Hit(val position) -> {
+            val value = if (drag.unit == SelectionUnit.Grapheme)
+                TextSelection(drag.anchor, position)
+            else {
+                val range = current.frame.rangeAt(position, drag.unit) ?: return
+                host.target.extendRange(drag.initial, range)
+            }
+            host.applySelection(Some(value), false)
+        }
+    }
+    if (host.closed || drag.revision != host.target.contentRevision) return
+    val view = current.viewport
+    val dx = outside(point.x, view.x, view.width)
+    val dy = outside(point.y, view.y, view.height)
+    if (dx != 0.0 || dy != 0.0) {
+        val consumed = host.options.scrollBy(Point(dx, dy))
+        checkScrollPoint(consumed)
+        if (consumed.x != 0.0 || consumed.y != 0.0) drag.retry = Some(window)
+    }
+}
+
+private fun outside(value: Double, start: Double, size: Double): Double = if (value < start)
+    value - start
+else if (value > start + size) value - start - size else 0.0
+
+internal fun <P> selectionInput(
+    host: TextSelectionController<P>,
+    context: RoutedEventContext,
+    event: InputEvent
+) {
+    if (!host.available() || context.phase != RoutedPhase.Default) return
+    when (event) {
+        case Pointer(
+            InputPointerEvent.Button(val pointer, val button, ElementState.Pressed, _)
+        ) -> {
+            if (isContextMenuClick(button, pointer.state.modifiers)) {
+                if (selectionMenu(host, Some(pointer.state), context.localPosition))
+                    context.consume()
+                return
+            }
+            if (button != MouseButton.Left) return
+            val drag = host.drag ?: return
+            host.handles.hide()
+            host.area.requestFocus(FocusOrigin.Pointer)
+            if (!host.closed && drag.revision == host.target.contentRevision)
+                host.applySelection(Some(TextSelection(drag.anchor, drag.initial.end)), true)
+        }
+
+        case TextCommand(val command) -> if (host.execute(command)) context.consume()
+
+        case Keyboard(val key) -> {
+            if (!host.area.scope.activity.hasFocus ||
+                key.synthetic ||
+                key.state !=
+                ElementState.Pressed
+            )
+                return
+            if (textMenuKey(key) && selectionMenu(host, None, None)) {
+                context.consume()
+                return
+            }
+            for (command in key.textCommands) {
+                if (!host.available()) break
+                if (host.execute(command)) context.consume()
+            }
+        }
+
+        else -> {}
+    }
+}
+
+private fun <P> selectionMenu(
+    host: TextSelectionController<P>,
+    pointer: PointerState?,
+    local: Point?
+): Boolean {
+    val options = host.options.contextMenu
+    if (options.mode == TextContextMenuMode.Disabled || host.menu.pending) return false
+    val bounds = host.area.visibleBounds ?: return false
+    if (!host.area.requestFocus(FocusOrigin.Pointer) || !host.menu.eligible()) return false
+    val template = host
+        .scope
+        .application
+        .textContextMenuTemplate(options.mode == TextContextMenuMode.PreferSystem, options.labels)
+    val placement = when (pointer) {
+        case Some(val value) -> {
+            val point = local ?: return false
+            if (options.selection != TextContextMenuSelection.Preserve) {
+                val unit = if (textMenuSelectsWord(options, Some(template), false))
+                    SelectionUnit.Word
+                else
+                    SelectionUnit.Grapheme
+                when (selectionAt(host, point, unit)) {
+                    case Some(val range) -> {
+                        val selected = host.target.ordered()
+                        val inside = when (selected) {
+                            case None -> false
+                            case Some(val old) ->
+                                host.target.compare(range.start, old.start) >=
+                                    0 &&
+                                    host.target.compare(range.start, old.end) <
+                                    0
+                        }
+                        if (!inside)
+                            host.applySelection(Some(TextSelection(range.start, range.end)), true)
+                    }
+
+                    case None -> {}
+                }
+            }
+            PopupPlacement.Pointer(value.logicalPosition)
+        }
+
+        case None -> {
+            val current = host.current() ?: return false
+            val selected = host.target.selection ?: return false
+            val caret = current.frame.caret(selected.cursor) ?: return false
+            val rect = textMenuAnchor(host.area, caret, bounds) ?: return false
+            PopupPlacement
+                .Anchor(
+                    LogicalRect(
+                        LogicalPosition(rect.x, rect.y),
+                        LogicalSize(rect.width, rect.height)
+                    )
+                )
+        }
+    }
+    return host.menu.open(template, placement)
+}
+
+internal fun <P> selectionContactPress(host: TextSelectionController<P>): ContactPress {
+    val touch = host.options.touch
+    return ContactPress(
+        host.scope, host.area, host.options.enabled && touch.enabled, touch.threshold,
+        touch.longPressDelay, touch.multiTap, touch.multiTapInterval,
+        { host.available() && !host.menu.pending },
+        Some({ sample -> selectContact(host, sample, clickUnit(sample.count)) }),
+        { sample ->
+            if (selectContact(host, sample, SelectionUnit.Word)) {
+                selectionMenu(host, Some(sample.contact.pointer), Some(sample.position))
+                if (host.options.touch.hapticFeedback)
+                    host.scope.nativeWindow.requestHapticFeedback()
+            }
+        }
+    )
+}
+
+private fun <P> selectContact(
+    host: TextSelectionController<P>,
+    sample: ContactPressSample,
+    unit: SelectionUnit
+): Boolean {
+    val range = selectionAt(host, sample.position, unit) ?: return false
+    if (!host.area.requestFocus(FocusOrigin.Pointer) || host.closed) return false
+    host.applySelection(Some(TextSelection(range.start, range.end)), true)
+    host.handles.show()
+    return true
+}
+
+internal fun <P> selectionHandles(host: TextSelectionController<P>): TextSelectionHandles<P> =
+    TextSelectionHandles<P>(
+        host.scope, host.area, host.focus, host.options.enabled, host.options.touch,
+        {
+            host.available() &&
+                when (host.target.selection) {
+                    case None -> false
+                    case Some(_) -> true
+                }
+        },
+        { host.target.selection!! },
+        { value -> host.target.compare(value.anchor, value.cursor) == 0 },
+        { value -> host.target.matches(value) },
+        { position -> host.current()?.frame?.caret(position) ?: None },
+        { point ->
+            val current = host.current() ?: return@TextSelectionHandles None
+            when (current.frame.hitTest(point, true)) {
+                case Hit(val position) -> Some(position)
+
+                case Pending -> {
+                    host.options.onGeometryNeeded(point)
+                    None
+                }
+
+                case Miss -> None
+            }
+        },
+        { value -> host.applySelection(Some(value), true) },
+        {
+            host.press.cancel();
+            stopSelectionDrag(host, false)
+        }
+    )

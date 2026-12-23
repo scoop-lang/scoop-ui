@@ -22,6 +22,12 @@ SCRIPTS = ROOT / "scripts"
 
 
 class SkiaRecipeTests(unittest.TestCase):
+    def test_document_backend(self):
+        for option in ("skia_enable_pdf", "skia_use_zlib", "skia_pdf_subset_harfbuzz"):
+            self.assertTrue(build_skia.OPTIONS[option])
+        self.assertIn("include", build_skia.HEADERS)
+        self.assertIn("modules/skparagraph/include", build_skia.HEADERS)
+
     def test_targets_match_graphics_manifest(self):
         with (ROOT / "src/scoop.graphics/Cone.toml").open("rb") as f:
             targets = tomllib.load(f)["cone"]["supported-targets"]

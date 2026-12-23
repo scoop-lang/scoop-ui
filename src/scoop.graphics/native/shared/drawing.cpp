@@ -8,6 +8,7 @@
 #include "include/effects/SkGradient.h"
 #include "include/gpu/ganesh/SkSurfaceGanesh.h"
 #include <algorithm>
+#include <cstring>
 
 extern "C" {
 SGPaint *scoop_graphics_paint_create(SGColor color, int32_t style, double width,
@@ -129,6 +130,35 @@ SGImage *scoop_graphics_target_snapshot(SGTarget *target) {
       if (!scoop_graphics_target_submit(target, true))
         return nullptr;
     }
+    return result ? new SGImage(std::move(result)) : nullptr;
+  } catch (...) {
+    return nullptr;
+  }
+}
+SGImage *scoop_graphics_image_pixels(int32_t width, int32_t height,
+                                    const uint8_t *bytes, int64_t stride,
+                                    bool bgra, bool premul, bool opaque) {
+  try {
+    if (width < 1 || height < 1 || stride < int64_t(width) * 4 ||
+        uint64_t(stride) > SIZE_MAX || uint64_t(width) * 4 > SIZE_MAX ||
+        uint64_t(height - 1) > (SIZE_MAX - uint64_t(width) * 4) / uint64_t(stride))
+      return nullptr;
+    const auto alpha = opaque ? kOpaque_SkAlphaType
+                       : premul ? kPremul_SkAlphaType : kUnpremul_SkAlphaType;
+    auto info = sg_info(width, height, alpha).makeColorType(
+        bgra ? kBGRA_8888_SkColorType : kRGBA_8888_SkColorType);
+    SkBitmap copy;
+    if (!copy.tryAllocPixels(info))
+      return nullptr;
+    for (int y = 0; y < height; ++y) {
+      auto *row = static_cast<uint8_t *>(copy.getAddr(0, y));
+      std::memcpy(row, bytes + size_t(y) * size_t(stride), info.minRowBytes());
+      if (opaque)
+        for (size_t i = 3; i < info.minRowBytes(); i += 4)
+          row[i] = 255;
+    }
+    copy.setImmutable();
+    auto result = SkImages::RasterFromBitmap(copy);
     return result ? new SGImage(std::move(result)) : nullptr;
   } catch (...) {
     return nullptr;
