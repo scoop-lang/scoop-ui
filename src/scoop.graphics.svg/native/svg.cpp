@@ -1,3 +1,9 @@
+#if defined(__MINGW32__)
+// Skia uses __forceinline for SK_BUILD_FOR_WIN. MinGW provides it in the CRT
+// headers, so it must be available before the first Skia declaration.
+#include <_mingw.h>
+#endif
+
 #include "include/core/SkBBHFactory.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColor.h"
