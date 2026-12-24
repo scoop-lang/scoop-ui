@@ -1,0 +1,212 @@
+package scoop.printing.ui
+
+import scoop.graphics.Point
+
+import scoop.platform.time.MonotonicTimeSource
+import scoop.printing.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.window.WindowActivity
+
+internal fun dialogStatus(result: PrintSessionResult): String = when (result) {
+    case Submitted(_) -> "已提交到打印队列。"
+    case SystemCompleted -> "系统打印流程已完成。"
+    case Saved -> "已另存。"
+    case Previewed -> "已预览。"
+    case SettingsApplied -> "已应用设置。"
+    case HandedOff -> "已交给系统或浏览器处理。"
+    case Cancelled -> "已取消。"
+    case Indeterminate(val detail) -> detail + " 请先核查打印队列。"
+    case Failed(val error) -> error.message
+}
+
+private fun phaseLabel(progress: PrintProgress?): String = when (progress?.phase) {
+    case Some(PrintPhase.Checking) -> "正在检查设备"
+    case Some(PrintPhase.Creating) -> "正在创建任务"
+    case Some(PrintPhase.Sending) -> "正在发送文档"
+    case Some(PrintPhase.Finishing) -> "正在等待系统确认"
+    case Some(PrintPhase.CleaningUp) -> "正在清理任务"
+    else -> "等待提交"
+}
+
+private fun spoolerStatus(snapshot: PrintJobSnapshot): String = when (snapshot.state) {
+    case Pending -> "队列等待中"
+    case Held -> "队列已保留"
+    case Processing -> "正在处理"
+    case Stopped -> "已暂停"
+    case Completed -> "队列报告完成"
+    case Canceled -> "队列已撤销"
+    case Aborted -> "队列已中止"
+    case Unknown -> "队列状态未知"
+}
+
+internal fun recordStatus(state: PrintRecordState): String {
+    val result = state.result ?:
+        return if (state.localCancelRequested) "正在请求取消" else phaseLabel(state.progress)
+    when (result) {
+        case Cancelled -> return "已取消"
+
+        case Failed(val error) -> {
+            if (error.kind == PrintErrorKind.PlanChanged) {
+                val field = error.field ?: "设备或输出设置"
+                return f"${field}已变化。请刷新打印机，重新检查设置并确认。"
+            }
+            return error.message
+        }
+
+        case Indeterminate(val error, val job) -> {
+            val id = job?.id ?: ""
+            return f"${error.message} 结果不明，请先核查队列 ${id}。"
+        }
+
+        case Success(_) -> Unit
+    }
+    if (state.missing) return "找不到队列记录，无法确认结果。"
+    if (state.terminal) return spoolerStatus(state.snapshot!!)
+    if (state.cancelling) return "正在请求撤销"
+    when (state.cancelResult) {
+        case Some(PrintResult.Success(CancelDisposition.Requested)) -> return "已请求撤销，等待队列确认。"
+        case Some(PrintResult.Success(CancelDisposition.AlreadyTerminal)) -> return "任务已结束，请核查队列。"
+        case Some(PrintResult.Indeterminate(_, _)) -> return "撤销结果不明，请先核查队列。"
+        case Some(PrintResult.Failed(val error)) -> return error.message
+        else -> Unit
+    }
+    return when (state.snapshot) {
+        case Some(val snapshot) -> spoolerStatus(snapshot)
+        case None -> "已提交到打印队列"
+    }
+}
+
+/** Progress only describes the local operation. Queue status appears on explicit refresh. */
+public fun printProgress(record: PrintJobRecord): View {
+    val state = record.state
+    val id = when (state.receipt) {
+        case Some(val receipt) -> receipt.job?.id ?: ""
+        case None -> ""
+    }
+    val queue = record.printer.queue
+    val name = record.name
+    return column {
+        spacing = 6.0
+        alignment = CrossAlignment.Stretch
+        label(f"${name} · ${queue} ${id}")
+        label(recordStatus(state))
+        if (!hasPrintValue(state.result)) {
+            val sent = state.progress?.completed ?: 0L
+            val total = state.progress?.total ?: None
+            val ratio = if (total != None && total!! > 0L && sent >= 0L && sent <= total!!)
+                Some(sent.toDouble() / total!!.toDouble())
+            else
+                None
+            progress(ratio)
+        }
+        if (state.queryError != None && !state.missing) label(state.queryError!!.message)
+        when (state.snapshot?.reason ?: None) {
+            case Some(val reason) -> label(reason)
+            case None -> Unit
+        }
+        wrap {
+            spacing = 6.0
+            if (!hasPrintValue(state.result)) {
+                button("取消提交", { record.requestCancel() }) {
+                    enabled = !state.localCancelRequested
+                    variant = ButtonVariant.Outline
+                }
+            }
+            if (state.canRefresh || state.querying)
+                button("刷新状态", { record.refresh() }) {
+                    enabled = state.canRefresh
+                    variant = ButtonVariant.Outline
+                }
+            if (state.canCancelJob)
+                button("请求撤销", { record.cancelJob() }) { variant = ButtonVariant.Secondary }
+        }
+    }
+}
+
+private class JobsInput(val model: PrintJobsModel, val autoRefresh: Boolean)
+
+/** Auto refresh is opt-in and pauses with the window. Shared records serialize their queries. */
+public fun printJobs(model: PrintJobsModel, autoRefresh: Boolean = false): View = component(
+    JobsInput(model, autoRefresh),
+    { props, scope -> JobList(props, scope) }
+)
+
+private class JobList(private val props: Props<JobsInput>, scope: ComponentScope) :
+    Component(scope) {
+    private val timer = scope.createDeadline { tick() }
+    private var visible = isVisible(scope.nativeWindow.activity)
+    private var delay = 2L
+    private fun isVisible(activity: WindowActivity): Boolean = activity.visible &&
+        !activity.occluded
+
+    public override fun onMount() {
+        val _ = scope
+            .observeWindowActivity { activity ->
+                visible = isVisible(activity)
+                reschedule()
+            }
+        reschedule()
+    }
+
+    private fun reschedule() {
+        timer.cancel()
+        if (visible && props.value.autoRefresh) {
+            for (record in props.value.model.records)
+                if (record.state.canRefresh || record.state.querying) {
+                    timer.schedule(MonotonicTimeSource.now() + Duration.seconds(delay))
+                    return
+                }
+        }
+    }
+
+    private fun tick() {
+        if (!visible || !props.value.autoRefresh) return
+        var failed = false
+        for (record in props.value.model.records) {
+            if (record.state.canRefresh) {
+                if (record.state.queryError != None) failed = true
+                record.refresh()
+            }
+        }
+        delay = if (failed) (if (delay < 32L) delay * 2L else 32L) else 2L
+        reschedule()
+    }
+
+    public override fun render(): View {
+        val model = props.value.model
+        val entries = model.records
+        val content = column {
+            spacing = 12.0
+            alignment = CrossAlignment.Stretch
+            if (entries.size == 0L) label("暂无打印任务。")
+            for (record in entries)
+                add(printProgress(record))
+        }
+        return element(
+            this,
+            { current, mount -> JobListFrame(current, mount) },
+            [scrollArea(content)]
+        )
+    }
+
+    fun afterFrame() {
+        if (!timer.isScheduled || !props.value.autoRefresh) reschedule()
+    }
+}
+
+private class JobListFrame(private val owner: Props<JobList>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.children()
+        context.onFrameComplete { _ -> owner.value.afterFrame() }
+    }
+}

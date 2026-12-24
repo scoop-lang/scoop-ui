@@ -1,0 +1,156 @@
+package scoop.printing.ui
+
+import scoop.printing.*
+import scoop.window.*
+import scoop.window.native.*
+
+@Extern(name = "scoop_print_panel_begin")
+private fun beginPanel(
+    owner: Ptr<Unit>,
+    pdf: Ptr<Byte>,
+    size: Long,
+    title: Ptr<Byte>,
+    notify: FunPtr<(Ptr<Unit>, Int) -> Int>,
+    context: Ptr<Unit>
+): Ptr<Unit>?
+
+@Extern(name = "scoop_print_panel_cancel")
+private fun cancelPanel(pointer: Ptr<Unit>)
+
+@Extern(name = "scoop_print_panel_release")
+private fun releasePanel(pointer: Ptr<Unit>)
+
+internal fun systemDialogSupported(): Boolean = true
+
+/** Do not release a native callback from its own stack or from an ordinary UI notification. */
+private class DesktopPresentation(
+    private val document: PrintDocument,
+    private val title: String,
+    private val session: PrintSession
+) {
+    private var lease: NativePanelLease? = None
+    private var pointer: Ptr<Unit>? = None
+    private var registration: ForeignCallback<(Ptr<Unit>, Int) -> Int>? = None
+    private var retired = false
+    private var cancelled = false
+
+    fun attach(app: ActiveApplication, owner: Window) {
+        @Unsafe {
+            lease = Some(app.acquireNativePanel(owner) { session.requestCancel() })
+        }
+        session.cancel = Some { stop() }
+        if (!lease!!.postNative { present() }) stop()
+    }
+
+    private fun present() {
+        if (cancelled || retired) return
+        @Unsafe {
+            try {
+                val resource = lease!!
+                val callback = foreignCallback<(Ptr<Unit>, Int) -> Int>(
+                    { code: Int ->
+                        resource.postControl { end(code) }
+                        1
+                    },
+                    0,
+                    ForeignCallbackMode.Reusable
+                )
+                registration = Some(callback)
+                val owner = panelParent(resource.handle)
+                pointer = title
+                    .withCString { name ->
+                        @Unsafe {
+                            return@withCString document
+                                .bytes
+                                .withDataPointer { bytes, count ->
+                                    @Unsafe {
+                                        return@withDataPointer beginPanel(
+                                            owner,
+                                            bytes,
+                                            count,
+                                            name,
+                                            callback.function,
+                                            callback.context
+                                        )
+                                    }
+                                }
+                        }
+                    }
+            } catch (_: Throwable) {
+                end(0)
+                return
+            }
+        }
+        if (pointer == None) end(0)
+    }
+
+    private fun stop() {
+        if (retired || cancelled) return
+        cancelled = true
+        when (pointer) {
+            case Some(val native) ->
+                @Unsafe {
+                    cancelPanel(native)
+                }
+            case None -> end(4)
+        }
+    }
+
+    private fun end(code: Int) {
+        if (retired) return
+        retired = true
+        val outcome = when (code) {
+            case 1 -> PrintSessionResult.SystemCompleted
+            case 2 -> PrintSessionResult.Saved
+            case 3 -> PrintSessionResult.Previewed
+            case 4 -> PrintSessionResult.Cancelled
+            case 5 ->
+                PrintSessionResult.Indeterminate("Check the system print queue before retrying")
+            else -> panelFailure(PrintErrorKind.Backend, "system print panel failed")
+        }
+        try {
+            @Unsafe {
+                when (pointer) {
+                    case Some(val native) -> releasePanel(native)
+                    case None -> {}
+                }
+                pointer = None
+                when (registration) {
+                    case Some(val callback) -> releaseForeignCallback(callback)
+                    case None -> {}
+                }
+                registration = None
+            }
+        } finally {
+            try {
+                lease?.close()
+                lease = None
+            } finally {
+                session.finish(outcome)
+            }
+        }
+    }
+}
+
+internal fun startSystemDialog(
+    app: ActiveApplication,
+    window: Window,
+    document: PrintDocument,
+    options: PrintDialogOptions,
+    session: PrintSession
+) {
+    if (!document.policy.allowExternal) {
+        session.finish(panelFailure(PrintErrorKind.PermissionDenied, "PDF export is restricted"))
+        return
+    }
+    val presentation = DesktopPresentation(document, options.title, session)
+    try {
+        presentation.attach(app, window)
+    } catch (error: WindowException) {
+        val kind = if (error.kind == WindowErrorKind.ResourceBusy)
+            PrintErrorKind.Busy
+        else
+            PrintErrorKind.Unavailable
+        session.finish(panelFailure(kind, error.operation))
+    }
+}

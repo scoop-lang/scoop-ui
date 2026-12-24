@@ -1,0 +1,250 @@
+package scoop.printing.ui
+
+import scoop.math.min
+import scoop.pdf.*
+import scoop.pdf.reader.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.printing.*
+import scoop.time.Duration
+import scoop.ui.ComponentScope
+import scoop.window.*
+
+@Extern(name = "scoop_printing_web_pages_supported")
+private fun pageSupport(): Int
+
+@Extern(name = "scoop_printing_web_pages_begin")
+private fun beginPages(count: Int, title: Ptr<UInt8>, length: Int): Int
+
+@Extern(name = "scoop_printing_web_pages_status")
+private fun pagesStatus(ticket: Int): Int
+
+@Extern(name = "scoop_printing_web_pages_push")
+private fun pushStrip(
+    ticket: Int,
+    index: Int,
+    pointsWide: Double,
+    pointsHigh: Double,
+    width: Int,
+    height: Int,
+    first: Int,
+    rows: Int,
+    data: Ptr<Byte>,
+    byteCount: Int
+): Int
+
+@Extern(name = "scoop_printing_web_pages_end")
+private fun endPages(ticket: Int): Int
+
+internal fun browserPageAction(owner: PrintController): (() -> Unit)? {
+    @Unsafe {
+        if (pageSupport() != 1) return None
+    }
+    return Some { val _ = owner.printBrowserDocument() }
+}
+
+/**
+ * Opens a separate same-origin print document from a user gesture. A second
+ * explicit command in that document asks the browser to print the complete PDF.
+ * No application canvas, queue, page selection or driver defaults are reused.
+ */
+public fun PrintController.printBrowserDocument(): PrintSession? {
+    val options = PrintDialogOptions(state.draft.jobName)
+    return presentSession(options) { scope, document ->
+        val session = PrintSession()
+        BrowserPages(scope, document, session).start(options.title)
+        session
+    }
+}
+
+// A print page is rasterized at 144 dpi in independent, tightly packed strips.
+// Preflight the entire job before opening a popup. Never shorten a document.
+private fun pageBudget(document: PrintDocument): Boolean {
+    val limits = document.policy.limits
+    val count = document.pageCount
+    val bytes = document.bytes.size
+    if (count < 1L || count > 64L || count > limits.maxPages) return false
+    if (bytes > 33554432L || bytes > limits.maxInputBytes) return false
+    var remaining = 24000000L
+    for (page in document.pages) {
+        val size = page.size
+        if (!size.width.isFinite() || !size.height.isFinite()) return false
+        if (size.width < 1.0 || size.height < 1.0) return false
+        val bounds = size.rasterBounds(2.0) ?: return false
+        if (bounds.width > 8192 || bounds.height > 8192) return false
+        val pixels = bounds.width.toLong() * bounds.height.toLong()
+        if (pixels > 8000000L || pixels > remaining) return false
+        if (pixels > limits.maxPixels || pixels > limits.maxBitmapBytes / 4L) return false
+        remaining -= pixels
+    }
+    return true
+}
+
+private class BrowserPages(
+    private val scope: ComponentScope,
+    private val document: PrintDocument,
+    private val session: PrintSession
+) {
+    private var pdf: PdfDocument? = None
+    private var timer: WindowDeadline? = None
+    private var ticket = 0
+    private var index = 0L
+    private var first = 0
+    private var retired = false
+
+    fun start(title: String) {
+        if (!document.permissions.print ||
+            !document.highQualityPrint ||
+            !document.policy.allowExternal
+        ) {
+            finish(panelFailure(PrintErrorKind.PermissionDenied, "文档策略禁止在浏览器中打印。"))
+            return
+        }
+        val window = scope.nativeWindow
+        if (window.state != WindowState.Open || !window.isVisible || window.isInputBlocked) {
+            finish(panelFailure(PrintErrorKind.Unavailable, "当前窗口无法打开打印页。"))
+            return
+        }
+        if (title.byteLength > 4096L || !pageBudget(document)) {
+            finish(panelFailure(PrintErrorKind.LimitExceeded, "超过浏览器分页预算，请打开 PDF 或下载原稿。"))
+            return
+        }
+        @Unsafe {
+            ticket = title
+                .withUtf8Bytes { text, length ->
+                    @Unsafe {
+                        return@withUtf8Bytes beginPages(
+                            document.pageCount.toInt(),
+                            text,
+                            length.toInt()
+                        )
+                    }
+                }
+        }
+        if (ticket <= 0) {
+            finish(
+                when (ticket) {
+                    case - 1 -> panelFailure(PrintErrorKind.Busy, "请先关闭当前打印页。")
+                    case - 2 -> panelFailure(PrintErrorKind.InteractionRequired, "请允许弹窗或改用打开 PDF。")
+                    else -> panelFailure(PrintErrorKind.Unsupported, "当前环境不支持独立打印页。")
+                }
+            )
+            return
+        }
+        session.cancel = Some { finish(PrintSessionResult.Cancelled) }
+        try {
+            timer = Some(
+                window
+                    .createDeadline {
+                        if (!scope.dispatch { advance() }) finish(PrintSessionResult.Cancelled)
+                    }
+            )
+            schedule(1L)
+        } catch (_: Throwable) {
+            finish(panelFailure(PrintErrorKind.Unavailable, "无法调度打印页。"))
+        }
+    }
+
+    private fun schedule(milliseconds: Long) {
+        timer!!.schedule(MonotonicTimeSource.now() + Duration.milliseconds(milliseconds))
+    }
+
+    private fun advance() {
+        if (retired) return
+        try {
+            @Unsafe {
+                when (pagesStatus(ticket)) {
+                    case 1 -> {
+                        val reader = pdf ?: openPdf(document.bytes, document.openOptions)
+                        pdf = Some(reader)
+                        if (!reader.permissions.print || !reader.highQualityPrint) {
+                            finish(panelFailure(PrintErrorKind.PermissionDenied, "PDF 打印权限受限。"))
+                            return
+                        }
+                        val count = document.pageCount
+                        if (reader.pageCount != count || index >= count || !paint(reader)) {
+                            finish(panelFailure(PrintErrorKind.Render, "准备打印页失败，未发起打印。"))
+                            return
+                        }
+                        if (index == count) closeReader()
+                        schedule(if (index == count) 100L else 1L)
+                    }
+
+                    case 2 -> schedule(100L)
+                    case 3 -> finish(PrintSessionResult.HandedOff)
+                    case 4 -> finish(PrintSessionResult.Cancelled)
+                    else -> finish(panelFailure(PrintErrorKind.Unavailable, "浏览器无法打开打印页。"))
+                }
+            }
+        } catch (error: PdfException) {
+            if (retired) throw error
+            val kind = when (error.kind) {
+                case PermissionDenied -> PrintErrorKind.PermissionDenied
+                case LimitExceeded -> PrintErrorKind.LimitExceeded
+                else -> PrintErrorKind.Render
+            }
+            finish(panelFailure(kind, "无法渲染完整的打印文档，请改用 PDF。"))
+        } catch (error: Throwable) {
+            if (retired) throw error
+            finish(panelFailure(PrintErrorKind.Render, "准备打印页失败，请改用 PDF。"))
+        }
+    }
+
+    private fun paint(reader: PdfDocument): Boolean {
+        val size = document.pages[index].size
+        val full = size.rasterBounds(2.0) ?: return false
+        val rows = min(min(256, 262144 / full.width), full.height - first)
+        val region = PdfPixelRect(0, first, full.width, rows)
+        val raster = reader
+            .render(
+                index,
+                PdfRenderRequest(
+                    2.0, region = Some(region), annotations = true, print = true
+                )
+            )
+        if (raster.region != region || raster.rowBytes != full.width.toLong() * 4L) return false
+        if (raster.pixels.size != rows.toLong() * raster.rowBytes) return false
+        @Unsafe {
+            val accepted = raster
+                .pixels
+                .withDataPointer { pixels, count ->
+                    @Unsafe {
+                        return@withDataPointer pushStrip(
+                            ticket, index.toInt(), size.width, size.height,
+                            full.width, full.height, first, rows, pixels, count.toInt()
+                        )
+                    }
+                }
+            if (accepted != 1) return false
+        }
+        first += rows
+        if (first == full.height) {
+            first = 0
+            index += 1L
+        }
+        return true
+    }
+
+    private fun closeReader() {
+        val current = pdf
+        pdf = None
+        current?.close()
+    }
+
+    private fun finish(result: PrintSessionResult) {
+        if (retired) return
+        retired = true
+        try {
+            try {
+                timer?.close()
+            } finally {
+                timer = None
+                closeReader()
+            }
+        } finally {
+            @Unsafe {
+                val requested = ticket > 0 && endPages(ticket) == 1
+                session.finish(if (requested) PrintSessionResult.HandedOff else result)
+            }
+        }
+    }
+}

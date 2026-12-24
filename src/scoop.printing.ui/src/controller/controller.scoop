@@ -1,0 +1,507 @@
+package scoop.printing.ui
+
+import scoop.printing.*
+import scoop.ui.*
+import scoop.ui.state as observable
+import scoop.ui.text.TextEditorState
+import scoop.window.ApplicationProxy
+
+/** Immutable view of the current print editor. Source pages are zero-based. */
+public struct PrintPanelState(
+    val document: PrintDocument? = None,
+    val loading: Boolean = false,
+    val reflowing: Boolean = false,
+    val documentError: PrintError? = None,
+    val currentPage: Long = 0L,
+    val printers: Array<PrinterInfo> = [],
+    val enumerating: Boolean = false,
+    val listed: Boolean = false,
+    val target: PrinterId? = None,
+    val describing: Boolean = false,
+    val device: PrinterCapabilities? = None,
+    val deviceError: PrintError? = None,
+    val draft: PrintSettingsDraft = PrintSettingsDraft(),
+    val ranges: Array<PrintPageRange> = [],
+    val checking: Boolean = false,
+    val plan: PrintPlan? = None,
+    val planError: PrintError? = None,
+    val submitting: Boolean = false,
+    val latest: PrintJobRecord? = None,
+    val showingDialog: Boolean = false,
+    val dialogResult: PrintSessionResult? = None
+) {
+    public val busy: Boolean get() = submitting || showingDialog || reflowing
+    public val printAllowed: Boolean
+        get() = document?.permissions?.print ==
+            Some(true) &&
+            document?.highQualityPrint ==
+            Some(true)
+    /** Excludes panels that cannot prevent saving or forwarding a restricted original. */
+    public val panelAllowed: Boolean
+        get() = printAllowed &&
+            (!requiresExternalHandoff || document?.policy?.allowExternal == Some(true))
+    public val canSubmit: Boolean
+        get() = !busy &&
+            printAllowed &&
+            !checking &&
+            when (plan) {
+                case Some(_) -> true
+                case None -> false
+            }
+}
+
+/** Posting may outlive both the operation and the view. Check identity on the owner thread. */
+private class Pending<T>(private val scope: ComponentScope, private val proxy: ApplicationProxy) {
+    private var current: PrintOperation<T>? = None
+    private var observer: Closeable? = None
+
+    fun start(operation: PrintOperation<T>, complete: (PrintResult<T>) -> Unit) {
+        cancel()
+        current = Some(operation)
+        observer = Some(
+            operation
+                .onComplete { result ->
+                    val _ = proxy
+                        .post { _ ->
+                            val _ = scope
+                                .dispatch {
+                                    when (current) {
+                                        case Some(val active) ->
+                                            if (active === operation) {
+                                                current = None
+                                                observer?.close()
+                                                observer = None
+                                                complete(result)
+                                            }
+                                        case None -> Unit
+                                    }
+                                }
+                        }
+                }
+        )
+    }
+
+    fun cancel() {
+        val previous = current
+        current = None
+        observer?.close()
+        observer = None
+        previous?.requestCancel()
+    }
+}
+
+private fun <T> issue(result: PrintResult<T>): PrintError? = when (result) {
+    case Failed(val error) -> Some(error)
+    case Indeterminate(val error, _) -> Some(error)
+    else -> None
+}
+
+/** UI-thread controller. The application owns the service and may supply a shared job list. */
+public class PrintController internal constructor(
+    private val scope: ComponentScope,
+    private val service: PrintService,
+    public val jobs: PrintJobsModel
+) : Closeable {
+    private val proxy = scope.application.proxy()
+    private val changes = observable(PrintPanelState())
+    private val loading = Pending<PrintDocument>(scope, proxy)
+    private val listing = Pending<Array<PrinterInfo>>(scope, proxy)
+    private val describing = Pending<PrinterCapabilities>(scope, proxy)
+    private val checking = Pending<PrintPlan>(scope, proxy)
+    private var submissionObserver: Closeable? = None
+    private var dialogObserver: Closeable? = None
+    private var dialog: PrintSession? = None
+    private var closed = false
+    internal val pagesInput = TextEditorState()
+    internal val copiesInput = TextEditorState()
+
+    public val state: PrintPanelState get() = changes.value
+    public val capabilities: PrintCapabilities get() = service.capabilities
+    public val supportsSystemDialog: Boolean get() = systemDialogSupported()
+    public val isClosed: Boolean get() = closed
+
+    private fun checkOpen() {
+        changes.checkMutation()
+        if (closed) throw IllegalStateException(Some("closed print controller"))
+    }
+
+    private fun changeDocument(document: PrintDocument?, reading: Boolean, error: PrintError?) {
+        if (browserHandoff) dialog?.requestCancel()
+        checking.cancel()
+        val draft = state.draft.{pageMode: PrintPageMode.All, pageText: "", allowClipping: false}
+        if (pagesInput.text != "") {
+            val _ = pagesInput.replaceAll("")
+        }
+        val ranges: Array<PrintPageRange> = when (document) {
+            case Some(val value) -> [PrintPageRange(0L, value.pageCount)]
+            case None -> []
+        }
+        changes.value = state.{
+            document: document,
+            loading: reading,
+            dialogResult: if (browserHandoff) None else state.dialogResult,
+            reflowing: false,
+            documentError: error,
+            currentPage: 0L,
+            draft: draft,
+            ranges: ranges,
+            checking: false,
+            plan: None,
+            planError: None
+        }
+    }
+
+    /** Replacing the source never modifies a request already sent to the service. */
+    public fun load(source: PrintSource, policy: PrintPolicy = PrintPolicy()) {
+        checkOpen()
+        val operation = loadPreviewDocument(service, source, policy, proxy)
+        changeDocument(None, true, None)
+        loading
+            .start(operation) { result ->
+                when (result) {
+                    case Success(val document) -> changeDocument(Some(document), false, None)
+                    else -> changeDocument(None, false, issue(result))
+                }
+            }
+    }
+
+    public fun useDocument(document: PrintDocument) {
+        checkOpen()
+        loading.cancel()
+        changeDocument(Some(document), false, None)
+    }
+
+    /**
+     * Accepts an application-owned repagination result for the exact plan shown.
+     * The caller retains an operation rejected as stale. A new plan is required
+     * after success, even when the replacement has the same number of pages.
+     */
+    public fun reflow(plan: PrintPlan, replacement: PrintOperation<PrintDocument>): Boolean {
+        checkOpen()
+        val current = state.plan ?: return false
+        if (state.busy || current !== plan) return false
+        changes.value = state.{reflowing: true, plan: None, planError: None}
+        loading
+            .start(replacement) { result ->
+                when (result) {
+                    case Success(val value) -> {
+                        val page = if (state.currentPage < value.pageCount)
+                            state.currentPage
+                        else
+                            0L
+                        changes.value = state.{document: Some(value), reflowing: false}
+                        changed(state.draft.{allowClipping: false}, page)
+                        if (state.ranges.size == 0L)
+                            changes.value = state.{
+                                planError: Some(draftError("pages", "重排后页数已变化，请修正页码。"))
+                            }
+                    }
+
+                    else -> changes.value = state.{reflowing: false, planError: issue(result)}
+                }
+            }
+        return true
+    }
+
+    private fun stopReflow() {
+        if (!state.reflowing) return
+        loading.cancel()
+        changes.value = state.{reflowing: false}
+    }
+
+    public fun refreshPrinters() {
+        checkOpen()
+        stopReflow()
+        val operation = service.printers()
+        checking.cancel()
+        describing.cancel()
+        changes.value = state.{
+            enumerating: true,
+            describing: false,
+            device: None,
+            deviceError: None,
+            plan: None,
+            checking: false,
+            planError: None,
+            draft: state.draft.{allowClipping: false}
+        }
+        listing
+            .start(operation) { result ->
+                when (result) {
+                    case Success(val list) -> {
+                        val previous = state.target
+                        var selected: PrinterId? = None
+                        for (printer in list) {
+                            if (previous ==
+                                Some(printer.id) ||
+                                (previous == None && printer.isDefault)
+                            )
+                                selected = Some(printer.id)
+                        }
+                        val removed = previous != None && selected == None
+                        changes.value = state.{
+                            printers: list,
+                            target: selected,
+                            listed: true,
+                            enumerating: false,
+                            deviceError: if (removed)
+                                Some(PrintError(PrintErrorKind.PrinterNotFound, "原打印机已不可用，请重新选择。"))
+                            else
+                                None
+                        }
+                        if (selected != None) selectPrinter(selected!!)
+                    }
+
+                    else ->
+                        changes.value = state.{
+                            enumerating: false,
+                            listed: false,
+                            printers: [],
+                            deviceError: issue(result)
+                        }
+                }
+            }
+    }
+
+    /** Keeps explicit settings so that conflicts on the newly selected queue remain visible. */
+    public fun selectPrinter(id: PrinterId) {
+        checkOpen()
+        stopReflow()
+        val operation = service.describe(id)
+        listing.cancel()
+        checking.cancel()
+        changes.value = state.{
+            target: Some(id),
+            device: None,
+            enumerating: false,
+            describing: true,
+            deviceError: None,
+            checking: false,
+            plan: None,
+            planError: None,
+            draft: state.draft.{allowClipping: false}
+        }
+        describing
+            .start(operation) { result ->
+                changes.value = when (result) {
+                    case Success(val device) -> state.{device: Some(device), describing: false}
+                    else -> state.{deviceError: issue(result), describing: false}
+                }
+            }
+    }
+
+    private fun changed(draft: PrintSettingsDraft, page: Long) {
+        stopReflow()
+        checking.cancel()
+        val count = state.document?.pageCount ?: 0L
+        val ranges: Array<PrintPageRange> = when (draft.sourcePages(count, page)) {
+            case Some(val pages) ->
+                when (normalizePrintPages(pages, count)) {
+                    case Success(val selection) -> selection
+                    else -> []
+                }
+            case None -> []
+        }
+        changes.value = state.{
+            draft: draft,
+            currentPage: page,
+            checking: false,
+            plan: None,
+            planError: None,
+            ranges: ranges
+        }
+    }
+
+    public fun updateDraft(draft: PrintSettingsDraft) {
+        checkOpen()
+        val old = state.draft
+        val geometryChanged = old.media !=
+            draft.media ||
+            old.orientation !=
+            draft.orientation ||
+            old.scale !=
+            draft.scale ||
+            old.pageMode !=
+            draft.pageMode ||
+            old.pageText !=
+            draft.pageText
+        if (pagesInput.text != draft.pageText) {
+            val _ = pagesInput.replaceAll(draft.pageText)
+        }
+        if (copiesInput.text != draft.copiesText) {
+            val _ = copiesInput.replaceAll(draft.copiesText)
+        }
+        changed(if (geometryChanged) draft.{allowClipping: false} else draft, state.currentPage)
+    }
+
+    /** Navigation only invalidates a plan that uses the current page. */
+    public fun goTo(pageIndex: Long) {
+        checkOpen()
+        val count = state.document?.pageCount ?: 0L
+        if (pageIndex < 0L || pageIndex >= count)
+            throw IllegalArgumentException(Some("invalid preview page"))
+        if (state.currentPage == pageIndex) return
+        if (state.draft.pageMode == PrintPageMode.Current)
+            changed(state.draft.{allowClipping: false}, pageIndex)
+        else
+            changes.value = state.{currentPage: pageIndex}
+    }
+
+    /** A check never creates a job. Invalid editing text is reported on its original field. */
+    public fun prepare() {
+        checkOpen()
+        if (state.busy) return
+        checking.cancel()
+        changes.value = state.{checking: false, plan: None, planError: None}
+        val document = state.document ?: return
+        if (!state.printAllowed) {
+            changes.value = state.{
+                planError: Some(PrintError(PrintErrorKind.PermissionDenied, "文档打印权限受限。"))
+            }
+            return
+        }
+        val device = state.device ?: return
+        when (val settings = state.draft.settings(document.pageCount, state.currentPage)) {
+            case Success(val value) -> {
+                val request = PrintRequest(
+                    document, PrintTarget.Printer(device.printer.id),
+                    state.draft.jobName, value
+                )
+                val operation = service.prepare(request)
+                changes.value = state.{checking: true}
+                checking
+                    .start(operation) { result ->
+                        changes.value = when (result) {
+                            case Success(val plan) -> state.{checking: false, plan: Some(plan)}
+                            else -> state.{checking: false, planError: issue(result)}
+                        }
+                    }
+            }
+
+            else -> changes.value = state.{planError: issue(settings)}
+        }
+    }
+
+    /** None means there is no current plan or another confirmation is active. */
+    public fun submitPrepared(): PrintOperation<PrintReceipt>? {
+        checkOpen()
+        val before = state
+        if (!before.canSubmit) return None
+        val plan = before.plan ?: return None
+        // Consume the plan before any synchronous backend or listener can re-enter.
+        changes.value = before.{plan: None, submitting: true}
+        val operation = try {
+            service.submit(plan)
+        } catch (error: Throwable) {
+            changes.value = state.{submitting: false}
+            throw error
+        }
+        val entry = jobs.track(plan.jobName, plan.printerId, operation)
+        changes.value = state.{latest: Some(entry)}
+        submissionObserver = Some(
+            operation
+                .onComplete { _ ->
+                    val _ = proxy
+                        .post { _ ->
+                            val _ = scope
+                                .dispatch {
+                                    if (!closed) {
+                                        submissionObserver?.close()
+                                        submissionObserver = None
+                                        changes.value = state.{submitting: false}
+                                    }
+                                }
+                        }
+                }
+        )
+        return Some(operation)
+    }
+
+    /** System panels receive the original document. No prepared settings are silently applied. */
+    public fun openSystemDialog(options: PrintDialogOptions = PrintDialogOptions()): PrintSession? =
+        presentSession(options) { host, document ->
+            host.application.showPrintDialog(host.nativeWindow, document, options)
+        }
+
+    internal fun presentSession(
+        options: PrintDialogOptions,
+        begin: (ComponentScope, PrintDocument) -> PrintSession
+    ): PrintSession? {
+        checkOpen()
+        val document = state.document ?: return None
+        if (state.busy) return None
+        // A panel may change queue defaults while it is open. Require a new check
+        // even when the panel does not return a receipt.
+        checking.cancel()
+        changes.value = state.{showingDialog: true, dialogResult: None, checking: false, plan: None}
+        val session = try {
+            begin(scope, document)
+        } catch (error: Throwable) {
+            changes.value = state.{showingDialog: false}
+            throw error
+        }
+        dialog = Some(session)
+        dialogObserver?.close()
+        // Track a native receipt even if the originating control goes away before completion.
+        val records = jobs
+        val _ = session
+            .observe { result ->
+                when (result) {
+                    case Submitted(val receipt) -> {
+                        val _ = records.addReceipt(options.title, receipt)
+                    }
+
+                    else -> Unit
+                }
+            }
+        dialogObserver = Some(
+            session
+                .observe { result ->
+                    if (!closed) {
+                        dialog = None
+                        changes.value = state.{showingDialog: false, dialogResult: Some(result)}
+                    }
+                }
+        )
+        return Some(session)
+    }
+
+    public fun requestCancel() {
+        checkOpen()
+        stopReflow()
+        if (state.submitting) state.latest?.requestCancel()
+        dialog?.requestCancel()
+    }
+
+    internal fun downloadPdf() {
+        checkOpen()
+        val document = state.document ?: return
+        if (state.busy || !browserHandoff) return
+        val result = browserDownload(scope.nativeWindow, document, state.draft.jobName)
+        changes.value = state.{dialogResult: Some(result)}
+    }
+
+    public override fun close() {
+        if (closed) return
+        changes.checkMutation()
+        closed = true
+        loading.cancel()
+        listing.cancel()
+        describing.cancel()
+        checking.cancel()
+        submissionObserver?.close()
+        submissionObserver = None
+        dialogObserver?.close()
+        dialogObserver = None
+        dialog?.dismissPanel()
+        dialog = None
+    }
+}
+
+/** Mount once and share between a preview, parameter editors and the confirmation command. */
+public fun ComponentScope.printController(
+    service: PrintService,
+    jobs: PrintJobsModel? = None
+): PrintController = resource {
+    PrintController(this, service, jobs ?: PrintJobsModel(service, application.proxy()))
+}

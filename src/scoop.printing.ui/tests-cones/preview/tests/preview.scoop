@@ -1,0 +1,142 @@
+package scoop.tests.printing.preview
+
+import scoop.pdf.ui.PdfViewMode
+import scoop.platform.env.environmentVariable
+import scoop.platform.system.OperatingSystem
+import scoop.platform.system.operatingSystem
+import scoop.platform.time.MonotonicTimeSource
+import scoop.printing.*
+import scoop.printing.ui.*
+import scoop.test.*
+import scoop.text.padStart
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.style.ThemeSource
+import scoop.ui.style.material.materialTheme
+import scoop.window.*
+
+private fun sample(): Array<Byte> {
+    val rect = "0.2 0.4 0.8 rg 20 20 120 80 re f\n"
+    val objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 480] /Contents 5 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 240] /Rotate 90 /Contents 5 0 R >>",
+        "<< /Length " + rect.byteLength.toString() + " >>\nstream\n" + rect + "endstream"
+    ]
+    var file = "%PDF-1.4\n"
+    var offsets = "xref\n0 6\n0000000000 65535 f \n"
+    for (i in 0L..<objects.size) {
+        offsets += file.byteLength.toString().padStart(10L, '0') + " 00000 n \n"
+        file += (i + 1L).toString() + " 0 obj\n" + objects[i] + "\nendobj\n"
+    }
+    val end = "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" +
+        file.byteLength.toString() +
+        "\n%%EOF\n"
+    return (file + offsets + end).toByteArray()
+}
+
+private fun loadSample(service: PrintService, policy: PrintPolicy = PrintPolicy()): PrintDocument =
+    when (service
+        .load(PrintSource.Bytes(sample()), policy)
+        .waitForResult()
+    ) {
+        case Success(val document) -> document
+        case Failed(val error) -> throw IllegalStateException(Some(error.message))
+        else -> throw IllegalStateException(Some("reading the test document was interrupted"))
+    }
+
+@Test
+private class PreviewTest {
+    @Test
+    fun externalConsumerLoadsWithoutAWindowOrQueue() {
+        openPrintService()
+            .use { service ->
+                val document = loadSample(service)
+                assertEquals(2L, document.pageCount)
+                val draft = PrintSettingsDraft(pageMode = PrintPageMode.Range, pageText = "2")
+                when (draft.settings(document.pageCount, 0L)) {
+                    case Success(val value) ->
+                        when (value.pages) {
+                            case Ranges(val ranges) ->
+                                assertEquals(PrintPageRange(1L, 2L), ranges[0L])
+                            case All -> fail(Some("lost range"))
+                        }
+                    else -> fail(Some("valid range failed"))
+                }
+            }
+    }
+
+    @Test
+    fun externalPolicyRestrictsDesktopExportPanels() {
+        openPrintService()
+            .use { service ->
+                val document = loadSample(service, PrintPolicy(allowExternal = false))
+                val state = PrintPanelState(document = Some(document))
+                assertTrue(state.printAllowed)
+                assertEquals(operatingSystem != OperatingSystem.Darwin, state.panelAllowed)
+                assertFalse(state.canSubmit)
+            }
+    }
+
+    @Test
+    fun previewMountSwitchAndDispose() {
+        if (environmentVariable("SCOOP_PRINT_PREVIEW_WINDOW")?.decodeUtf8() != Some("1")) return
+        openPrintService()
+            .use { service ->
+                val probe = Probe(service, loadSample(service))
+                context(ThemeSource(materialTheme())) {
+                    runUiApplication("打印预览测试", { scope -> Verification(probe, scope) })
+                }
+                assertEquals(2, probe.step)
+                assertTrue(probe.owner!!.isClosed)
+            }
+    }
+}
+
+private class Probe(val service: PrintService, val sample: PrintDocument) {
+    var owner: PrintController? = None
+    var step = 0
+}
+
+private class Verification(private val probe: Probe, scope: ComponentScope) : Component(scope) {
+    private val owner = scope.printController(probe.service)
+    public override fun onMount() {
+        probe.owner = Some(owner)
+        scope
+            .createDeadline { fail(Some("preview timeout")) }
+            .schedule(MonotonicTimeSource.now() + Duration.seconds(30L))
+        owner.load(PrintSource.Bytes([0.toByte()]))
+        owner.useDocument(probe.sample)
+    }
+
+    private fun presented(index: Long) {
+        val state = owner.state
+        assertFalse(state.enumerating)
+        assertFalse(state.listed)
+        assertFalse(state.submitting)
+        assertFalse(state.canSubmit)
+        assertEquals(0L, owner.jobs.records.size)
+        assertEquals(None, state.documentError)
+        assertTrue(state.document!! === probe.sample)
+        if (probe.step == 0) {
+            assertEquals(0L, index)
+            probe.step = 1
+            owner.updateDraft(state.draft.{pageMode: PrintPageMode.Current})
+            owner.goTo(1L)
+        } else if (probe.step == 1) {
+            assertEquals(1L, index)
+            assertEquals(1L, state.currentPage)
+            assertEquals(PrintPageRange(1L, 2L), state.ranges[0L])
+            probe.step = 2
+            scope.application.requestExit()
+        }
+    }
+
+    public override fun render(): View = printPanel(
+        owner,
+        PrintPreviewOptions(
+            mode = PdfViewMode.SinglePage, onPagePresented = { index -> presented(index) }
+        )
+    )
+}

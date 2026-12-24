@@ -1,0 +1,197 @@
+package scoop.printing.ui
+
+import scoop.platform.concurrent.currentThreadId
+import scoop.platform.concurrent.Mutex
+import scoop.printing.*
+import scoop.window.*
+
+@Extern(name = "scoop_print_harmony_bind")
+private fun retainDispatcher(environment: Ptr<Unit>, function: Ptr<Unit>): Ptr<Unit>?
+
+@Extern(name = "scoop_print_harmony_unbind")
+private fun releaseDispatcher(environment: Ptr<Unit>, dispatcher: Ptr<Unit>)
+
+@Extern(name = "scoop_print_harmony_send")
+private fun sendRequest(
+    environment: Ptr<Unit>,
+    dispatcher: Ptr<Unit>,
+    token: Long,
+    pdf: Ptr<Byte>?,
+    length: Long
+): Int
+
+private object HarmonyBindings {
+    val lock = Mutex()
+    val all = ArrayList<HarmonyPrintBinding>()
+    val next = AtomicLong(1L)
+
+    fun find(window: Window): HarmonyPrintBinding? = lock
+        .withLock {
+            for (binding in all)
+                if (binding.window === window) return@withLock Some(binding)
+            None
+        }
+
+    fun register(binding: HarmonyPrintBinding) {
+        lock
+            .withLock {
+                for (entry in all)
+                    if (entry.window === binding.window)
+                        throw IllegalStateException(Some("close the previous print binding first"))
+                all.add(binding)
+            }
+    }
+
+    fun unregister(binding: HarmonyPrintBinding) {
+        lock
+            .withLock {
+                for (i in 0L..<all.size)
+                    if (all[i] === binding) {
+                        all.removeAt(i)
+                        break
+                    }
+            }
+    }
+}
+
+/**
+ * One registration per UIAbility scene. Report task events on the window thread.
+ * Close before unbinding the scene and before its NAPI environment goes away.
+ */
+public class HarmonyPrintBinding internal constructor(
+    internal val window: Window,
+    private val environment: Ptr<Unit>,
+    private val dispatcher: Ptr<Unit>
+) : Closeable {
+    private val thread = currentThreadId()
+    private var closed = false
+    private var active: PrintSession? = None
+    private var ticket = 0L
+    private var waiting = false
+    public val blocked: Boolean get() = waiting
+
+    private fun checkThread() {
+        if (thread != currentThreadId()) throw IllegalStateException(Some("wrong ability thread"))
+    }
+
+    private fun settle(value: PrintSessionResult) {
+        val session = active ?: return
+        active = None
+        waiting = false
+        session.finish(value)
+    }
+
+    /** Status 0 is an advisory block. Only a terminal event can complete an accepted request. */
+    public fun report(token: Long, status: Int) {
+        checkThread()
+        if (closed || token != ticket || !hasPrintValue(active)) return
+        when (status) {
+            case 0 -> waiting = true
+            case 1 -> settle(PrintSessionResult.SystemCompleted)
+            case 2 -> settle(PrintSessionResult.Cancelled)
+            case 3 -> settle(panelFailure(PrintErrorKind.Backend, "系统打印任务失败。"))
+            case 4 -> settle(panelFailure(PrintErrorKind.PermissionDenied, "缺少鸿蒙打印权限。"))
+            case 5 -> settle(panelFailure(PrintErrorKind.Unsupported, "当前设备不支持系统打印。"))
+            case 6 -> settle(panelFailure(PrintErrorKind.Io, "无法准备应用私有打印文件。"))
+            case 7 -> settle(PrintSessionResult.Indeterminate("无法继续观察系统打印任务。"))
+            else -> Unit
+        }
+    }
+
+    internal fun start(document: PrintDocument, session: PrintSession) {
+        checkThread()
+        if (closed || window.state != WindowState.Open || !window.isVisible || window.isInputBlocked
+        ) {
+            session.finish(panelFailure(PrintErrorKind.Unavailable, "当前窗口不可用。"))
+            return
+        }
+        if (hasPrintValue(active)) {
+            session.finish(panelFailure(PrintErrorKind.Busy, "已有系统打印任务正在等待处理。"))
+            return
+        }
+        val token = HarmonyBindings.next.fetchAdd(1L)
+        if (token < 1L || token > 9007199254740991L) {
+            session.finish(panelFailure(PrintErrorKind.LimitExceeded, "打印标识已耗尽。"))
+            return
+        }
+        active = Some(session)
+        ticket = token
+        session.cancel = Some {
+            if (!closed && ticket == token) {
+                @Unsafe {
+                    val _ = sendRequest(environment, dispatcher, token, None, 0L)
+                }
+            }
+        }
+        @Unsafe {
+            val sent = document
+                .bytes
+                .withDataPointer { data, length ->
+                    @Unsafe {
+                        return@withDataPointer sendRequest(
+                            environment, dispatcher, token, Some(data), length
+                        )
+                    }
+                }
+            if (ticket == token) {
+                if (sent == 0) report(token, 6)
+                if (sent == -1) report(token, 7)
+            }
+        }
+    }
+
+    public override fun close() {
+        checkThread()
+        if (closed) return
+        closed = true
+        HarmonyBindings.unregister(this)
+        @Unsafe {
+            releaseDispatcher(environment, dispatcher)
+        }
+        settle(PrintSessionResult.Indeterminate("打印窗口已断开，请核查系统打印任务。"))
+    }
+}
+
+/**
+ * The arguments must be the current UIAbility napi_env and a live napi_value
+ * for (token: number, bytes?: ArrayBuffer) => void. The function is retained.
+ * Passing an ArkUI_ContextHandle as either argument is invalid.
+ */
+@Unsafe
+public fun Window.bindHarmonyPrinting(
+    environment: Ptr<Unit>,
+    function: Ptr<Unit>
+): HarmonyPrintBinding {
+    if (state != WindowState.Open) throw IllegalStateException(Some("closed print window"))
+    val ref = retainDispatcher(environment, function) ?:
+        throw IllegalArgumentException(Some("invalid Harmony print dispatcher"))
+    try {
+        val binding = HarmonyPrintBinding(this, environment, ref)
+        HarmonyBindings.register(binding)
+        return binding
+    } catch (error: Throwable) {
+        releaseDispatcher(environment, ref)
+        throw error
+    }
+}
+
+internal fun systemDialogSupported(): Boolean = HarmonyBindings
+    .lock
+    .withLock { HarmonyBindings.all.size > 0L }
+
+internal fun startSystemDialog(
+    app: ActiveApplication,
+    window: Window,
+    document: PrintDocument,
+    options: PrintDialogOptions,
+    session: PrintSession
+) {
+    if (!document.policy.allowExternal) {
+        session.finish(panelFailure(PrintErrorKind.PermissionDenied, "文档禁止交给宿主应用。"))
+        return
+    }
+    when (HarmonyBindings.find(window)) {
+        case Some(val current) -> current.start(document, session)
+        case None -> session.finish(panelFailure(PrintErrorKind.Unavailable, "此窗口未登记打印桥。"))
+    }
+}

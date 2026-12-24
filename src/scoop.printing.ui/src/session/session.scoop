@@ -1,0 +1,128 @@
+package scoop.printing.ui
+
+import scoop.graphics.Rect
+import scoop.printing.*
+import scoop.window.*
+import scoop.platform.concurrent.currentThreadId
+
+/** Options shared by system panels. The system chooses the queue and print settings. */
+public struct PrintDialogOptions(
+    val title: String = "Document",
+    /** Popover anchor in window content points on iPad. Omit for the center of the view. */
+    val anchor: Rect? = None
+)
+
+/** SystemCompleted does not imply that the device has physically produced the document. */
+public enum PrintSessionResult {
+    Submitted(PrintReceipt), SystemCompleted, Saved, Previewed, SettingsApplied,
+    HandedOff, Cancelled, Indeterminate(String), Failed(PrintError)
+}
+
+private class SessionListener(var notify: ((PrintSessionResult) -> Unit)?) : Closeable {
+    private val thread = currentThreadId()
+    public override fun close() {
+        if (currentThreadId() != thread) throw IllegalStateException(Some("wrong session thread"))
+        notify = None
+    }
+    fun deliver(value: PrintSessionResult) {
+        val action = notify ?: return
+        notify = None
+        action(value)
+    }
+}
+
+/** Owned by the window thread. Dropping an observer never retracts a print request. */
+public class PrintSession internal constructor() {
+    private val thread = currentThreadId()
+    private val observers = ArrayList<SessionListener>()
+    private var completion: PrintSessionResult? = None
+    private var cancelling = false
+    private var handedToService = false
+    internal var cancel: (() -> Unit)? = None
+
+    private fun checkThread() {
+        if (currentThreadId() != thread) throw IllegalStateException(Some("wrong session thread"))
+    }
+    public val result: PrintSessionResult?
+        get() {
+            checkThread()
+            return completion
+        }
+    public fun observe(callback: (PrintSessionResult) -> Unit): Closeable {
+        checkThread()
+        val listener = SessionListener(Some(callback))
+        when (completion) {
+            case Some(val value) -> listener.deliver(value)
+            case None -> observers.add(listener)
+        }
+        return listener
+    }
+
+    public fun requestCancel() {
+        checkThread()
+        if (cancelling) return
+        val action = cancel ?: return
+        cancelling = true
+        action()
+    }
+
+    // Once a native dialog has transferred a job to the service, unmounting a view
+    // must not interrupt its worker. An explicit user cancellation is still valid.
+    internal fun submissionStarted() {
+        checkThread()
+        handedToService = true
+    }
+
+    internal fun dismissPanel() {
+        checkThread()
+        if (!handedToService) requestCancel()
+    }
+
+    internal fun finish(value: PrintSessionResult) {
+        checkThread()
+        when (completion) {
+            case Some(_) -> return
+            case None -> {}
+        }
+        completion = Some(value)
+        cancel = None
+        val pending = observers.toArray()
+        observers.clear()
+        var failure: Throwable? = None
+        for (observer in pending) {
+            try {
+                observer.deliver(value)
+            } catch (error: Throwable) {
+                failure = Some(error)
+            }
+        }
+        when (failure) {
+            case Some(val cause) -> throw cause
+            case None -> {}
+        }
+    }
+}
+
+internal fun panelFailure(kind: PrintErrorKind, message: String): PrintSessionResult =
+    PrintSessionResult.Failed(PrintError(kind, message))
+
+/** Does not require a preview widget or printer enumeration. Call on the window thread. */
+public fun ActiveApplication.showPrintDialog(
+    window: Window,
+    document: PrintDocument,
+    options: PrintDialogOptions = PrintDialogOptions()
+): PrintSession {
+    if (options.title.byteLength == 0L) throw IllegalArgumentException(Some("empty print title"))
+    for (ch in options.title) {
+        if (ch.code == 0) throw IllegalArgumentException(Some("NUL in print title"))
+    }
+    val session = PrintSession()
+    if (!document.permissions.print || !document.highQualityPrint) {
+        session.finish(panelFailure(PrintErrorKind.PermissionDenied, "printing denied"))
+    } else if (!systemDialogSupported()) {
+        session.finish(panelFailure(PrintErrorKind.Unsupported, "no system print panel"))
+    } else {
+        startSystemDialog(this, window, document, options, session)
+    }
+    return session
+}

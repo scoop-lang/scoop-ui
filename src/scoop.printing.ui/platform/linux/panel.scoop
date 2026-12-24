@@ -1,0 +1,258 @@
+package scoop.printing.ui
+
+import scoop.math.min
+import scoop.pdf.*
+import scoop.pdf.reader.*
+import scoop.printing.*
+import scoop.window.*
+import scoop.window.native.*
+
+@CLayout
+private struct GtkPage(val width: Double, val height: Double, val dpi: Double)
+
+@CLayout
+private struct GtkStrip(
+    val width: Int,
+    val height: Int,
+    val first: Int,
+    val rows: Int,
+    val x: Double,
+    val y: Double,
+    val pointsW: Double,
+    val pointsH: Double
+)
+
+@Extern(name = "scoop_print_gtk_begin")
+private fun gtkBegin(
+    owner: Ptr<Unit>,
+    pages: Int,
+    title: Ptr<Byte>,
+    external: Int,
+    notify: FunPtr<(Ptr<Unit>, Int, Ptr<Unit>) -> Int>,
+    context: Ptr<Unit>
+): Ptr<Unit>?
+
+@Extern(name = "scoop_print_gtk_page")
+private fun gtkPage(panel: Ptr<Unit>): GtkPage
+
+@Extern(name = "scoop_print_gtk_strip")
+private fun gtkStrip(
+    panel: Ptr<Unit>,
+    strip: GtkStrip,
+    data: Ptr<Byte>,
+    count: Long,
+    sourceY: Int
+): Int
+
+@Extern(name = "scoop_print_gtk_cancel")
+private fun gtkCancel(panel: Ptr<Unit>)
+
+@Extern(name = "scoop_print_gtk_release")
+private fun gtkRelease(panel: Ptr<Unit>)
+
+internal fun systemDialogSupported(): Boolean = true
+
+private class GtkPresentation(
+    private val document: PrintDocument,
+    private val title: String,
+    private val session: PrintSession
+) {
+    private var lease: NativePanelLease? = None
+    private var pointer: Ptr<Unit>? = None
+    private var registration: ForeignCallback<(Ptr<Unit>, Int, Ptr<Unit>) -> Int>? = None
+    private var retired = false
+    private var stopped = false
+    private var reader: PdfDocument? = None
+    private var first = 0
+    private var failure: PrintSessionResult? = None
+
+    fun attach(app: ActiveApplication, window: Window) {
+        @Unsafe {
+            lease = Some(app.acquireNativePanel(window) { session.requestCancel() })
+        }
+        session.cancel = Some { stop() }
+        if (!lease!!.postNative { present() }) stop()
+    }
+
+    private fun present() {
+        if (retired || stopped) return
+        val resource = lease!!
+        try {
+            @Unsafe {
+                val callback = foreignCallback<(Ptr<Unit>, Int, Ptr<Unit>) -> Int>(
+                    { code: Int, panel: Ptr<Unit> ->
+                        if (code < 0) {
+                            resource.postControl { end(code) }
+                            1
+                        } else
+                            draw(panel, code.toLong())
+                    },
+                    0,
+                    ForeignCallbackMode.Reusable
+                )
+                registration = Some(callback)
+                val parent = when (resource.handle) {
+                    case Gtk(val window, _) -> window
+                }
+                val pages = document.pageCount.toInt()
+                val external = if (document.policy.allowExternal) 1 else 0
+                pointer = title
+                    .withCString { name ->
+                        @Unsafe {
+                            return@withCString gtkBegin(
+                                parent, pages, name, external, callback.function, callback.context
+                            )
+                        }
+                    }
+            }
+        } catch (_: Throwable) {
+            end(-5)
+            return
+        }
+        if (pointer == None) end(-5)
+    }
+
+    // GTK supplies a zero-based source page every time it needs one, including repeated copies.
+    // One idle dispatch processes one strip. Neither the PDF nor a Cairo context crosses threads.
+    private fun draw(panel: Ptr<Unit>, page: Long): Int {
+        if (retired || stopped || page < 0L || page >= document.pageCount) return 0
+        try {
+            val pdf = reader ?: openPdf(document.bytes, document.openOptions)
+            reader = Some(pdf)
+            @Unsafe {
+                val area = gtkPage(panel)
+                val size = document.pages[page].size
+                val fit = min(area.width / size.width, area.height / size.height)
+                val scale = fit * area.dpi / 72.0
+                if (!scale.isFinite() || scale <= 0.0) return 0
+                val full = size.rasterBounds(scale) ?: return tooLarge()
+                val w = full.width.toLong()
+                // Limit the pinned reader buffer to 4 MiB and 128 rows, even on large paper.
+                val maxBytes = min(4194304L, pdf.limits.maxBitmapBytes)
+                val maxRows = min(maxBytes / (4L * w), pdf.limits.maxPixels / w)
+                if (w > 32767L || maxRows < 1L) return tooLarge()
+                // Filter overlap is included in the byte budget but never paints twice.
+                val outset = if (maxRows > 4L) 2 else 0
+                val rows = min(
+                    min(128L, maxRows - 2L * outset.toLong()).toInt(), full.height - first
+                )
+                val request = PdfRenderRequest(
+                    scale,
+                    region = Some(PdfPixelRect(0, first, full.width, rows)),
+                    annotations = true,
+                    print = true
+                )
+                val tile = pdf.renderTile(page, request, outset)
+                val width = size.width * fit
+                val height = size.height * fit
+                val strip = GtkStrip(
+                    full.width, full.height, first, rows,
+                    (area.width - width) * 0.5, (area.height - height) * 0.5, width, height
+                )
+                val painted = tile
+                    .raster
+                    .pixels
+                    .withDataPointer { bytes, count ->
+                        @Unsafe {
+                            return@withDataPointer gtkStrip(
+                                panel,
+                                strip,
+                                bytes,
+                                count,
+                                tile.source.y
+                            )
+                        }
+                    }
+                if (painted == 0) return 0
+                first += rows
+                if (first < full.height) return 1
+                first = 0
+                return 2
+            }
+        } catch (error: PdfException) {
+            val kind = when (error.kind) {
+                case PermissionDenied -> PrintErrorKind.PermissionDenied
+                case LimitExceeded -> PrintErrorKind.LimitExceeded
+                else -> PrintErrorKind.Backend
+            }
+            failure = Some(panelFailure(kind, error.operation))
+            return 0
+        } catch (_: Throwable) {
+            return 0
+        }
+    }
+
+    private fun tooLarge(): Int {
+        failure = Some(panelFailure(PrintErrorKind.LimitExceeded, "page exceeds GTK raster limits"))
+        return 0
+    }
+
+    private fun stop() {
+        if (retired || stopped) return
+        stopped = true
+        when (pointer) {
+            case Some(val native) ->
+                @Unsafe {
+                    gtkCancel(native)
+                }
+            case None -> end(-2)
+        }
+    }
+
+    private fun end(code: Int) {
+        if (retired) return
+        retired = true
+        val outcome = failure ?:
+            when (-code) {
+                case 1 -> PrintSessionResult.SystemCompleted
+                case 2 -> PrintSessionResult.Cancelled
+                case 3 ->
+                    PrintSessionResult.Indeterminate("Check the system print queue before retrying")
+                case 4 -> PrintSessionResult.HandedOff
+                case 6 -> panelFailure(PrintErrorKind.PermissionDenied, "external preview denied")
+                case 7 -> panelFailure(PrintErrorKind.Unavailable, "print portal unavailable")
+                else -> panelFailure(PrintErrorKind.Backend, "GTK could not print the document")
+            }
+        try {
+            @Unsafe {
+                when (pointer) {
+                    case Some(val panel) -> gtkRelease(panel)
+                    case None -> {}
+                }
+                pointer = None
+                when (registration) {
+                    case Some(val callback) -> releaseForeignCallback(callback)
+                    case None -> {}
+                }
+                registration = None
+            }
+            reader?.close()
+            reader = None
+        } finally {
+            try {
+                lease?.close()
+                lease = None
+            } finally {
+                session.finish(outcome)
+            }
+        }
+    }
+}
+
+internal fun startSystemDialog(
+    app: ActiveApplication,
+    window: Window,
+    document: PrintDocument,
+    options: PrintDialogOptions,
+    session: PrintSession
+) {
+    try {
+        GtkPresentation(document, options.title, session).attach(app, window)
+    } catch (error: WindowException) {
+        val kind = if (error.kind == WindowErrorKind.ResourceBusy)
+            PrintErrorKind.Busy
+        else
+            PrintErrorKind.Unavailable
+        session.finish(panelFailure(kind, error.operation))
+    }
+}

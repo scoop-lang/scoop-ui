@@ -1,6 +1,6 @@
 # scoop-ui
 
-本仓库维护 21 个 Scoop Cone。每个库的源码、原生胶水、测试和示例位于同一 `src/scoop.*` 目录。根 `Cone.toml` 列出工作区成员。
+本仓库维护 22 个 Scoop Cone。每个库的源码、原生胶水、测试和示例位于同一 `src/scoop.*` 目录。根 `Cone.toml` 列出工作区成员。
 
 [UI 文档索引](docs/README.md)汇总框架、控件、图形、窗口和桌面规范，以及各平台的实现与性能验证记录。
 
@@ -27,6 +27,8 @@ scoop pm package -p scoop:scoop.graphics --list
 ## Skia 与图标
 
 [scoop-ui-support](https://github.com/scoop-lang/scoop-ui-support) 统一构建 Skia、HarfBuzz 和配套依赖。本仓库维护 [SDK 版本锁](scripts/ui-support.toml) 和[分发许可](vendor/skia/README.md)。按[准备说明](scripts/README.md)可直接安装对应平台的预编译库和头文件。
+
+[打印与预览](src/scoop.printing.ui/README.md)支持独立预览、应用自绘面板和系统打印入口。后台提交和队列管理见 [scoop.printing](https://github.com/scoop-lang/scoop-base-cones/blob/main/src/scoop.printing/README.md)。Linux 编译打印 UI 需要 GTK 4.18 及以上和 CUPS 开发包。
 
 图形规范包括 [GPU](docs/specs/SCOOP-GRAPHICS-GPU-SPEC.md)、[图形效果](docs/specs/SCOOP-GRAPHICS-EFFECTS-SPEC.md)、[文字](docs/specs/SCOOP-GRAPHICS-TEXT-SPEC.md) 和 [SVG](docs/specs/SCOOP-GRAPHICS-SVG-SPEC.md)。窗口呈现与帧生命周期见 [Surface](docs/specs/SCOOP-SURFACE-SPEC.md) 和 [原生窗口区域](docs/specs/SCOOP-SURFACE-FRAME-SPEC.md)。
 

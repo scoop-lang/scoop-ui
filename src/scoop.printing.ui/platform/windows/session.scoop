@@ -1,0 +1,203 @@
+package scoop.printing.ui
+
+import scoop.printing.*
+import scoop.printing.native.windows.submitPrintDC
+import scoop.window.*
+import scoop.window.native.*
+
+@Extern(name = "scoop_print_ui_choose")
+private fun chooseDevice(owner: Ptr<Unit>, pages: Int): Ptr<Unit>?
+
+@Extern(name = "scoop_print_ui_action")
+private fun selectedAction(selection: Ptr<Unit>): Int
+
+@Extern(name = "scoop_print_ui_error")
+private fun selectedError(selection: Ptr<Unit>): Int
+
+@Extern(name = "scoop_print_ui_count")
+private fun rangeCount(selection: Ptr<Unit>): Int
+
+@Extern(name = "scoop_print_ui_page")
+private fun rangePage(selection: Ptr<Unit>, index: Int, end: Int): Int
+
+@Extern(name = "scoop_print_ui_queue")
+private fun selectedName(selection: Ptr<Unit>): Ptr<Byte>
+
+@Extern(name = "scoop_print_ui_dc")
+private fun selectedDC(selection: Ptr<Unit>): Ptr<Unit>
+
+@Extern(name = "scoop_print_ui_release")
+private fun releaseSelection(selection: Ptr<Unit>, transferred: Int)
+
+internal fun systemDialogSupported(): Boolean = true
+
+private class WindowsPanel(
+    private val application: ActiveApplication,
+    private val document: PrintDocument,
+    private val options: PrintDialogOptions,
+    private val session: PrintSession
+) {
+    private var lease: NativePanelLease? = None
+    private var shutdown: NativeApplicationLease? = None
+    private var started = false
+    private var cancelled = false
+    private var active: PrintOperation<PrintReceipt>? = None
+
+    fun open(app: ActiveApplication, window: Window) {
+        @Unsafe {
+            lease = Some(app.acquireNativePanel(window) { session.requestCancel() })
+        }
+        session.cancel = Some { stop() }
+        if (!lease!!.postNative { present() }) stop()
+    }
+
+    private fun stop() {
+        if (cancelled) return
+        cancelled = true
+        if (!started) {
+            lease?.close()
+            session.finish(PrintSessionResult.Cancelled)
+        }
+        // Never send WM_CLOSE to an unverified dialog in another component.
+        active?.requestCancel()
+    }
+
+    private fun select(): PrintSessionResult? {
+        @Unsafe {
+            return when (lease!!.handle) {
+                case Win32(val hwnd, _) -> choose(hwnd)
+            }
+        }
+    }
+
+    private fun finish(value: PrintSessionResult) {
+        shutdown?.close()
+        shutdown = None
+        active = None
+        session.finish(value)
+    }
+
+    // The regular event queue can stop before a worker's completion is delivered.
+    private fun onExit() {
+        val operation = active ?: return
+        operation.requestCancel()
+        val result = when (operation.result) {
+            case Some(val outcome) -> completed(outcome)
+            case None -> PrintSessionResult.Indeterminate("Check the print queue before retrying")
+        }
+        finish(result)
+    }
+
+    private fun present() {
+        if (cancelled) return
+        started = true
+        val result: PrintSessionResult? = try {
+            select()
+        } catch (_: Throwable) {
+            when (active) {
+                case Some(_) ->
+                    Some(PrintSessionResult.Indeterminate("Check the print queue before retrying"))
+                case None -> Some(panelFailure(PrintErrorKind.Backend, "could not start printing"))
+            }
+        } finally {
+            lease?.close()
+            lease = None
+        }
+        when (result) {
+            case Some(val value) -> finish(value)
+            case None -> {}
+        }
+    }
+
+    @Unsafe
+    private fun choose(hwnd: Ptr<Unit>): PrintSessionResult? {
+        val selection = chooseDevice(hwnd, document.pageCount.toInt()) ?:
+            return Some(panelFailure(PrintErrorKind.Backend, "could not allocate print dialog"))
+        var transferred = false
+        try {
+            if (cancelled) return Some(PrintSessionResult.Cancelled)
+            when (selectedAction(selection)) {
+                case 1 -> {}
+                case 2 -> return Some(PrintSessionResult.Cancelled)
+                case 3 -> return Some(PrintSessionResult.SettingsApplied)
+                case 4 ->
+                    return Some(
+                        panelFailure(PrintErrorKind.Unsupported, "invalid selection or file output")
+                    )
+                else ->
+                    return Some(
+                        PrintSessionResult
+                            .Failed(
+                                PrintError(
+                                    PrintErrorKind.Backend, "PrintDlgExW failed", nativeDomain =
+                                        Some("HRESULT"),
+                                    nativeCode = Some(selectedError(selection).toLong())
+                                )
+                            )
+                    )
+            }
+            val id = PrinterId("winspool", "", String.fromCString(selectedName(selection)))
+            val count = rangeCount(selection)
+            val pages = if (count == 0)
+                PrintPages.All
+            else
+                PrintPages
+                    .Ranges(
+                        Array<PrintPageRange>(count.toLong()) { index ->
+                            @Unsafe {
+                                val first = rangePage(selection, index.toInt(), 0)
+                                val last = rangePage(selection, index.toInt(), 1)
+                                return@Array PrintPageRange(first.toLong() - 1L, last.toLong())
+                            }
+                        }
+                    )
+            val proxy = application.proxy()
+            shutdown = Some(application.registerNativeResource { onExit() })
+            val service = openPrintService()
+            try {
+                val operation = service
+                    .submitPrintDC(document, id, options.title, pages, selectedDC(selection)) ?:
+                    return Some(panelFailure(PrintErrorKind.Busy, "submission not accepted"))
+                transferred = true
+                active = Some(operation)
+                session.submissionStarted()
+                operation
+                    .onComplete { completion ->
+                        service.requestClose()
+                        proxy
+                            .post { _ -> finish(completed(completion)) }
+                    }
+                return None
+            } finally {
+                if (!transferred) service.requestClose()
+            }
+        } finally {
+            releaseSelection(selection, if (transferred) 1 else 0)
+        }
+    }
+
+    private fun completed(value: PrintResult<PrintReceipt>): PrintSessionResult = when (value) {
+        case Success(val receipt) -> PrintSessionResult.Submitted(receipt)
+        case Failed(val error) -> PrintSessionResult.Failed(error)
+        case Cancelled -> PrintSessionResult.Cancelled
+        case Indeterminate(val reason, _) -> PrintSessionResult.Indeterminate(reason.message)
+    }
+}
+
+internal fun startSystemDialog(
+    app: ActiveApplication,
+    window: Window,
+    document: PrintDocument,
+    options: PrintDialogOptions,
+    session: PrintSession
+) {
+    try {
+        WindowsPanel(app, document, options, session).open(app, window)
+    } catch (error: WindowException) {
+        val kind = if (error.kind == WindowErrorKind.ResourceBusy)
+            PrintErrorKind.Busy
+        else
+            PrintErrorKind.Unavailable
+        session.finish(panelFailure(kind, error.operation))
+    }
+}
