@@ -1,0 +1,222 @@
+package scoop.printing.ui
+
+import scoop.printing.*
+import scoop.ui.state as observable
+import scoop.window.ApplicationProxy
+
+/** UI-thread observations for a local operation, followed by any queue-level actions. */
+public struct PrintRecordState(
+    val progress: PrintProgress? = None,
+    val result: PrintResult<PrintReceipt>? = None,
+    val localCancelRequested: Boolean = false,
+    val snapshot: PrintJobSnapshot? = None,
+    val querying: Boolean = false,
+    val queryError: PrintError? = None,
+    val cancelling: Boolean = false,
+    val cancelResult: PrintResult<CancelDisposition>? = None
+) {
+    public val receipt: PrintReceipt?
+        get() = when (result) {
+            case Some(PrintResult.Success(val value)) -> Some(value)
+            else -> None
+        }
+    public val terminal: Boolean
+        get() = when (snapshot?.state) {
+            case Some(PrintJobState.Completed) -> true
+            case Some(PrintJobState.Canceled) -> true
+            case Some(PrintJobState.Aborted) -> true
+            else -> false
+        }
+    public val missing: Boolean get() = queryError?.kind == Some(PrintErrorKind.JobNotFound)
+    public val canRefresh: Boolean
+        get() = !querying &&
+            !terminal &&
+            !missing &&
+            receipt?.canQuery ==
+            Some(true) &&
+            hasPrintValue(receipt!!.job)
+    public val canCancelJob: Boolean
+        get() = !terminal &&
+            !missing &&
+            !cancelling &&
+            receipt?.canCancel ==
+            Some(true) &&
+            hasPrintValue(receipt!!.job) &&
+            when (cancelResult) {
+                case Some(PrintResult.Success(_)) -> false
+                case Some(PrintResult.Indeterminate(_, _)) -> false
+                else -> true
+            }
+}
+
+/** Keeps the completion even when a window is unmounted. All UI updates run on the owning proxy. */
+public class PrintJobRecord internal constructor(
+    public val name: String,
+    public val printer: PrinterId,
+    private val service: PrintService,
+    private val proxy: ApplicationProxy,
+    private val operation: PrintOperation<PrintReceipt>?,
+    initial: PrintResult<PrintReceipt>?
+) {
+    private val changes = observable(PrintRecordState(result = initial))
+    public val state: PrintRecordState get() = changes.value
+    public val operationId: PrintOperationId? get() = operation?.operationId
+    private var updates: Closeable? = None
+    private val queued = AtomicBoolean(false)
+
+    internal fun watch(submission: PrintOperation<PrintReceipt>) {
+        changes.value = state.{progress: submission.progress}
+        updates = Some(
+            submission
+                .onProgress { _ ->
+                    if (!queued.exchange(true)) {
+                        val _ = proxy
+                            .post { _ ->
+                                queued.store(false)
+                                if (!hasPrintValue(state.result))
+                                    changes.value = state.{progress: submission.progress}
+                            }
+                    }
+                }
+        )
+        val _ = submission
+            .onComplete { result ->
+                val _ = proxy
+                    .post { _ ->
+                        updates?.close()
+                        updates = None
+                        changes.value = state.{progress: submission.progress, result: Some(result)}
+                    }
+            }
+    }
+
+    /** Cooperatively stop an unfinished local submission. Never withdraw an accepted job. */
+    public fun requestCancel() {
+        changes.checkMutation()
+        val pending = operation ?: return
+        if (hasPrintValue(state.result) ||
+            state.localCancelRequested ||
+            hasPrintValue(pending.result)
+        )
+            return
+        pending.requestCancel()
+        changes.value = state.{localCancelRequested: true}
+    }
+
+    /** Only one query per record can be outstanding, even with multiple viewports. */
+    public fun refresh() {
+        changes.checkMutation()
+        if (!state.canRefresh) return
+        val action = service.query(state.receipt!!.job!!)
+        changes.value = state.{querying: true}
+        val _ = action
+            .onComplete { result ->
+                val _ = proxy
+                    .post { _ ->
+                        changes.value = when (result) {
+                            case Success(val snapshot) ->
+                                state.{querying: false, queryError: None, snapshot: Some(snapshot)}
+                            case Failed(val error) ->
+                                state.{querying: false, queryError: Some(error)}
+                            case Indeterminate(val error, _) ->
+                                state.{querying: false, queryError: Some(error)}
+                            case Cancelled -> state.{querying: false}
+                        }
+                    }
+            }
+    }
+
+    /** The spooler's acceptance of a cancellation request does not prove cancellation. */
+    public fun cancelJob() {
+        changes.checkMutation()
+        if (!state.canCancelJob) return
+        val action = service.cancelJob(state.receipt!!.job!!)
+        changes.value = state.{cancelling: true, cancelResult: None}
+        val _ = action
+            .onComplete { result ->
+                val _ = proxy
+                    .post { _ ->
+                        changes.value = state.{cancelling: false, cancelResult: Some(result)}
+                    }
+            }
+    }
+}
+
+/** Application-owned records only. Does not enumerate or poll any queue at construction. */
+public class PrintJobsModel public constructor(
+    private val service: PrintService,
+    private val proxy: ApplicationProxy
+) {
+    private val entries = observable<Array<PrintJobRecord>>([])
+    public val records: Array<PrintJobRecord> get() = entries.value
+
+    private fun append(item: PrintJobRecord) {
+        val old = records
+        entries.value = Array<PrintJobRecord>(old.size + 1L) { i ->
+            if (i < old.size) old[i] else item
+        }
+    }
+
+    public fun track(
+        name: String,
+        printer: PrinterId,
+        operation: PrintOperation<PrintReceipt>
+    ): PrintJobRecord {
+        entries.checkMutation()
+        for (record in records) {
+            val id = record.operationId ?: continue
+            if (id === operation.operationId) return record
+        }
+        val record = PrintJobRecord(name, printer, service, proxy, Some(operation), None)
+        append(record)
+        record.watch(operation)
+        return record
+    }
+
+    /** Registers a confirmed native hand-off only if the host supplied a receipt. */
+    public fun addReceipt(name: String, receipt: PrintReceipt): PrintJobRecord {
+        entries.checkMutation()
+        // Two observers can see the same receipt. A queue number alone can be reused.
+        when (receipt.job) {
+            case Some(val job) -> {
+                for (entry in records) {
+                    val issued = entry.state.receipt?.job ?: None
+                    when (issued) {
+                        case Some(val previous) -> if (previous === job) return entry
+                        case None -> Unit
+                    }
+                }
+            }
+
+            case None -> Unit
+        }
+        val item = PrintJobRecord(
+            name,
+            receipt.printer,
+            service,
+            proxy,
+            None,
+            Some(PrintResult.Success(receipt))
+        )
+        append(item)
+        return item
+    }
+
+    /** Removes a settled record from this model only. Does not cancel a queued print job. */
+    public fun dismiss(record: PrintJobRecord): Boolean {
+        entries.checkMutation()
+        if (!hasPrintValue(record.state.result) || record.state.querying || record.state.cancelling)
+            return false
+        val retained = ArrayList<PrintJobRecord>()
+        for (entry in records)
+            if (entry !== record) retained.add(entry)
+        if (retained.size == records.size) return false
+        entries.value = retained.toArray()
+        return true
+    }
+}
+
+internal fun <T> hasPrintValue(value: T?): Boolean = when (value) {
+    case Some(_) -> true
+    case None -> false
+}

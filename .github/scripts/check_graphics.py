@@ -77,7 +77,27 @@ def main():
             )
         run("test", "src/scoop.ui", "--filter", "SelectionLifetimeTest")
         run("test", "src/scoop.ui", "--filter", "ReadOnlyGeometryTest")
+        run("test", "src/scoop.printing.ui")
+        run("check", "src/scoop.printing.ui", "--example", "preview")
         if target.endswith("-linux-gnu"):
+            # Run the actual two-page preview under Xvfb without exposing a host printer.
+            subprocess.run(
+                [
+                    "dbus-run-session", "--", "xvfb-run", "-a", driver,
+                    "test", "src/scoop.printing.ui", "--test-cone", "preview",
+                    "--release", "--sysroot", sdk,
+                ],
+                env=dict(
+                    os.environ,
+                    GDK_BACKEND="x11",
+                    LIBGL_ALWAYS_SOFTWARE="1",
+                    SCOOP_RENDERER="gles",
+                    SCOOP_PRINT_PREVIEW_WINDOW="1",
+                    CUPS_SERVER="127.0.0.1:9",
+                ),
+                check=True,
+                timeout=600,
+            )
             subprocess.run(
                 [
                     "dbus-run-session",
@@ -104,6 +124,8 @@ def main():
                 check=True,
                 timeout=300,
             )
+        else:
+            run("test", "src/scoop.printing.ui", "--test-cone", "preview")
     finally:
         manifest.write_bytes(original)
 

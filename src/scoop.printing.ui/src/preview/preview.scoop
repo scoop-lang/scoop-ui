@@ -1,0 +1,176 @@
+package scoop.printing.ui
+
+import scoop.pdf.ui.PdfViewMode
+import scoop.printing.*
+import scoop.ui.*
+import scoop.ui.component.*
+
+/** Initial view preferences. No option changes output scale, rotation or selected pages. */
+public struct PrintPreviewOptions(
+    val mode: PdfViewMode = PdfViewMode.Continuous,
+    val fitWidth: Boolean = true,
+    val showPaper: Boolean = false,
+    /** Called on the UI thread on the first settled, accepted frame of a new source page. */
+    val onPagePresented: (Long) -> Unit = {}
+)
+
+private class PreviewProps(val owner: PrintController, val options: PrintPreviewOptions)
+
+/** A mountable PDF preview. It does not call any printer APIs. */
+public fun printPreview(
+    controller: PrintController,
+    options: PrintPreviewOptions = PrintPreviewOptions()
+): View = component(PreviewProps(controller, options), { props, scope -> Preview(props, scope) })
+
+private class Preview(private val props: Props<PreviewProps>, scope: ComponentScope) :
+    Component(scope) {
+    private val controls = PreviewControls()
+    private val single = state(props.value.options.mode == PdfViewMode.SinglePage)
+    private val selected = state(false)
+    private val paper = state(props.value.options.showPaper)
+
+    private fun neighbour(forward: Boolean): Long? {
+        val current = props.value.owner.state
+        val count = current.document?.pageCount ?: return None
+        val page = current.currentPage
+        if (selected.value &&
+            current.draft.pageMode ==
+            PrintPageMode.Range &&
+            current.ranges.size >
+            0L
+        )
+            return adjacentPrintPage(current.ranges, page, forward)
+        val next = page + (if (forward) 1L else -1L)
+        return if (next >= 0L && next < count) Some(next) else None
+    }
+
+    private fun move(forward: Boolean) {
+        val next = neighbour(forward) ?: return
+        props.value.owner.goTo(next)
+    }
+
+    private fun toggleSelected() {
+        val owner = props.value.owner
+        val current = owner.state
+        if (current.ranges.size == 0L) return
+        selected.value = !selected.value
+        if (selected.value && !isSelectedPrintPage(current.ranges, current.currentPage))
+            owner.goTo(current.ranges[0L].start)
+    }
+
+    public override fun render(): View {
+        val owner = props.value.owner
+        val snapshot = owner.state
+        val document = snapshot.document ?:
+            return label(
+                if (snapshot.loading)
+                    "正在读取 PDF…"
+                else
+                    snapshot.documentError?.message ?: "请选择 PDF 文档。"
+            )
+        if (document.policy.limits.maxBitmapBytes < 4L) return label("图像内存限制不足，无法预览。")
+        val page = snapshot.currentPage
+        val placement = when (snapshot.plan) {
+            case Some(val plan) -> plan.placement(page)
+            case None -> None
+        }
+        val onPaper = paper.value && placement != None
+        val subset = snapshot.draft.pageMode == PrintPageMode.Range && snapshot.ranges.size > 0L
+        val onlySelected = selected.value && subset
+        val mode = if (onPaper || onlySelected || single.value)
+            PdfViewMode.SinglePage
+        else
+            PdfViewMode.Continuous
+        val surface = pdfSurface(
+            PreviewInput(
+                owner, controls, document, page, snapshot.ranges, mode,
+                props.value.options.fitWidth, if (onPaper) placement else None, props
+                    .value
+                    .options
+                    .onPagePresented
+            )
+        )
+        val previous = neighbour(false)
+        val next = neighbour(true)
+        val ready = controls.ready.value
+        val title = if (onPaper) "纸张预览" else "原稿预览"
+        val selection = if (snapshot.ranges.size == 0L)
+            "请修正页码"
+        else if (isSelectedPrintPage(snapshot.ranges, page)) "" else "未选中"
+        val controls = this.controls
+        val single = this.single
+        val paper = this.paper
+        val actions = this
+        return column {
+            alignment = CrossAlignment.Stretch
+            spacing = 8.0
+            label(f"${title}   ${page + 1L} / ${document.pageCount}   ${selection}")
+            if (snapshot.reflowing) label("正在重排，当前显示原文档。")
+            wrap {
+                spacing = 6.0
+                lineSpacing = 6.0
+                button("上一页", { actions.move(false) }) {
+                    enabled = previous != None
+                    variant = ButtonVariant.Outline
+                }
+                button("下一页", { actions.move(true) }) {
+                    enabled = next != None
+                    variant = ButtonVariant.Outline
+                }
+                if (!onPaper) {
+                    button("缩小", { controls.zoom(0.8) }) {
+                        enabled = ready
+                        variant = ButtonVariant.Secondary
+                    }
+                    button("放大", { controls.zoom(1.25) }) {
+                        enabled = ready
+                        variant = ButtonVariant.Secondary
+                    }
+                    button("适宽", { controls.view?.fitWidth() }) {
+                        enabled = ready
+                        variant = ButtonVariant.Ghost
+                    }
+                    button("旋转", { controls.rotate() }) {
+                        enabled = ready
+                        variant = ButtonVariant.Ghost
+                    }
+                    if (!onlySelected)
+                        button(if (single.value) "连续" else "单页", { single.value = !single.value }) {
+                            variant = ButtonVariant.Ghost
+                        }
+                }
+                if (subset)
+                    button(if (onlySelected) "查看全部" else "仅看选中页", { actions.toggleSelected() }) {
+                        variant = ButtonVariant.Outline
+                    }
+                if (placement != None)
+                    button(if (onPaper) "查看原稿" else "查看纸张", { paper.value = !paper.value }) {
+                        variant = ButtonVariant.Outline
+                    }
+            }
+            if (!document.permissions.print)
+                label("此文档禁止打印。")
+            else if (!document.highQualityPrint) label("当前后端无法保证文档的受限打印质量。")
+            if (hasPrintValue(snapshot.plan) && placement == None) label("纸张效果由系统确定。")
+            if (onPaper && placement!!.clipped) label("纸张预览仅显示可打印区域内的内容。")
+            when (controls.error.value) {
+                case Some(val error) ->
+                    row {
+                        label(error)
+                        button(
+                            "重试",
+                            {
+                                controls.error.value = None
+                                controls.view?.retry()
+                            }
+                        )
+                    }
+                case None -> Unit
+            }
+            item(surface) {
+                basis = FlexBasis.Fixed(0.0)
+                grow = 1.0
+            }
+        }
+    }
+}

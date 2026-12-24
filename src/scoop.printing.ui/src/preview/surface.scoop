@@ -1,0 +1,235 @@
+package scoop.printing.ui
+
+import scoop.graphics.*
+import scoop.math.min
+import scoop.pdf.reader.PdfTurn
+import scoop.pdf.ui.*
+import scoop.printing.*
+import scoop.surface.FrameSubmission
+import scoop.ui.*
+
+internal struct SheetBounds(val paper: Rect, val printable: Rect, val content: Rect)
+
+/** Fits the physical paper, preserving even the parts of the content that will be clipped. */
+internal fun sheetBounds(viewport: Rect, placement: PrintPlacement): SheetBounds {
+    val sheet = placement.paper
+    val factor = min(viewport.width / sheet.width, viewport.height / sheet.height)
+    val left = viewport.x + (viewport.width - sheet.width * factor) / 2.0
+    val top = viewport.y + (viewport.height - sheet.height * factor) / 2.0
+    val project = { r: PrintRect ->
+        Rect(
+            left + (r.x - sheet.x) * factor, top + (r.y - sheet.y) * factor,
+            r.width * factor, r.height * factor
+        )
+    }
+    return SheetBounds(project(sheet), project(placement.printable), project(placement.content))
+}
+
+internal class PreviewControls {
+    var view: PdfView? = None
+    var center = Point(0.0, 0.0)
+    val ready = state(false)
+    val error = state<String?>(None)
+
+    fun zoom(factor: Double) {
+        view?.zoomAt(factor, center)
+    }
+    fun rotate() {
+        val content = view ?: return
+        content
+            .rotate(
+                when (content.turn) {
+                    case R0 -> PdfTurn.R90
+                    case R90 -> PdfTurn.R180
+                    case R180 -> PdfTurn.R270
+                    case R270 -> PdfTurn.R0
+                }
+            )
+    }
+}
+
+internal class PreviewInput(
+    val controller: PrintController,
+    val controls: PreviewControls,
+    val document: PrintDocument,
+    val page: Long,
+    val ranges: Array<PrintPageRange>,
+    val mode: PdfViewMode,
+    val fit: Boolean,
+    val placement: PrintPlacement?,
+    val onPagePresented: (Long) -> Unit
+)
+
+internal fun pdfSurface(input: PreviewInput): View = element(
+    input, { props, scope -> PreviewSurface(props, scope) },
+    key = ViewKey.Text(if (input.placement == None) "original" else "paper")
+)
+
+/** One active reader per viewport. Paper mode reuses the single-page tile pipeline and clips it. */
+private class PreviewSurface(private val props: Props<PreviewInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val area = scope.createArea(focusable = true)
+    private val paper = props.value.placement != None
+    private val view = scope
+        .pdfView(
+            area, scope.focusTarget(area),
+            PdfViewOptions(mode = props.value.mode, gestures = !paper, prefetch = !paper)
+        ) { _ -> if (scope.isMounted) props.value.controls.error.value = Some("此页预览失败。") }
+    private var previous = props.value
+    private var initial = true
+    private var presented: Long? = None
+
+    public override fun onMount() {
+        previous.controls.view = Some(view)
+        open(previous)
+    }
+
+    private fun open(input: PreviewInput) {
+        initial = true
+        presented = None
+        input.controls.ready.value = false
+        input.controls.error.value = None
+        view.open(input.document.bytes, input.document.openOptions)
+    }
+
+    public override fun update(): UiInvalidation {
+        val input = props.value
+        val old = previous
+        previous = input
+        if (input.document !== old.document) {
+            open(input)
+        } else if (!initial) {
+            if (view.displayMode != input.mode) view.setDisplayMode(input.mode)
+            if (old.page != input.page && view.currentPage != Some(input.page))
+                view.goTo(input.page)
+        }
+        return UiInvalidation.Scene
+    }
+
+    public override fun onUnmount() {
+        val controls = previous.controls
+        when (controls.view) {
+            case Some(val current) -> if (current === view) controls.view = None
+            case None -> Unit
+        }
+    }
+
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > = LayoutResult(
+        LayoutMetrics(
+            constraints
+                .constrain(
+                    Size(
+                        constraints.maxWidth ?: 480.0, constraints.maxHeight ?: 600.0
+                    )
+                )
+        ),
+        Unit
+    )
+
+    public override fun scene(context: SceneContext, layout: Unit) {
+        val box = Rect(0.0, 0.0, context.size.width, context.size.height)
+        if (box.width <= 0.0 || box.height <= 0.0) return
+        val input = props.value
+        context.draw { paint -> paint.canvas.drawRect(box, Paint(Color(0.36, 0.38, 0.42))) }
+        when (view.state) {
+            case Ready(_) -> Unit
+            else -> return
+        }
+        val bounds = box
+        when (input.placement) {
+            case Some(val placement) -> presentPaper(context, bounds, input, placement)
+
+            case None -> {
+                context.place(area, bounds)
+                view.present(context, bounds)
+                val visible = view.visiblePages()
+                context
+                    .withState { scene ->
+                        scene.clipRect(bounds)
+                        scene
+                            .draw { paint ->
+                                for (page in visible) {
+                                    if (!isSelectedPrintPage(input.ranges, page.pageIndex))
+                                        paint
+                                            .canvas
+                                            .drawRect(
+                                                page.bounds,
+                                                Paint(Color(0.28, 0.3, 0.36, 0.38))
+                                            )
+                                }
+                            }
+                    }
+            }
+        }
+        val page = view.currentPage
+        context
+            .onFrameComplete { frame ->
+                if (frame.submission ==
+                    FrameSubmission.Accepted &&
+                    scope.isMounted &&
+                    props.value ===
+                    input &&
+                    !input.controller.isClosed
+                ) {
+                    input.controls.center = Point(box.width * 0.5, box.height * 0.5)
+                    if (initial) {
+                        initial = false
+                        view.setDisplayMode(input.mode)
+                        if (input.page != 0L) view.goTo(input.page)
+                        if (!paper && input.fit) view.fitWidth()
+                        input.controls.ready.value = true
+                    } else if (!paper &&
+                        page !=
+                        None &&
+                        page!! !=
+                        input.page &&
+                        input.controller.state.currentPage ==
+                        input.page
+                    )
+                        input.controller.goTo(page!!)
+                    else if (page ==
+                        Some(input.page) &&
+                        page !=
+                        presented &&
+                        !view.isLoading &&
+                        input.controls.error.value ==
+                        None
+                    ) {
+                        presented = page
+                        input.onPagePresented(input.page)
+                    }
+                }
+            }
+    }
+
+    private fun presentPaper(
+        context: SceneContext,
+        viewport: Rect,
+        input: PreviewInput,
+        placement: PrintPlacement
+    ) {
+        val sheet = sheetBounds(viewport, placement)
+        context
+            .draw { paint ->
+                paint.canvas.drawRect(sheet.paper, Paint(Color(0.89, 0.90, 0.92)))
+                paint.canvas.drawRect(sheet.printable, Paint(Color.White))
+            }
+        if (view.currentPage != Some(input.page)) return
+        val source = input.document.pages[input.page].size
+        // The PDF view always stays at unit zoom in paper mode. Its own tile budget applies.
+        // Transform the scene, area and text semantics together without changing the plan.
+        val factor = sheet.content.width / source.width
+        if (!factor.isFinite() || factor <= 0.0) return
+        val box = Rect(0.0, 0.0, source.width, source.height)
+        context
+            .withState { scene ->
+                scene.clipRect(sheet.printable)
+                scene.translate(sheet.content.x, sheet.content.y)
+                scene.scale(factor, factor)
+                scene.place(area, box)
+                view.present(scene, box)
+            }
+    }
+}

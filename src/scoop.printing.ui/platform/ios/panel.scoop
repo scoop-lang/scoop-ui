@@ -1,0 +1,112 @@
+package scoop.printing.ui
+
+import scoop.graphics.Rect
+import scoop.printing.*
+import scoop.window.*
+import scoop.window.native.*
+
+@Extern(name = "scoop_ios_print_present")
+private fun present(
+    window: Ptr<Unit>,
+    view: Ptr<Unit>,
+    data: Ptr<Byte>,
+    count: Long,
+    name: Ptr<Byte>,
+    anchored: Int,
+    x: Double,
+    y: Double,
+    width: Double,
+    height: Double,
+    notify: FunPtr<(Ptr<Unit>, Int) -> Int>,
+    context: Ptr<Unit>
+): Long
+
+@Extern(name = "scoop_ios_print_cancel")
+private fun dismiss(serial: Long)
+
+internal fun systemDialogSupported(): Boolean = true
+
+private fun panelResult(code: Int): PrintSessionResult = when (code) {
+    case 1 -> PrintSessionResult.SystemCompleted
+    case 4 -> PrintSessionResult.Cancelled
+    case 5 -> PrintSessionResult.Indeterminate("Check the system print queue before retrying")
+    else -> panelFailure(PrintErrorKind.Backend, "UIKit printing failed")
+}
+
+internal fun startSystemDialog(
+    app: ActiveApplication,
+    window: Window,
+    document: PrintDocument,
+    options: PrintDialogOptions,
+    session: PrintSession
+) {
+    if (!document.policy.allowExternal) {
+        session.finish(panelFailure(PrintErrorKind.PermissionDenied, "PDF export is restricted"))
+        return
+    }
+    if (window.isInputBlocked || !window.isVisible) {
+        session.finish(panelFailure(PrintErrorKind.Unavailable, "inactive scene"))
+        return
+    }
+    @Unsafe {
+        val lease = try {
+            window.acquireNativeWindow()
+        } catch (error: WindowException) {
+            session.finish(panelFailure(PrintErrorKind.Unavailable, error.operation))
+            return
+        }
+        val anchor = options.anchor ?: Rect(0.0, 0.0, 0.0, 0.0)
+        val anchored = if (options.anchor == None) 0 else 1
+        val callback = foreignCallback<(Ptr<Unit>, Int) -> Int>(
+            { code: Int ->
+                lease.close()
+                session.finish(panelResult(code))
+                1
+            }, 0, ForeignCallbackMode.OneShot
+        )
+        val serial = try {
+            when (lease.handle) {
+                case UIKit(val parent, val view) ->
+                    options
+                        .title
+                        .withCString { name ->
+                            @Unsafe {
+                                return@withCString document
+                                    .bytes
+                                    .withDataPointer { bytes, count ->
+                                        @Unsafe {
+                                            return@withDataPointer present(
+                                                parent, view, bytes, count, name, anchored,
+                                                anchor.x, anchor.y, anchor.width, anchor.height,
+                                                callback.function, callback.context
+                                            )
+                                        }
+                                    }
+                            }
+                        }
+            }
+        } catch (_: Throwable) {
+            0L
+        }
+        if (serial <= 0L) {
+            releaseForeignCallback(callback)
+            lease.close()
+            val kind = if (serial == -1L)
+                PrintErrorKind.Busy
+            else if (serial == -2L)
+                PrintErrorKind.InvalidSetting
+            else if (serial == -3L) PrintErrorKind.InvalidDocument else PrintErrorKind.Unavailable
+            session.finish(panelFailure(kind, "UIKit cannot present print options"))
+        } else {
+            when (session.result) {
+                case Some(_) -> {}
+                case None ->
+                    session.cancel = Some {
+                        @Unsafe {
+                            dismiss(serial)
+                        }
+                    }
+            }
+        }
+    }
+}
