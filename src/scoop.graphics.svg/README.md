@@ -18,7 +18,7 @@
 ```toml
 [dependencies]
 "scoop:scoop.graphics" = "0.1.0"
-"scoop:scoop.graphics.svg" = "0.1.1"
+"scoop:scoop.graphics.svg" = "0.1.5"
 ```
 
 以下片段使用公开 API：
