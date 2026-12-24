@@ -22,7 +22,7 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.ui" = "0.1.5"
+"scoop:scoop.ui" = "0.1.6"
 "scoop:scoop.ui.component" = "0.1.1"
 ```
 
@@ -38,6 +38,10 @@ class Counter(scope: ComponentScope) : Component(scope) {
     public override fun render(): View = button(f"Clicked ${count.value}", { count.value += 1 })
 }
 ```
+
+## 从代码更新文本框
+
+`TextEditorState` 可供多个 `TextEditHost` 显示。同一个状态只有一个输入会话。调用 `replaceAll`、改变选区或撤销编辑时，所有已挂载的视图都会更新布局，未获焦的视图也会在下一次绘制前使用新的文本和选区。调用 `host.update` 更换状态会同时切换布局订阅，`host.close` 解除订阅。
 
 ## 自绘区域的文字选择
 

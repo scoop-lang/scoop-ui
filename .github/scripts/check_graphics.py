@@ -77,6 +77,33 @@ def main():
             )
         run("test", "src/scoop.ui", "--filter", "SelectionLifetimeTest")
         run("test", "src/scoop.ui", "--filter", "ReadOnlyGeometryTest")
+        if target.endswith("-linux-gnu"):
+            subprocess.run(
+                [
+                    "dbus-run-session",
+                    "--",
+                    "xvfb-run",
+                    "-a",
+                    driver,
+                    "test",
+                    "src/scoop.ui",
+                    "--release",
+                    "--sysroot",
+                    sdk,
+                    "--test-cone",
+                    "layout-results",
+                    "--filter",
+                    "UnfocusedEditorLayoutTest",
+                ],
+                env=dict(
+                    os.environ,
+                    GDK_BACKEND="x11",
+                    LIBGL_ALWAYS_SOFTWARE="1",
+                    SCOOP_RENDERER="gles",
+                ),
+                check=True,
+                timeout=300,
+            )
     finally:
         manifest.write_bytes(original)
 
