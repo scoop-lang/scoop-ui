@@ -54,3 +54,9 @@ session 保留所借 owner 的 native lease。cancel、owner 隐藏／最小化�
 普通 Cone 验证四种入口、类型化路径、选项快照、取消竞争、Owner／Application 范围、窗口模态内打开面板、新窗口受限，以及 owner／应用关闭等待原生使用退休。真实面板存活时验证 asyncio 定时器和 I/O 进度，无窗口应用单独覆盖。保存选择不创建文件；路径编码不经有损文本。
 
 Linux 分别验证 X11 与 Wayland 的 GTK 派发；实际 portal 与本地选择器的测试条件据实记录。Windows 完整编译 GUI 用例，SSH 仅运行可执行的非 GUI 测试，交互桌面随后验证。自动取消、原生属性查询和前台实际选择／编辑不能混写成同一验收结果。
+
+## 外部原生面板
+
+桌面宿主可以用 `scoop.window.native` 的 `ActiveApplication.acquireNativePanel(window, requestClose)` 在所属线程登记一个原生面板。登记时检查窗口归属、可见性和现有模态。同一窗口不能同时登记两个面板，也不能与阻塞它的文件对话框并存。应用级模态或文件对话框在已有面板时返回 ResourceBusy。其他窗口仍按已有规则接受输入。
+
+面板通过 `NativePanelLease.postNative` 在当前业务回调返回后展示。窗口隐藏、关闭或应用退出时触发至多一次关闭请求。原生回调应使用 `postControl` 收尾，等原生对象不再使用父窗口时调用 `close`。它释放借用、重新计算输入范围并在条件允许时恢复焦点。登记期间应用退出会等待真实释放。

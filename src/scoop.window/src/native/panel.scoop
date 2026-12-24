@@ -1,0 +1,113 @@
+package scoop.window.native
+
+import scoop.window.*
+
+/** An owner-thread registration for a native sheet presented outside the window library. */
+public class NativePanelLease internal constructor(
+    internal val window: WindowOwner,
+    private var closing: (() -> Unit)?
+) : Closeable {
+    private var application: NativeApplicationLease? = None
+    private var borrowed: NativeWindowLease? = None
+    private var closed = false
+    private var retiring = false
+
+    internal fun acquire(app: ActiveApplication, target: Window) {
+        @Unsafe {
+            val resource = app.registerNativeResource { requestClose() }
+            application = Some(resource)
+            try {
+                borrowed = Some(resource.acquireWindow(target))
+                window.application.nativePanels.add(this)
+                window.application.updateModalInput()
+            } catch (error: Throwable) {
+                close()
+                throw error
+            }
+        }
+    }
+
+    /** Borrowed until close. Only use on the owning thread. */
+    public val handle: NativeWindowHandle
+        @Unsafe get() {
+            window.application.checkThread()
+            if (closed) throw IllegalStateException(Some("native panel closed"))
+            return borrowed!!.handle
+        }
+
+    /** Defers presentation and suppresses it if a close was requested before dispatch. */
+    public fun postNative(block: () -> Unit): Boolean {
+        window.application.checkThread()
+        if (closed || retiring) return false
+        return application!!.postNative { if (!retiring) block() }
+    }
+
+    /** Cleanup dispatch stays available when the ordinary application queue is closed. */
+    public fun postControl(block: () -> Unit): Boolean {
+        window.application.checkThread()
+        if (closed) return false
+        return application!!.postControl(block)
+    }
+
+    internal fun requestClose() {
+        if (closed || retiring) return
+        retiring = true
+        val action = closing ?: return
+        closing = None
+        postControl(action)
+    }
+
+    /** Release only once the native presenter is done borrowing the parent. */
+    public override fun close() {
+        val owner = window.application
+        owner.checkThread()
+        if (closed) return
+        closed = true
+        closing = None
+        for (i in 0L..<owner.nativePanels.size) {
+            if (owner.nativePanels[i] === this) {
+                owner.nativePanels.removeAt(i)
+                break
+            }
+        }
+        try {
+            owner.updateModalInput()
+            if (!owner.exiting &&
+                !retiring &&
+                window.phase ==
+                WindowState.Open &&
+                !window.inputBlocked &&
+                !window.visibilitySuppressed &&
+                window.requestedVisible &&
+                (!window.hasModal || window.modalSession!!.phase == ModalState.Showing)
+            ) {
+                val snapshot = window.snapshot()
+                if (snapshot.visible != 0 && snapshot.minimized == 0) Window(window).requestFocus()
+            }
+        } finally {
+            borrowed?.close()
+            application?.close()
+            borrowed = None
+            application = None
+        }
+    }
+}
+
+/** Reserves one visible, interactive owner window until the panel lease is closed. */
+@Unsafe
+public fun ActiveApplication.acquireNativePanel(
+    window: Window,
+    requestClose: () -> Unit
+): NativePanelLease {
+    owner.requireRunning("native panel")
+    val target = window.owner
+    requireWindow(target.application === owner, "native panel belongs to another application")
+    owner.requireDialogOwnerAvailable(target)
+    target.requireInteractive()
+    val snapshot = target.snapshot()
+    if (snapshot.visible == 0 || snapshot.minimized != 0)
+        throw WindowException("native panel owner visibility", WindowErrorKind.InvalidState)
+    val panel = NativePanelLease(target, Some(requestClose))
+    panel.acquire(this, window)
+    return panel
+}
