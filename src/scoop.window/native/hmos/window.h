@@ -2,7 +2,7 @@
 #define SCOOP_WINDOW_HMOS_INTERNAL_H
 #include "../events.h"
 #include "../preferences.h"
-#include "include/scoop_window_hmos.h"
+#include "../egl/include/scoop_window_egl.h"
 #include <ace/xcomponent/native_interface_xcomponent.h>
 #include <arkui/native_type.h>
 #include <memory>
@@ -105,5 +105,5 @@ void swh_ax_unbind(SWHWindow *window);
 void swh_ax_refresh(SWHWindow *window);
 void swh_overlay_unbind(SWHWindow *window);
 [[noreturn]] void swh_failure(const char *message);
-extern "C" void scoop_window_hmos_scene_unbind(void *pointer);
+extern "C" void scoop_window_scene_unbind(void *pointer);
 #endif

@@ -438,3 +438,9 @@ Skia 绘制在 owner 业务事件边界执行。GtkGLArea 使用 auto-render=fal
 [scoop-ui-support](https://github.com/scoop-lang/scoop-ui-support) 使用固定源码和补丁构建 SDK，启用 GLES／EGL、Vulkan、Fontconfig／FreeType，继续复用共享 HarfBuzz／ICU／图像解码资源。普通应用只消费预编译 `.slib`、头文件和声明的 native 依赖。验收分别覆盖 Wayland 与 X11 的实际的 GLES 与 Vulkan 绘制、resize、隐藏重显、多窗口、帧需求撤销、异常及资源关闭；离屏测试不能替代实际呈现。验证记录须区分真实显示服务器、软件 GPU、合成输入及实际硬件输入。
 
 Linux 的 Primary 快捷键使用 Control；macOS 使用 Command。两者沿同一 capture／target／bubble／default 路由，平台修饰键归一之后仍检查重复组合、编辑器让行和 preventDefault。SurfaceHost 可附着 PendingConfigure 窗口，首次配置前保留内容和 dirty；隐藏重显期间暂停 demand，新的配置到来后继续，不将等待配置当作关闭。
+
+## 11. Android 呈现
+
+`arm64-v8a` 的 Android 场景为每个 SurfaceView 绑定一份带代次的 ANativeWindow。Surface 创建时持有引用，绘制设备另持一个引用，旧代次的帧放弃提交。释放时先停止该窗口的绘制请求，断开 EGLSurface 后释放对应引用。SurfaceView 的销毁回调返回之前必须停止使用旧窗口。
+
+显示节奏由主线程的 AChoreographer 帧回调驱动。仅在窗口可见且需要一帧时提交请求。回调可能晚于窗口关闭，已关闭窗口不会重入已释放的 Scoop 回调。EGL 的显示、上下文和离屏目标由现有 GLES 后端管理，应用不终止系统共享的默认显示。

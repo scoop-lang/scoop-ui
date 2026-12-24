@@ -51,7 +51,7 @@ public:
 } // namespace
 
 extern "C" {
-swh::Created scoop_window_hmos_edit_menu_create(void *pointer,
+swh::Created scoop_window_mobile_edit_menu_create(void *pointer,
                                                 SWHCallback callback,
                                                 void *context, double x,
                                                 double y, double, double height,
@@ -92,7 +92,7 @@ swh::Created scoop_window_hmos_edit_menu_create(void *pointer,
     return {nullptr, ENOMEM};
   }
 }
-int64_t scoop_window_hmos_edit_menu_add(void *pointer, int32_t role,
+int64_t scoop_window_mobile_edit_menu_add(void *pointer, int32_t role,
                                         const uint8_t *label, int64_t length) {
   auto *menu = static_cast<Menu *>(pointer);
   if (role < 4 || role > 10 || length < 0 || !label)
@@ -127,7 +127,7 @@ int64_t scoop_window_hmos_edit_menu_add(void *pointer, int32_t role,
     return ENOMEM;
   }
 }
-int64_t scoop_window_hmos_edit_menu_present(void *pointer) {
+int64_t scoop_window_mobile_edit_menu_present(void *pointer) {
   auto *menu = static_cast<Menu *>(pointer);
   int code = menu->update(menu->flags);
   if (code)
@@ -158,14 +158,14 @@ int64_t scoop_window_hmos_edit_menu_present(void *pointer) {
     return scope ? scope : code;
   return menu->show(x, std::clamp(menu->y, top, bottom - viewport));
 }
-int32_t scoop_window_hmos_edit_menu_pending(void *pointer) {
+int32_t scoop_window_mobile_edit_menu_pending(void *pointer) {
   const auto *menu = static_cast<Menu *>(pointer);
   return menu->window && menu->shown && !menu->retired;
 }
-int64_t scoop_window_hmos_edit_menu_update(void *pointer, int32_t flags) {
+int64_t scoop_window_mobile_edit_menu_update(void *pointer, int32_t flags) {
   return static_cast<Menu *>(pointer)->update(flags);
 }
-void scoop_window_hmos_edit_menu_close(void *pointer) {
+void scoop_window_mobile_edit_menu_close(void *pointer) {
   static_cast<Menu *>(pointer)->retire();
 }
 }

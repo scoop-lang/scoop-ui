@@ -47,3 +47,7 @@ release 接收 payload 与该纹理最终的原生状态；D3D12 为最后的 re
 ## 4. 验收
 
 所属 graphics Cone 使用真实 Metal／GLES／Vulkan／D3D12 验证：同设备分配、实际原生绘制与 Canvas 合成、快照后再次原生写入、跨 context 拒绝、原生 owner 的成功／失败配对和延迟释放、记录保活、异常／重入／跨线程与关闭，以及平台支持的额外 native 格式。普通 UI 沿既有 Image 绘图消费资源；没有新帧时不采集、上传、提交或呈现。视频暂停和静止的 3D 组件仍须主动停止外部生产及帧需求。
+
+## 5. Android GLES
+
+Android API 30 ARM64 与 HarmonyOS 共用 `scoop.graphics.native.egl.GLESContext` 和 Skia Ganesh GLES 3 后端。调用方在创建上下文的线程使用 EGLDisplay、EGLConfig 和 EGLSurface，默认帧缓冲使用预乘 RGBA8888 sRGB。离屏渲染可在没有窗口时使用独立的 pbuffer。

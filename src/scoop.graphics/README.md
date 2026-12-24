@@ -2,6 +2,8 @@
 
 与窗口无关的 Skia 2D 绘图库，提供路径、图像、颜色、变换、裁剪、混合与效果。CPU 离屏绘图可以独立运行；GPU 目标通过平台 native 接口与宿主设备连接。
 
+Android API 30 及以上的 ARM64 目标使用 Skia 的 CPU 绘制或 EGL 与 OpenGL ES 3。原生入口为 `scoop.graphics.native.egl.GLESContext`。窗口应用可直接通过 [scoop.surface](../scoop.surface/README.md) 管理上下文与帧时钟。
+
 ## 主要 API
 
 | 需求 | 入口 |

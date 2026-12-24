@@ -115,10 +115,10 @@ void dispatch(uv_async_t *handle) {
 } // namespace
 
 extern "C" {
-bool scoop_window_io_hmos_main_thread() {
+bool scoop_window_io_scene_main_thread() {
   return syscall(SYS_gettid) == getpid();
 }
-Created scoop_window_io_hmos_watch(void *loop, int32_t descriptor, Notify ready,
+Created scoop_window_io_scene_watch(void *loop, int32_t descriptor, Notify ready,
                                    void *readyContext, Observe observe,
                                    void *observerContext) {
   if (fcntl(descriptor, F_GETFD) < 0)
@@ -153,7 +153,7 @@ Created scoop_window_io_hmos_watch(void *loop, int32_t descriptor, Notify ready,
   }
   return {watch, 0};
 }
-void scoop_window_io_hmos_remove(void *pointer, Notify removed, void *context) {
+void scoop_window_io_scene_remove(void *pointer, Notify removed, void *context) {
   auto *watch = static_cast<Watch *>(pointer);
   watch->removed = removed;
   watch->removedContext = context;

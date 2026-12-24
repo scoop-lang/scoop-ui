@@ -2,6 +2,8 @@
 
 原生应用与窗口库，提供应用主循环、窗口生命周期、输入、菜单、文件面板、拖放、无障碍和平台交互偏好。窗口与 renderer 分离，应用可以使用自己的绘制设备，也可接入 Surface／UiHost。
 
+Android API 30 及以上支持 ARM64。把 [ScoopView](native/android/java/ScoopView.java) 及同目录配套 Java 源码纳入应用，使用 [JNI 桥](../scoop.ui.component/examples/shadcn/android/native/bridge.c) 传递窗口事件。主线程上的 `AndroidApplication` 连接一个逻辑窗口，分开处理 Activity、Surface 与焦点变化。触摸、手写笔、鼠标、输入法、纯文本剪贴板与无障碍使用 Android 系统接口。见 [Android Gallery](../scoop.ui.component/examples/shadcn/android/README.md)。
+
 Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个实例一个场景，初始化后由浏览器投递输入、截止时间和重绘。页面通过挂载结果的 close() 和 done 管理关闭。桌面多窗口和系统菜单只在相应平台提供。
 
 从 0.1.5 起，Web 窗口通过 `Window.observeWebGLContext` 通知 WebGL 2 上下文丢失与恢复。使用 Surface 时由渲染器管理这项订阅。WebGPU 的设备丢失通过应用的 `done` 报告。
@@ -23,7 +25,7 @@ Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个
 
 ```toml
 [dependencies]
-"scoop:scoop.window" = "0.1.5"
+"scoop:scoop.window" = "0.1.7"
 ```
 
 以下片段使用公开 API：
