@@ -10,6 +10,10 @@ Web 复用本地拖放。只有正在分发的真实 Contact 按下、移动或�
 
 Gallery 的树和文本编辑器可在同一 UIKit 场景内交换 `DragContent` 和 `localData`。窗口从当前触摸或笔接触开始拖动。原输入路由收到一次 `SystemOperation` 取消，随后由相同触点的位置驱动已登记的 `DropTarget`，其余触点保持各自的输入流。松手时按当前格式、效果和目标再次协商，只有目标接受实际投递才报告 `Dropped`。失焦、系统取消、源或窗口关闭时退休目标和预览。在有活动拖动且目标请求定期更新时，用窗口截止时间刷新停在边缘的拖动。跨应用数据交换另需 UIKit 的系统拖放服务。
 
+## Android 与鸿蒙场景内拖放
+
+触摸与笔沿用同一场景的接触来源。鼠标左键按下和按住期间的移动也可启动拖放，普通悬停、释放、取消和其他按钮不能启动。接管时向原鼠标路由发送一次 `SystemOperation` 取消，接下来的移动更新目标，左键释放投递。接触与鼠标不能互相完成拖动。窗口失焦、被遮挡或场景挂起时取消拖动并清除左键按下状态。
+
 ## 1. 内容、协商与接收
 
 DragFormat 为 Text／Url／Files，DragEffect 为 Copy／Move／Link。DragFormats 和 DragEffects 分别以三个 Boolean 保存当前实际可用格式和允许操作；contains／allows 查询对应项。DragContent 为 Text(String)／Url(String)／Files(Array<Path>)；文本和 URL 为自有 Unicode 值，文件为真实本地路径，不读取文件内容或把进程内对象编码为数据。

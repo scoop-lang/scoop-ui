@@ -1476,6 +1476,8 @@ KeepVisible 默认保留吸顶区下方第一实际阅读行的 key 和项内偏
 
 `TreeDrag<T>` 由 onDrop、allowDrop、enabled、expandDelay 和可选 content／onStart／onEnter／onOver／onLeave／onEnd 配置，经 TreeProps／TreeBuilder.drag 接入。默认传递节点文字及同模型的类型化 localData，拖动一节点及整棵子树；独立行内控件沿原输入消费规则处理。
 
+可拖动行使用 [触摸长按拖出](SCOOP-UI-DRAG-DROP-SPEC.md#31-touchpen-来源)。轻触按普通行规则选择，滑动交给视口滚动。手指在同一行保持 500 ms、移动不超过 8 个逻辑像素后，再相对长按位置移动至少 4 个逻辑像素才拖动节点。长按后直接松手不选择或移动节点。长按识别前移出、第二触点、取消、禁用或卸载均撤销候选。普通行和吸顶行使用相同规则。鼠标和笔保留原来的拖动方式。
+
 `TreeState.dropTarget(source, target, position)` 返回当前合法的 `TreeDrop<T>`，其中 position 为 Before／Inside／After，parent 和 before 使用稳定 key；before=None 表示追加。After 位于目标整个子树后的同级位置。拒绝自身／后代环、失效 key、禁用节点、不可拖动来源、叶节点 Inside 及无变化移动；排序期间拒绝 Before／After。Inside Deferred 只表达业务追加意图，不伪造数值索引。
 
 组件使用真实行高解析上下间隙和中部，按当前数据再次判断落点。多列不把非树列的 x 坐标解释为层级缩进。吸顶行保持相同来源、目标和业务回调。悬停 Inside 经一次性 deadline 展开，并沿普通加载路径取子项；正文上下边缘复用原 ScrollState 自动滚动，吸顶遮挡区不是上边缘热区。离开、失效、隐藏窗口或卸载撤销反馈与定时任务。
