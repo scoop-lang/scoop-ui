@@ -1,0 +1,256 @@
+package scoop.input
+
+import scoop.math.*
+import scoop.platform.time.MonotonicInstant
+import scoop.test.*
+import scoop.time.Duration
+
+private fun time(ms: Int): InputTime = InputTime.Event(MonotonicInstant(42L, ms * 1000000))
+
+private fun finger(
+    id: Long,
+    x: Double,
+    y: Double = 0.0,
+    ms: Int = 0,
+    frame: Long? = None,
+    device: Long = 5L,
+    scale: Double = 2.0
+): ContactState {
+    val side = ModifierSides(None, None)
+    val modifiers = Modifiers(false, false, false, false, false, false, side, side, side, side)
+    val pointer = PointerState(
+        LogicalPosition(x, y), PhysicalPosition(x * scale, y * scale),
+        scale, modifiers, time(ms), Some(DeviceId(device))
+    )
+    return ContactState(ContactId(id), ContactKind.Touch, pointer, frameId = frame)
+}
+
+private fun pair(): TransformGestureRecognizer {
+    val r = TransformGestureRecognizer()
+    r.contact(ContactEvent.Began(finger(1L, -50.0)))
+    r.contact(ContactEvent.Began(finger(2L, 50.0)))
+    return r
+}
+
+@Test
+private class InputRecognitionTest {
+    @Test
+    fun `one frame carries a single transform across the legacy gesture channels`() {
+        val r = pair()
+        r.contact(ContactEvent.Moved(finger(2L, 30.0, 110.0, 50, Some(2L))))
+        r.contact(ContactEvent.Moved(finger(1L, 30.0, -90.0, 50, Some(2L))))
+        val events = r.flush()
+        assertEquals(2L, events.size)
+        assertEquals(GesturePhase.Began, events[0L].phase)
+        assertEquals(GestureKind.Magnify, events[0L].kind)
+        assertEquals(GestureKind.Rotate, events[1L].kind)
+        assertEquals(InputOrigin.Derived, events[0L].origin)
+        assertEquals(events[0L].state, events[1L].state)
+        assertEquals(None, events[1L].transformDelta)
+        val delta = events[0L].transformDelta!!
+        assertEquals(2.0, delta.scale)
+        assertTrue(abs(PI / 2.0 - delta.rotation) < 0.0001)
+        assertEquals(30.0, delta.panX)
+        assertEquals(10.0, delta.panY)
+        assertEquals(PhysicalPosition(60.0, 20.0), events[0L].state.physicalPosition)
+        assertEquals(2L, events[0L].state.touchTransform!!.fingerCount)
+        assertEquals(Some(DeviceId(5L)), events[0L].state.deviceId)
+        assertEquals(0L, r.flush().size)
+        val end = r.contact(ContactEvent.Ended(finger(1L, 30.0, -90.0, 60)))
+        assertEquals(2L, end.size)
+        assertEquals(GesturePhase.Ended, end[1L].phase)
+        assertFalse(r.isActive)
+    }
+
+    @Test
+    fun `threshold accumulates and equal moves produce one pan then a discrete swipe`() {
+        val r = pair()
+        for (offset in [1.0, 2.0, 80.0]) {
+            r.contact(ContactEvent.Moved(finger(1L, -50.0 + offset, ms = 40)))
+            r.contact(ContactEvent.Moved(finger(2L, 50.0 + offset, ms = 40)))
+            val changes = r.flush()
+            if (offset < 4.0)
+                assertEquals(0L, changes.size)
+            else {
+                assertEquals(Some(GestureDelta(panX = 80.0)), changes[0L].transformDelta)
+                assertEquals(InputVector(2000.0, 0.0), changes[0L].state.touchTransform!!.velocity)
+            }
+        }
+        val end = r.contact(ContactEvent.Ended(finger(1L, 30.0, ms = 80)))
+        assertEquals(3L, end.size)
+        assertEquals(GesturePhase.Ended, end[0L].phase)
+        when (end[2L]) {
+            case Swipe(_, val x, val y) -> {
+                assertEquals(1.0, x)
+                assertEquals(0.0, y)
+            }
+
+            else -> fail()
+        }
+        assertEquals(0L, r.contact(ContactEvent.Ended(finger(2L, 130.0, ms = 90))).size)
+    }
+
+    @Test
+    fun `frame tokens partition adjacent moves and slow pans do not swipe`() {
+        val r = pair()
+        r.contact(ContactEvent.Moved(finger(1L, -30.0, ms = 20, frame = Some(1L))))
+        val first = r.contact(ContactEvent.Moved(finger(2L, 70.0, ms = 60, frame = Some(2L))))
+        assertEquals(2L, first.size)
+        assertEquals(time(20), first[0L].state.time)
+        assertEquals(GesturePhase.Changed, r.flush()[0L].phase)
+        r.contact(ContactEvent.Moved(finger(1L, 60.0, ms = 600)))
+        r.contact(ContactEvent.Moved(finger(2L, 160.0, ms = 600)))
+        r.flush()
+        assertEquals(2L, r.contact(ContactEvent.Ended(finger(1L, 60.0, ms = 650))).size)
+    }
+
+    @Test
+    fun `handoff rebases all contacts without resetting cumulative output`() {
+        val r = pair()
+        r.contact(ContactEvent.Moved(finger(2L, 150.0)))
+        assertEquals(2.0, r.flush()[0L].state.touchTransform!!.scale)
+        assertEquals(0L, r.contact(ContactEvent.Began(finger(3L, 50.0, 100.0))).size)
+        r.contact(ContactEvent.Moved(finger(3L, 60.0, 100.0)))
+        r.contact(ContactEvent.Moved(finger(1L, -40.0)))
+        r.contact(ContactEvent.Moved(finger(2L, 160.0)))
+        val sample = r.flush()[0L].state.touchTransform!!
+        assertEquals(3L, sample.fingerCount)
+        assertEquals(1.0, sample.delta.scale)
+        assertEquals(2.0, sample.scale)
+        assertEquals(60.0, sample.panX)
+        assertEquals(0L, r.contact(ContactEvent.Ended(finger(1L, -40.0))).size)
+        assertEquals(2L, r.activeContacts().size)
+        assertTrue(r.isActive)
+        val cancelled = r.cancel(time(40))
+        assertEquals(2L, cancelled.size)
+        assertEquals(GesturePhase.Cancelled, cancelled[0L].phase)
+        assertEquals(0L, r.cancel(time(41)).size)
+        assertEquals(0L, r.contact(ContactEvent.Moved(finger(3L, 1.0))).size)
+    }
+
+    @Test
+    fun `rotation follows the short arc through the angle boundary`() {
+        val r = pair()
+        for (y in [1.0, -1.0]) {
+            r.contact(ContactEvent.Moved(finger(1L, 50.0, -y)))
+            r.contact(ContactEvent.Moved(finger(2L, -50.0, y)))
+            val sample = r.flush()[0L].state.touchTransform!!
+            if (y < 0.0) {
+                assertTrue(sample.rotation > PI)
+                assertTrue(sample.delta.rotation > 0.0 && sample.delta.rotation < 0.05)
+            }
+        }
+    }
+
+    @Test
+    fun `pens foreign devices and unknown ids cannot start a transform`() {
+        val r = TransformGestureRecognizer()
+        val a = finger(1L, 0.0)
+        val pen = ContactState(
+            ContactId(3L), ContactKind.Pen, a.pointer, Some(0.5),
+            Some(PenState(Some(-12.0), None, Some(true)))
+        )
+        r.contact(ContactEvent.Began(a))
+        r.contact(ContactEvent.Began(pen))
+        r.contact(ContactEvent.Began(finger(2L, 50.0, device = 6L)))
+        r.contact(ContactEvent.Moved(finger(4L, 80.0)))
+        assertEquals(1L, r.activeContacts().size)
+        assertEquals(0L, r.flush().size)
+        assertEquals(Some(true), pen.pen!!.eraser)
+        assertEquals(None, a.pen)
+    }
+
+    @Test
+    fun `loss of a valid basis or scale cancels without nonfinite output`() {
+        val r = pair()
+        r.contact(ContactEvent.Moved(finger(1L, -70.0)))
+        r.flush()
+        r.contact(ContactEvent.Moved(finger(2L, -70.0)))
+        assertEquals(GesturePhase.Cancelled, r.flush()[0L].phase)
+        val second = pair()
+        second.contact(ContactEvent.Moved(finger(1L, -70.0)))
+        second.flush()
+        val end = second.contact(ContactEvent.Moved(finger(1L, -74.0, scale = 1.0)))
+        assertEquals(GesturePhase.Cancelled, end[0L].phase)
+        assertEquals(None, fitContactTransform([], []))
+        assertFailsWith<IllegalArgumentException> { TransformGestureRecognizer(Double.NaN) }
+    }
+
+    @Test
+    fun `double tap pairs only nearby consecutive releases and long press runs once`() {
+        val r = TapGestureRecognizer()
+        r.contact(ContactEvent.Began(finger(1L, 0.0)))
+        val a = finger(1L, 2.0, ms = 10)
+        assertEquals(Some(TapEvent.Tap(a)), r.contact(ContactEvent.Ended(a)))
+        r.contact(ContactEvent.Began(finger(2L, 3.0, ms = 40)))
+        val b = finger(2L, 3.0, ms = 80)
+        assertEquals(Some(TapEvent.DoubleTap(b)), r.contact(ContactEvent.Ended(b)))
+        val c = finger(1L, 0.0, ms = 100)
+        r.contact(ContactEvent.Began(c))
+        assertEquals(Some(time(600).mark()), r.deadline)
+        assertEquals(None, r.advance(time(599).mark()))
+        assertEquals(Some(TapEvent.LongPress(c)), r.advance(time(600).mark()))
+        assertEquals(None, r.deadline)
+        assertEquals(None, r.contact(ContactEvent.Ended(finger(1L, 0.0, ms = 700))))
+    }
+
+    @Test
+    fun `drag or a second finger disarms pending taps`() {
+        val r = TapGestureRecognizer()
+        val a = finger(1L, 0.0)
+        r.contact(ContactEvent.Began(a))
+        r.contact(ContactEvent.Moved(finger(1L, 13.0)))
+        assertEquals(None, r.contact(ContactEvent.Ended(a)))
+        r.contact(ContactEvent.Began(a))
+        r.contact(ContactEvent.Began(finger(2L, 10.0)))
+        r.contact(ContactEvent.Cancelled(ContactId(2L), PointerCancelReason.FocusLost, time(10)))
+        assertEquals(None, r.contact(ContactEvent.Ended(a)))
+        assertFalse(r.isPending)
+    }
+
+    @Test
+    fun `velocity and relative motion reset across discontinuities`() {
+        val v = VelocityTracker()
+        v.add(LogicalPosition(0.0, 0.0), time(0))
+        v.add(LogicalPosition(1.0, 4.0), time(50))
+        v.add(LogicalPosition(5.0, 4.0), time(50))
+        assertEquals(InputVector(100.0, 80.0), v.value())
+        v.add(LogicalPosition(8.0, 1.0), time(180))
+        assertEquals(InputVector(0.0, 0.0), v.value())
+        v.add(LogicalPosition(10.0, 2.0), time(100))
+        assertEquals(InputVector(0.0, 0.0), v.value())
+        assertFailsWith<IllegalArgumentException> { VelocityTracker(Duration.milliseconds(0L)) }
+        val r = RelativeMotionTracker()
+        val a = finger(1L, 80.0).pointer
+        assertEquals(None, r.update(PointerEvent.Entered(a)))
+        assertEquals(
+            Some(InputVector(10.0, 0.0)),
+            r.update(PointerEvent.Moved(finger(1L, 90.0).pointer))
+        )
+        assertEquals(None, r.update(PointerEvent.Moved(finger(1L, 90.0, device = 4L).pointer)))
+        r.update(PointerEvent.Left(a))
+        assertEquals(None, r.update(PointerEvent.Moved(a)))
+    }
+
+    @Test
+    fun `device inventory remains distinct from backend features and policy`() {
+        val caps = inputCapabilities()
+        assertEquals(None, caps.devices.present(InputDeviceKind.Touchscreen))
+        assertFalse(caps.touchGesturesEnabled)
+        assertEquals(InputSupport.Unsupported, caps.pointer.rawMotion)
+        val withScreen = inputCapabilities(InputDevices(touchscreen = Some(true)), true)
+        assertEquals(Some(true), withScreen.devices.touchscreen)
+        assertEquals(caps.touchscreenGestures, withScreen.touchscreenGestures)
+        assertEquals(caps.touch.multiTouch == InputSupport.Native, withScreen.touchGesturesEnabled)
+        assertEquals(InputSupport.Unsupported, caps.touchpadGestures.pan)
+        assertEquals(
+            Some(GestureDelta(scale = 1.25)),
+            GestureEvent
+                .Magnify(
+                    finger(1L, 0.0).pointer,
+                    GesturePhase.Changed, 0.25
+                )
+                .transformDelta
+        )
+    }
+}

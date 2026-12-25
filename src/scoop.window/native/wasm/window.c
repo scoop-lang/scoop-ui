@@ -227,9 +227,13 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
       release(id);
     } else if (kind === 14 && down && !canvas.hasPointerCapture(id)) {
       cancel(id,false);
+    } else if (source === 2 && !down && kind === 12 && !e.buttons) {
+      kind = 18; // In-range pen motion has no contact lifetime.
     } else if (source && !down) return;
     send(kind,[x,y,flags(e),e.button,down?.count,e.deltaX,e.deltaY,e.deltaMode,id,source,e.pressure,
-               +(down?.button === 0 && !!(e.buttons & 1))],[],kind === 16 ? e : undefined);
+               +(down?.button === 0 && !!(e.buttons & 1)),e.tiltX,e.tiltY,
+               +(e.button===5 || down?.button===5 || !!(e.buttons & 32)),
+               +(Number.isFinite(e.tiltX) && Number.isFinite(e.tiltY))],[],kind === 16 ? e : undefined);
   };
   ["pointerdown","pointerup","pointermove","pointerenter","pointerleave"].forEach((name,i) =>
     listen(canvas,name,e => pointer(i+10,e)));
@@ -289,6 +293,7 @@ EM_JS(double, window_field, (int key), {
     case -7: return +document.hidden;
     case -8: return +matchMedia("(prefers-color-scheme: dark)").matches;
     case -9: return +/Mac|iPhone|iPad/.test(navigator.platform);
+    case -11: return navigator.maxTouchPoints ?? -1;
     case -10: return +matchMedia("(prefers-reduced-motion: reduce)").matches;
     default: return +w.fields[key] || 0;
   }

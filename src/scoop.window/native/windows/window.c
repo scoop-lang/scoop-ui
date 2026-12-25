@@ -167,6 +167,9 @@ LRESULT CALLBACK sw_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     sw_emit(window, 2);
     return 0;
   }
+  case WM_DEVICECHANGE:
+    sw_emit(window, SWDevicesChanged);
+    break;
   case WM_DISPLAYCHANGE:
     if (window->fullscreen && !IsIconic(hwnd)) {
       int64_t status = sw_fit_fullscreen(window);

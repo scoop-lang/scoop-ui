@@ -22,7 +22,7 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.ui" = "0.1.6"
+"scoop:scoop.ui" = "0.1.9"
 "scoop:scoop.ui.component" = "0.1.1"
 ```
 
@@ -66,6 +66,7 @@ render 描述当前界面，事件动作在执行时读取当前 State。读取�
 ## 示例与参考
 
 - [自绘控件示例](examples/custom/README.md)
+- [输入与手势](../scoop.input/README.md) 提供组合变换与速度计算，UI 负责坐标转换、触点认领、命中及冲突处理。
 - [手势示例](examples/gestures/README.md)
 - [拖放示例](examples/drop-target/README.md)
 - [UI 规范](../../docs/specs/SCOOP-UI-SPEC.md)

@@ -320,7 +320,7 @@ SWEvent *sw_event(SWWindow *window, int32_t kind) {
   event->header.window = window->identity;
   event->header.kind = kind;
   if (kind == SWKeyboard || kind == SWPointer || kind == SWContact ||
-      kind == SWGesture)
+      kind == SWGesture || kind == SWPenHover)
     sw_stamp_event(&event->header);
   return event;
 }

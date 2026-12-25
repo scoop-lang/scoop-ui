@@ -19,13 +19,21 @@ Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个
 | 拖放 | 来源与目标、类型化数据、操作结果 |
 | 无障碍与原生借用 | 语义树、文本／集合几何、native handle lease |
 
+## 输入与手势
+
+0.1.10 通过公开导入兼容原有输入 API。[scoop.input](../scoop.input/README.md) 统一定义键盘、指针、滚轮、触点、手写笔、手势及能力。窗口继续拥有事件队列与系统输入上下文。
+
+读取 `window.inputCapabilities` 区分平台能力、已连接设备和窗口策略。调用 `window.setTouchGesturesEnabled(true)` 开启直接触摸变换。应用可使用跨平台的 `observeGestures`，在桌面上也可直接处理 `WindowEvent.Gesture`。`event.transformDelta` 每次组合更新只返回一个增量，`event.state.touchTransform` 包含累计位移、比例、角度、速度和手指数量。示例见 [chrome](examples/chrome/README.md)。
+
+用 `observeTaps` 接收点按、双击和长按，`observeRelativeMotion` 接收窗口内指针移动量，`observePenHover` 接收笔悬停，`observeInputDevices` 接收设备快照变化。所有订阅都可独立关闭。
+
 ## 依赖与入门
 
 在应用的 `Cone.toml` 中声明直接使用的库：
 
 ```toml
 [dependencies]
-"scoop:scoop.window" = "0.1.9"
+"scoop:scoop.window" = "0.1.10"
 ```
 
 以下片段使用公开 API：

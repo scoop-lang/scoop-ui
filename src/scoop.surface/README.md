@@ -28,10 +28,15 @@ SCOOP_RENDERER_DEBUG=1 scoop run src/scoop.surface --example basics --release
 
 ```toml
 [overrides]
+"scoop:scoop.input" = { path = "src/scoop.input" }
 "scoop:scoop.graphics" = { path = "src/scoop.graphics" }
 "scoop:scoop.window" = { path = "src/scoop.window" }
 "scoop:scoop.surface" = { path = "src/scoop.surface" }
 ```
+
+## 触屏手势路由
+
+Surface 保留触点的命中与认领。窗口启用触屏手势时，应用可以接收派生的组合变换。Surface 只把系统识别的手势送入原生手势路由，避免同一批触点在控件层重复执行。参见 [scoop.input](../scoop.input/README.md)。
 
 ## 选择 WebGPU
 
@@ -71,8 +76,8 @@ await app.done
 ```toml
 [dependencies]
 "scoop:scoop.graphics" = "0.1.6"
-"scoop:scoop.window" = "0.1.7"
-"scoop:scoop.surface" = "0.1.7"
+"scoop:scoop.window" = "0.1.10"
+"scoop:scoop.surface" = "0.1.11"
 ```
 
 以下片段使用公开 API：

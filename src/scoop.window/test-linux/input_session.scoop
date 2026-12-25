@@ -1,0 +1,165 @@
+package scoop.window
+
+import scoop.test.*
+import scoop.time.Duration
+import scoop.platform.time.MonotonicTimeSource
+
+@Test
+private class LinuxInputSessionTest {
+    @Test(useProcess = true)
+    fun `dispatch keeps raw contacts while recognizing transforms and scheduling taps`() {
+        val handler = InputSessionProbe()
+        Application().run(handler)
+        assertEquals(19, handler.raw)
+        assertEquals(8, handler.events)
+        assertEquals(8, handler.observed)
+        assertEquals(2, handler.cancellations)
+        assertEquals(1, handler.holds)
+    }
+
+    @Test
+    fun `native stylus fields preserve missing axes and the frame token`() {
+        val data = NativeContactData(
+            7L, 0L, 0L, 1, 1, 0, 0, 1,
+            12.0, 20.0, 24.0, 40.0, 2.0, 0.25, 8L, 1, 13, -17.0, 0.0
+        )
+        when (copyContactEvent(NativeEventHeader(1L, 21, 1L, 0L), data)) {
+            case Moved(val state) -> {
+                assertEquals(ContactKind.Pen, state.kind)
+                assertEquals(Some(0.25), state.pressure)
+                assertEquals(Some(PenState(Some(-17.0), None, Some(true))), state.pen)
+                assertEquals(Some(8L), state.frameId)
+            }
+
+            else -> fail()
+        }
+    }
+}
+
+private class InputSessionProbe : ApplicationHandler {
+    var raw = 0
+    var events = 0
+    var observed = 0
+    var holds = 0
+    var cancellations = 0
+    private var disableOnBegin = false
+    private var insideGesture = false
+    private var sent = false
+    private var window: Window? = None
+
+    private fun touch(id: Long, x: Double): ContactState {
+        val side = ModifierSides(None, None)
+        val mods = Modifiers(false, false, false, false, false, false, side, side, side, side)
+        return ContactState(
+            ContactId(id),
+            ContactKind.Touch,
+            PointerState(
+                LogicalPosition(x, 40.0), PhysicalPosition(x, 40.0), 1.0, mods,
+                InputTime.Observed(MonotonicTimeSource.now())
+            )
+        )
+    }
+
+    private fun send(owner: WindowOwner, event: ContactEvent) {
+        owner.application.deliverWindow(owner, WindowEvent.Contact(event))
+    }
+
+    private fun pinch(owner: WindowOwner) {
+        send(owner, ContactEvent.Began(touch(1L, 30.0)))
+        send(owner, ContactEvent.Began(touch(2L, 90.0)))
+        send(owner, ContactEvent.Moved(touch(1L, 10.0)))
+        send(owner, ContactEvent.Moved(touch(2L, 110.0)))
+        send(owner, ContactEvent.Ended(touch(1L, 10.0)))
+        send(owner, ContactEvent.Ended(touch(2L, 110.0)))
+    }
+
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case Resumed -> {
+                val target = application
+                    .createWindow(
+                        windowAttributes {
+                            requestActivation = false
+                            size = LogicalSize(180.0, 100.0)
+                        }
+                    )
+                window = Some(target)
+                application
+                    .setControlFlow(
+                        ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.seconds(10L))
+                    )
+                target.requestRedraw()
+            }
+
+            case NewEvents(StartCause.Deadline) -> fail(Some("input session timeout"))
+
+            case Window(_, WindowEvent.RedrawRequested) -> {
+                if (sent) return
+                sent = true
+                assertTrue(
+                    application
+                        .proxy()
+                        .post { active ->
+                            val target = window!!
+                            val caps = target.inputCapabilities
+                            assertEquals(InputSupport.Derived, caps.touchscreenGestures.magnify)
+                            assertEquals(InputSupport.Native, caps.touchpadGestures.magnify)
+                            assertFalse(caps.touchGesturesEnabled)
+                            when (caps.devices.touchscreen) {
+                                case Some(val present) ->
+                                    println(f"GTK seat touchscreen=${present}")
+                                case None -> {}
+                            }
+                            target.observeGestures { _ -> observed += 1 }
+                            val closed = target.observeGestures { _ -> fail() }
+                            closed.close()
+                            closed.close()
+                            pinch(target.owner)
+                            assertEquals(0, observed)
+                            target.setTouchGesturesEnabled(true)
+                            assertTrue(target.inputCapabilities.touchGesturesEnabled)
+                            target
+                                .observeTaps { value ->
+                                    when (value) {
+                                        case LongPress(_) -> {
+                                            holds += 1
+                                            active.requestExit()
+                                        }
+
+                                        else -> fail()
+                                    }
+                                }
+                            pinch(target.owner)
+                            disableOnBegin = true
+                            val owner = target.owner
+                            send(owner, ContactEvent.Began(touch(1L, 30.0)))
+                            send(owner, ContactEvent.Began(touch(2L, 90.0)))
+                            send(owner, ContactEvent.Moved(touch(1L, 10.0)))
+                            send(owner, ContactEvent.Moved(touch(2L, 110.0)))
+                            owner.inputs!!.finish()
+                            assertFalse(target.inputCapabilities.touchGesturesEnabled)
+                            send(owner, ContactEvent.Ended(touch(1L, 10.0)))
+                            send(owner, ContactEvent.Ended(touch(2L, 110.0)))
+                            send(owner, ContactEvent.Began(touch(3L, 50.0)))
+                        }
+                )
+            }
+
+            case Window(_, WindowEvent.Contact(_)) -> raw += 1
+
+            case Window(_, WindowEvent.Gesture(val value)) -> {
+                assertEquals(InputOrigin.Derived, value.origin)
+                assertEquals(2L, value.state.touchTransform!!.fingerCount)
+                assertFalse(insideGesture)
+                insideGesture = true
+                if (disableOnBegin && value.phase == GesturePhase.Began)
+                    window!!.setTouchGesturesEnabled(false)
+                if (value.phase == GesturePhase.Cancelled) cancellations += 1
+                events += 1
+                insideGesture = false
+            }
+
+            else -> {}
+        }
+    }
+}

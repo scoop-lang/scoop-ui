@@ -26,14 +26,28 @@ internal fun ApplicationOwner.pump(stage: Int) {
             while (count < 64) {
                 val pointer = nativeNextEvent(native!!) ?: break
                 try {
-                    when (copyNativeEvent(pointer)) {
-                        case Some(val event) ->
-                            events
-                                .add(
-                                    NativeDelivery(event, copyNativeInput(pointer))
-                                )
-                        case None -> {}
-                    }
+                    val header = nativeEventHeader(pointer)
+                    if (header.kind == 24) {
+                        events.add(NativeDelivery.DevicesChanged)
+                    } else if (header.kind == 23) {
+                        when (copyContactEvent(header, nativeEventContact(pointer))) {
+                            case Moved(val state) ->
+                                events
+                                    .add(
+                                        NativeDelivery
+                                            .Hover(
+                                                WindowId(header.window),
+                                                PenHover(state.pointer, state.pen)
+                                            )
+                                    )
+                            else -> {}
+                        }
+                    } else
+                        when (copyNativeEvent(pointer)) {
+                            case Some(val event) ->
+                                events.add(NativeDelivery.Event(event, copyNativeInput(pointer)))
+                            case None -> {}
+                        }
                 } finally {
                     nativeEventRelease(pointer)
                 }
@@ -87,7 +101,29 @@ internal fun ApplicationOwner.pump(stage: Int) {
             deliver(ApplicationEvent.NewEvents(cause))
             if (initial) deliver(ApplicationEvent.Resumed)
             for (event in events)
-                dispatchNative(event.event, event.input)
+                when (event) {
+                    case Event(val value, val input) -> dispatchNative(value, input)
+                    case DevicesChanged ->
+                        deliverBusiness {
+                            for (window in windows)
+                                when (window.inputs) {
+                                    case Some(val session) -> session.inventoryChanged = true
+                                    case None -> {}
+                                }
+                        }
+                    case Hover(val id, val sample) ->
+                        deliverBusiness {
+                            when (findWindow(id.value)) {
+                                case Some(val window) ->
+                                    if (!window.inputBlocked) window.inputs?.hover?.emit(sample)
+                                case None -> {}
+                            }
+                        }
+                }
+            deliverBusiness {
+                for (window in windows.toArray())
+                    window.inputs?.finish()
+            }
             for (block in business)
                 deliverBusiness(block)
             for (delivery in timed)
@@ -140,9 +176,14 @@ internal fun ApplicationOwner.deliverWindow(
                 var ready = !window.inputBlocked || modalInputAllowed(event)
                 when (event) {
                     case GeometryChanged(val value) -> {
+                        val rescaled = window.metrics !=
+                            None &&
+                            window.metrics!!.scaleFactor !=
+                            value.scaleFactor
                         window.metrics = Some(value)
                         window.phase = WindowState.Open
                         window.notifyActivity()
+                        if (rescaled) window.inputs?.cancel()
                     }
 
                     case Focused(_) -> window.notifyActivity()
@@ -162,6 +203,7 @@ internal fun ApplicationOwner.deliverWindow(
                     when (window.pendingSystemCancellation) {
                         case Some(val time) -> {
                             window.pendingSystemCancellation = None
+                            window.inputs?.cancel()
                             if (window.phase == WindowState.Open && !exiting)
                                 handler!!
                                     .onEvent(
@@ -181,7 +223,20 @@ internal fun ApplicationOwner.deliverWindow(
                                     )
                         }
 
-                        case None -> {}
+                        case None ->
+                            when (event) {
+                                case Contact(val value) ->
+                                    if (!window.inputBlocked) window.inputs?.contact(value)
+                                case Gesture(val value) -> window.inputs?.gestures?.emit(value)
+                                case Pointer(
+                                    PointerEvent.Cancelled(PointerCancelReason.SystemOperation, _)
+                                ) -> window.inputs?.cancel()
+                                case Pointer(val value) -> window.inputs?.pointer(value)
+                                case Focused(false) -> window.inputs?.cancel()
+                                case Occluded(true) -> window.inputs?.cancel()
+                                case InputBlockedChanged(true) -> window.inputs?.cancel()
+                                else -> {}
+                            }
                     }
                 }
             }

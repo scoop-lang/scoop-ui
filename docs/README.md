@@ -26,7 +26,7 @@
 | 菜单与托盘 | [菜单](specs/SCOOP-WINDOW-MENUS-SPEC.md) · [托盘](specs/SCOOP-TRAY-SPEC.md) | [菜单组件](specs/SCOOP-UI-NATIVE-MENUS-SPEC.md) · [托盘组件](specs/SCOOP-UI-TRAY-SPEC.md) |
 | 桌面服务 | [任务栏与 Dock](specs/SCOOP-DESKTOP-SPEC.md) · [系统通知](specs/SCOOP-DESKTOP-NOTIFICATION-SPEC.md) | [桌面集成](specs/SCOOP-UI-DESKTOP-INTEGRATION-SPEC.md) |
 | 打印 | [无界面打印](https://github.com/scoop-lang/scoop-base-cones/blob/main/docs/specs/SCOOP-PRINTING-SPEC.md) · [打印 UI](specs/SCOOP-PRINTING-UI-SPEC.md) | [设计与实施](printing/PLAN.md) · [验证记录](printing/VALIDATION.md) · [跨平台打印调研](ui/PRINTING-RESEARCH.md) |
-| 输入与辅助功能 | [拖放](specs/SCOOP-WINDOW-DRAG-DROP-SPEC.md) · [文本输入](specs/SCOOP-WINDOW-TEXT-INPUT-PURPOSE-SPEC.md) · [无障碍](specs/SCOOP-WINDOW-ACCESSIBILITY-SPEC.md) | [输入边界](ui/interaction-polish/INPUT-BOUNDARY.md) |
+| 输入与辅助功能 | [跨平台输入与手势](../src/scoop.input/README.md) · [拖放](specs/SCOOP-WINDOW-DRAG-DROP-SPEC.md) · [文本输入](specs/SCOOP-WINDOW-TEXT-INPUT-PURPOSE-SPEC.md) · [无障碍](specs/SCOOP-WINDOW-ACCESSIBILITY-SPEC.md) | [输入边界](ui/interaction-polish/INPUT-BOUNDARY.md) |
 
 ## 实施与验证
 

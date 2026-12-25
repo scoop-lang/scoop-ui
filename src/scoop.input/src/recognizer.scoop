@@ -1,0 +1,279 @@
+package scoop.input
+
+import scoop.math.*
+import scoop.time.Duration
+
+private class Finger(val id: ContactId, var point: LogicalPosition) {
+    var origin = point
+    var pending = false
+}
+
+/** One recognizer per independent input domain. Feed changes in order, flush once per
+ * native input frame, and cancel on loss of the input domain. No timer or window required. */
+public class TransformGestureRecognizer public constructor(
+    private val threshold: Double = 4.0,
+    private val swipeDistance: Double = 48.0,
+    private val swipeDuration: Duration = Duration.milliseconds(500L)
+) {
+    private val fingers = ArrayList<Finger>()
+    private val velocity = VelocityTracker()
+    private var latest: PointerState? = None
+    private var started: InputTime? = None
+    private var active = false
+    private var dirty = false
+    private var pendingFrame: Long? = None
+    private var canSwipe = false
+    private var scale = 1.0
+    private var rotation = 0.0
+    private var panX = 0.0
+    private var panY = 0.0
+    private var previous = GestureDelta()
+    private var center = LogicalPosition(0.0, 0.0)
+
+    init {
+        if (!threshold.isFinite() ||
+            threshold <
+            0.0 ||
+            !swipeDistance.isFinite() ||
+            swipeDistance <=
+            0.0 ||
+            swipeDuration <=
+            Duration.milliseconds(0L)
+        )
+            throw IllegalArgumentException(Some("invalid gesture thresholds"))
+    }
+
+    public val isActive: Boolean get() = active
+
+    /** Contact identities in the current basis. A new snapshot is returned on each call. */
+    public fun activeContacts(): Array<ContactId> {
+        val ids = ArrayList<ContactId>()
+        for (f in fingers)
+            ids.add(f.id)
+        return ids.toArray()
+    }
+
+    private fun find(id: ContactId): Long {
+        for (j in 0L..<fingers.size)
+            if (fingers[j].id == id) return j
+        return -1L
+    }
+
+    private fun clear() {
+        fingers.clear()
+        latest = None
+        started = None
+        dirty = false
+        active = false
+        velocity.reset()
+    }
+
+    private fun rebase() {
+        previous = GestureDelta()
+        dirty = false
+        var x = 0.0
+        var y = 0.0
+        for (f in fingers) {
+            f.origin = f.point
+            f.pending = false
+            x += f.point.x / fingers.size.toDouble()
+            y += f.point.y / fingers.size.toDouble()
+        }
+        center = LogicalPosition(x, y)
+    }
+
+    private fun emit(
+        out: ArrayList<GestureEvent>,
+        phase: GesturePhase,
+        delta: GestureDelta,
+        time: InputTime
+    ) {
+        val pointer = latest ?: return
+        val transform = GestureTransform(
+            fingers.size,
+            delta,
+            scale,
+            rotation,
+            panX,
+            panY,
+            velocity.value()
+        )
+        val dpi = pointer.scaleFactor
+        val state = PointerState(
+            center, PhysicalPosition(center.x * dpi, center.y * dpi), dpi,
+            pointer.modifiers, time, pointer.deviceId, Some(transform)
+        )
+        out.add(GestureEvent.Magnify(state, phase, delta.scale - 1.0))
+        out.add(GestureEvent.Rotate(state, phase, delta.rotation))
+        if (phase == GesturePhase.Ended && canSwipe) {
+            val elapsed = time.mark() - started!!.mark()
+            val length = hypot(panX, panY)
+            if (length.isFinite() &&
+                length >=
+                swipeDistance &&
+                elapsed >=
+                Duration.milliseconds(0L) &&
+                elapsed <=
+                swipeDuration
+            )
+                out.add(GestureEvent.Swipe(state, panX / length, panY / length))
+        }
+    }
+
+    private fun abort(out: ArrayList<GestureEvent>, time: InputTime) {
+        if (active) emit(out, GesturePhase.Cancelled, GestureDelta(), time)
+        clear()
+    }
+
+    /** Aborts abandoned contacts exactly once. A later move cannot revive them. */
+    public fun cancel(time: InputTime): Array<GestureEvent> {
+        val out = ArrayList<GestureEvent>()
+        abort(out, time)
+        return out.toArray()
+    }
+
+    private fun commit(out: ArrayList<GestureEvent>) {
+        if (!dirty || fingers.size < 2L) return
+        val before = ArrayList<LogicalPosition>()
+        val after = ArrayList<LogicalPosition>()
+        for (f in fingers) {
+            before.add(f.origin)
+            after.add(f.point)
+            f.pending = false
+        }
+        dirty = false
+        val time = latest!!.time
+        val basis = fitContactTransform(before.toArray(), after.toArray())
+        if (basis == None || basis!!.radius < 0.5 || basis!!.radius * basis!!.delta.scale < 0.5) {
+            // Coincident touches have no stable direction.
+            if (active) abort(out, time) else rebase()
+            return
+        }
+        val fit = basis!!
+        val d = fit.delta
+        val pinch = abs(d.scale - 1.0) * fit.radius
+        val twist = abs(d.rotation) * min(1.0, d.scale) * fit.radius
+        val distance = max(hypot(d.panX, d.panY), max(pinch, twist))
+        if (!active && (distance == 0.0 || distance < threshold)) return
+        if (max(pinch, twist) > max(8.0, threshold)) canSwipe = false
+        val angle = d.rotation - previous.rotation
+        val step = GestureDelta(
+            d.scale / previous.scale, atan2(sin(angle), cos(angle)),
+            d.panX - previous.panX, d.panY - previous.panY
+        )
+        if (!step.scale.isFinite() ||
+            step.scale -
+            1.0 <=
+            -1.0 ||
+            !(scale * step.scale).isFinite() ||
+            scale *
+            step.scale <=
+            0.0 ||
+            !(rotation + step.rotation).isFinite() ||
+            !(panX + step.panX).isFinite() ||
+            !(panY + step.panY).isFinite()
+        ) {
+            abort(out, time)
+            return
+        }
+        previous = d
+        center = fit.center
+        scale *= step.scale
+        rotation += step.rotation
+        panX += step.panX
+        panY += step.panY
+        velocity.add(LogicalPosition(panX, panY), time)
+        val phase = if (active) GesturePhase.Changed else GesturePhase.Began
+        active = true
+        emit(out, phase, step, time)
+    }
+
+    /** Publishes pending moves together, so equal translations do not momentarily pinch. */
+    public fun flush(): Array<GestureEvent> {
+        if (!dirty) return []
+        val out = ArrayList<GestureEvent>()
+        commit(out)
+        return out.toArray()
+    }
+
+    /** Returns boundary deliveries, including a prior frame when a finger moves twice. */
+    public fun contact(event: ContactEvent): Array<GestureEvent> {
+        val index = find(event.id)
+        val out = ArrayList<GestureEvent>()
+        val value = when (event) {
+            case Began(val state) -> state
+            case Moved(val state) -> state
+            case Ended(val state) -> state
+
+            case Cancelled(_, _, val time) -> {
+                if (index >= 0L) abort(out, time)
+                return out.toArray()
+            }
+        }
+        if (value.kind != ContactKind.Touch) return []
+        val pointer = value.pointer
+        val p = pointer.logicalPosition
+        if (latest != None && latest!!.deviceId != pointer.deviceId) return []
+        if (!p.x.isFinite() ||
+            !p.y.isFinite() ||
+            !pointer.scaleFactor.isFinite() ||
+            pointer.scaleFactor <=
+            0.0 ||
+            (latest != None && latest!!.scaleFactor != pointer.scaleFactor)
+        )
+            return cancel(pointer.time)
+        when (event) {
+            case Began(_) -> {
+                if (index >= 0L) abort(out, pointer.time)
+                commit(out)
+                fingers.add(Finger(value.id, p))
+                latest = Some(pointer)
+                if (fingers.size == 2L) {
+                    started = Some(pointer.time)
+                    canSwipe = true
+                    scale = 1.0
+                    rotation = 0.0
+                    panX = 0.0
+                    panY = 0.0
+                    velocity.reset()
+                    velocity.add(LogicalPosition(0.0, 0.0), pointer.time)
+                }
+                rebase()
+            }
+
+            case Moved(_) -> {
+                if (index < 0L) return []
+                if (dirty && (fingers[index].pending || pendingFrame != value.frameId)) commit(out)
+                pendingFrame = value.frameId
+                if (index >= fingers.size) return out.toArray()
+                val finger = fingers[index]
+                finger.point = p
+                finger.pending = fingers.size >= 2L
+                dirty = finger.pending
+                latest = Some(pointer)
+            }
+
+            case Ended(_) -> {
+                if (index < 0L) return []
+                if (dirty && pendingFrame != value.frameId) commit(out)
+                if (index >= fingers.size) return out.toArray()
+                val finger = fingers[index]
+                if (finger.point.x != p.x || finger.point.y != p.y) dirty = fingers.size >= 2L
+                finger.point = p
+                latest = Some(pointer)
+                commit(out)
+                if (index >= fingers.size) return out.toArray()
+                if (fingers.size == 2L && active) {
+                    velocity.add(LogicalPosition(panX, panY), pointer.time)
+                    emit(out, GesturePhase.Ended, GestureDelta(), pointer.time)
+                    active = false
+                }
+                fingers.removeAt(index)
+                if (fingers.size == 0L) clear() else rebase()
+            }
+
+            else -> {}
+        }
+        return out.toArray()
+    }
+}
