@@ -35,6 +35,7 @@ void sw_input_destroy(SWWindow *window) {
 }
 
 void sw_reset_input(SWWindow *window) {
+  sw_cancel_gestures(window);
   sw_cancel_contacts(window, SWPointerFocusLost);
   sw_cancel_pointer(window, SWPointerFocusLost);
   sw_cancel_composition(window);

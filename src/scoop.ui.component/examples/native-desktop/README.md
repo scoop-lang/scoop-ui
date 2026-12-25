@@ -33,6 +33,8 @@ Linux desktop action 与 Windows Jump List 的 “New document window” 启动�
 2. 打开另一文档并启用窗口菜单覆盖，切换焦点，观察 macOS 应用菜单和 Windows／Linux 每窗口菜单的区别。
 3. 用页面顶部的 Enter full screen 和 Exit full screen 切换当前文档，旁边的状态来自 `Window.isFullscreen`。再切换 System／Extended／Client。拖动自绘标题栏空白处，操作其中的输入与按钮；试用双击最大化、系统窗口菜单和缩放握柄。Windows 另展示 DWM 属性与系统按钮 Snap，macOS 展示 AppKit 标题栏选项。
 
+   Linux 的 Client 模式默认保留 GTK 圆角、阴影和边缘缩放。切换 Keep GTK corners and resize margins 对比无装饰模式。按钮布局和标题栏双击、中键、右键动作跟随桌面偏好。异形窗口匹配输入区域时，首帧前和区域失效期间也会穿透。另见 [scoop.window 的独立圆环示例](../../../scoop.window/examples/chrome/README.md)。
+
    Windows 使用 Extended 前勾选 Hide menu bar，以空菜单覆盖当前文档的原生菜单栏；恢复菜单栏时，此文档先切回 Client。Win32 当前宿主明确拒绝非空 HMENU 与 Extended 的冲突组合。弹出菜单、编辑器右键菜单与托盘菜单仍可使用。示例背景填满客户区，同时按实际 frameMetrics 留出系统按钮的透明区域，避免遮住 DWM 绘制的按钮或在按钮下方留下黑块。
 4. 打开 owned 工具窗口，验证它不阻塞父窗口；最小化／恢复父窗口并检查相对叠放。分别试用一次 raise 和持续 topmost，能力不支持时相应按钮禁用。
 5. 打开椭圆／圆角窗口：默认勾选匹配原生区域，使用正方形内容且不启用示例未提供的边缘缩放。取消勾选后再打开，可对比仅视觉裁剪与真实原生形状；后端没有区域能力时先选择仅视觉模式。可从文档中切换该形状窗口的整窗鼠标穿透，再从同一位置恢复。每窗口菜单平台用独立空菜单覆盖应用默认菜单，让原生菜单条不占据形状窗口的顶部。`--smoke` 使用同一默认配置，不再暗中打开区域选项。

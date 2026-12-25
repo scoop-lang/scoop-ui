@@ -18,7 +18,9 @@ enum {
   SW_FRAME_IGNORE = 256,
   SW_FRAME_SHADOW = 512,
   SW_FRAME_RESIZE_HIT = 1024,
-  SW_FRAME_BUTTON_HIT = 2048
+  SW_FRAME_BUTTON_HIT = 2048,
+  SW_FRAME_CLIENT_OUTLINE = 4096,
+  SW_FRAME_REQUIRE_INPUT = 8192
 };
 typedef struct {
   double x, y, width, height;

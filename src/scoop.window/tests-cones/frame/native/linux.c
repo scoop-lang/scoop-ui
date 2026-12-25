@@ -10,12 +10,12 @@
 #include <math.h>
 #include <stdint.h>
 
-static GtkWidget *toolbar(GtkWidget *widget) {
-  if (ADW_IS_TOOLBAR_VIEW(widget))
+static GtkWidget *find_child(GtkWidget *widget, GType type) {
+  if (G_TYPE_CHECK_INSTANCE_TYPE(widget, type))
     return widget;
   for (GtkWidget *child = gtk_widget_get_first_child(widget); child;
        child = gtk_widget_get_next_sibling(child)) {
-    GtkWidget *found = toolbar(child);
+    GtkWidget *found = find_child(child, type);
     if (found)
       return found;
   }
@@ -33,17 +33,30 @@ double scoop_test_frame_query(GtkWindow *window, GtkWidget *view, int32_t field,
   GdkDisplay *display = gtk_widget_get_display(view);
   switch (field) {
   case 0:
-    if (!gtk_window_get_decorated(window))
+    if (!gtk_widget_get_visible(
+            find_child(GTK_WIDGET(window), ADW_TYPE_HEADER_BAR)))
       return 2;
-    return adw_toolbar_view_get_extend_content_to_top_edge(
-               ADW_TOOLBAR_VIEW(toolbar(GTK_WIDGET(window))))
+    return adw_toolbar_view_get_extend_content_to_top_edge(ADW_TOOLBAR_VIEW(
+               find_child(GTK_WIDGET(window), ADW_TYPE_TOOLBAR_VIEW)))
                ? 1
                : 0;
   case 1:
     if (!original)
       original = view;
     return original == view;
+  case 6:
+    return gtk_window_get_decorated(window);
+  case 7:
+    return gdk_surface_get_width(surface) - gtk_widget_get_width(view);
+  case 8:
+    gtk_widget_queue_allocate(GTK_WIDGET(window));
+    return 1;
+  case 9:
+    // Simulate an allocation outside the application's requestSize path.
+    gtk_window_set_default_size(window, (int)x, (int)y);
+    return 1;
   case 2:
+  case 10:
   case 5: {
     if (!GDK_IS_X11_DISPLAY(display))
       return -1;
@@ -72,8 +85,9 @@ double scoop_test_frame_query(GtkWindow *window, GtkWidget *view, int32_t field,
       return result != 0;
     }
     int count = 0, order = 0;
-    XRectangle *rects =
-        XShapeGetRectangles(xdisplay, xid, ShapeInput, &count, &order);
+    XRectangle *rects = XShapeGetRectangles(
+        xdisplay, xid, field == 10 ? ShapeBounding : ShapeInput, &count,
+        &order);
     int contains = 0;
     for (int i = 0; i < count; ++i)
       if (px >= rects[i].x && py >= rects[i].y &&

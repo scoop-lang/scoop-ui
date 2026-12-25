@@ -117,10 +117,12 @@ struct SWWindow {
   bool input_blocked, saved_sensitive, tool;
   int64_t identity;
   SWSnapshot snapshot;
-  bool configured, requested_visible, resizable, transparent;
-  int frame_mode;
-  guint frame_idle;
-  bool ignore_mouse;
+  bool configured, resizable, transparent;
+  int frame_mode, theme;
+  int default_min_width, default_min_height;
+  GdkFrameClock *frame_clock;
+  GdkToplevelState frame_state;
+  bool ignore_mouse, require_input, bounding_region;
   SWHitRect *hit_rects;
   size_t hit_count;
   cairo_region_t *input_region;
@@ -132,6 +134,9 @@ struct SWWindow {
   double requested_width, requested_height;
   double min_width, min_height, max_width, max_height;
   double increment_width, increment_height;
+  guint size_idle, hide_idle;
+  bool verify_size;
+  int last_correction_width, last_correction_height;
   double caret_x, caret_y, caret_width, caret_height;
   SWInputState input;
   char *preedit;
@@ -190,9 +195,25 @@ void sw_ime_caret(SWWindow *window);
 void sw_ime_document(SWWindow *window);
 GtkIMContext *sw_ime_context(SWWindow *window);
 void sw_snapshot_update(SWWindow *window);
+void sw_set_visible(SWWindow *window, bool visible, bool activate);
 void sw_frame_invalidate(SWWindow *window);
-void sw_frame_layout(SWWindow *window);
-bool sw_frame_pointer(SWWindow *window, GdkEvent *event, double x, double y);
+void sw_frame_configure(SWWindow *window);
+void sw_check_size(SWWindow *window);
+enum {
+  SW_CAP_EDGES = 1,
+  SW_CAP_MENU = 8,
+  SW_CAP_MAXIMIZE = 16,
+  SW_CAP_FULLSCREEN = 32,
+  SW_CAP_MINIMIZE = 64
+};
+guint sw_toplevel_caps(SWWindow *window);
+void sw_titlebar_gesture(SWWindow *window, GdkEvent *event,
+                         GdkTitlebarGesture gesture);
+void sw_frame_attach(SWWindow *window);
+void sw_frame_detach(SWWindow *window);
+bool sw_can_resize(SWWindow *window, int edge);
+bool sw_frame_pointer(SWWindow *window, GdkEvent *event, double x, double y,
+                      int count);
 void sw_desktop_bounds(SWWindow *window);
 void sw_update_buttons(SWWindow *window);
 int64_t sw_request_size(SWWindow *window, double width, double height);
@@ -201,6 +222,8 @@ void sw_reset_input(SWWindow *window);
 void sw_focus(SWWindow *window, bool focused);
 void sw_cancel_pointer(SWWindow *window, int reason);
 void sw_contact_install(SWWindow *window);
+bool sw_touchpad_event(SWWindow *window, GdkEvent *event);
+void sw_cancel_gestures(SWWindow *window);
 void sw_cancel_contacts(SWWindow *window, int reason);
 bool sw_emulated_pointer(GtkEventController *controller);
 void sw_cancel_composition(SWWindow *window);

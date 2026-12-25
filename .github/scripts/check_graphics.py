@@ -49,7 +49,7 @@ def main():
         subprocess.run([driver, *args, "--release", "--sysroot", sdk], check=True)
 
     android = target == "aarch64-linux-android"
-    names = ("graphics", "graphics.text", "window", "surface", "ui")
+    names = ("graphics", "graphics.text", "window", "surface", "ui", "ui.component")
     if android:
         members = tomllib.loads(original.decode())["workspace"]["members"]
         names = tuple(Path(member).name.removeprefix("scoop.") for member in members)

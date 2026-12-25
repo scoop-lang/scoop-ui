@@ -54,7 +54,6 @@ static void content_allocate(GtkWidget *widget, int width, int height,
     else
       gtk_widget_allocate(child, width, height, baseline, NULL);
   }
-  sw_frame_layout(window);
 }
 static void content_scale_changed(GtkWidget *widget, GParamSpec *pspec,
                                   gpointer data) {
@@ -65,7 +64,6 @@ static void content_scale_changed(GtkWidget *widget, GParamSpec *pspec,
   int height = gtk_widget_get_height(widget);
   if (width > 0 && height > 0)
     sw_set_geometry(window, width, height, gtk_widget_get_scale_factor(widget));
-  sw_frame_layout(window);
   sw_accessibility_geometry(window);
 }
 static void content_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
@@ -101,16 +99,31 @@ void sw_snapshot_update(SWWindow *window) {
   GdkSurface *surface = sw_surface(window);
   GdkToplevelState state =
       surface ? gdk_toplevel_get_state(GDK_TOPLEVEL(surface)) : 0;
-  window->snapshot.visible = gtk_widget_get_visible(window->window);
+  window->snapshot.visible =
+      !window->hide_idle && gtk_widget_get_visible(window->window);
   window->snapshot.maximized = (state & GDK_TOPLEVEL_STATE_MAXIMIZED) != 0;
   window->snapshot.minimized = (state & GDK_TOPLEVEL_STATE_MINIMIZED) != 0;
   bool fullscreen = (state & GDK_TOPLEVEL_STATE_FULLSCREEN) != 0;
+  GdkToplevelState frame_state =
+      state &
+      (GDK_TOPLEVEL_STATE_MAXIMIZED | GDK_TOPLEVEL_STATE_FULLSCREEN |
+       GDK_TOPLEVEL_STATE_TILED | GDK_TOPLEVEL_STATE_SUSPENDED |
+       GDK_TOPLEVEL_STATE_LEFT_TILED | GDK_TOPLEVEL_STATE_RIGHT_TILED |
+       GDK_TOPLEVEL_STATE_TOP_TILED | GDK_TOPLEVEL_STATE_BOTTOM_TILED |
+       GDK_TOPLEVEL_STATE_LEFT_RESIZABLE | GDK_TOPLEVEL_STATE_RIGHT_RESIZABLE |
+       GDK_TOPLEVEL_STATE_TOP_RESIZABLE | GDK_TOPLEVEL_STATE_BOTTOM_RESIZABLE);
+  bool frame_changed = window->frame_state != frame_state;
+  window->frame_state = frame_state;
   if (window->snapshot.fullscreen != fullscreen) {
     window->snapshot.fullscreen = fullscreen;
     adw_toolbar_view_set_reveal_top_bars(ADW_TOOLBAR_VIEW(window->toolbar),
                                          !fullscreen);
     sw_frame_invalidate(window);
+  } else if (frame_changed) {
+    sw_emit(window, 17);
   }
+  if (frame_changed)
+    sw_check_size(window);
   bool occluded = !gtk_widget_get_mapped(window->window) ||
                   window->snapshot.minimized ||
                   (state & GDK_TOPLEVEL_STATE_SUSPENDED) != 0;
@@ -129,7 +142,8 @@ void sw_snapshot_update(SWWindow *window) {
 }
 static void changed(GObject *object, GParamSpec *pspec, gpointer data) {
   sw_snapshot_update(data);
-  sw_frame_layout(data);
+  if (!strcmp(pspec->name, "capabilities"))
+    sw_emit(data, 17);
 }
 static void mapped(GtkWidget *widget, gpointer data) {
   SWWindow *window = data;
@@ -139,13 +153,23 @@ static void mapped(GtkWidget *widget, gpointer data) {
 }
 static void layout(GdkSurface *surface, int width, int height, gpointer data) {
   sw_snapshot_update(data);
-  sw_frame_layout(data);
 }
 static gboolean close_requested(GtkWindow *native, gpointer data) {
   SWWindow *window = data;
   if (window->close_button && !window->input_blocked)
     sw_emit(window, 1);
   return TRUE;
+}
+static void unrealized(GtkWidget *widget, gpointer data) {
+  SWWindow *window = data;
+  sw_frame_detach(window);
+  if (sw_surface(window))
+    g_signal_handlers_disconnect_by_data(sw_surface(window), window);
+  if (window->configured) {
+    window->configured = false;
+    window->bounding_region = false;
+    sw_frame_invalidate(window);
+  }
 }
 static void realized(GtkWidget *widget, gpointer data) {
   SWWindow *window = data;
@@ -160,6 +184,10 @@ static void realized(GtkWidget *widget, gpointer data) {
                     gdk_x11_surface_get_xid(surface), &hint);
     }
   }
+  sw_frame_attach(window);
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(surface), "capabilities"))
+    g_signal_connect(surface, "notify::capabilities", G_CALLBACK(changed),
+                     window);
   g_signal_connect(surface, "notify::state", G_CALLBACK(changed), window);
   g_signal_connect(surface, "layout", G_CALLBACK(layout), window);
   if (window->tool && window->application->kind == SW_X11) {
@@ -176,7 +204,7 @@ void sw_theme_changed(AdwStyleManager *manager, GParamSpec *pspec,
   SWApplication *app = data;
   int dark = adw_style_manager_get_dark(manager);
   for (SWWindow *window = app->windows; window; window = window->next) {
-    if (window->snapshot.dark != dark) {
+    if (window->theme < 0 && window->snapshot.dark != dark) {
       window->snapshot.dark = dark;
       sw_emit(window, 6);
     }
@@ -206,7 +234,8 @@ SWResult scoop_window_create(SWApplication *app, int64_t identity,
   window->requested_height = height;
   window->max_width = window->max_height = -1;
   window->increment_width = window->increment_height = 1;
-  window->frame_mode = (flags & 1) ? 0 : 2;
+  window->frame_mode = (flags & 1) ? 0 : (flags & 16) ? 3 : 2;
+  window->require_input = (flags & 8) != 0;
   window->resizable = (flags & 2) != 0;
   window->transparent = (flags & 4) != 0;
   window->close_button = window->minimize_button = window->maximize_button =
@@ -214,6 +243,7 @@ SWResult scoop_window_create(SWApplication *app, int64_t identity,
   window->snapshot.scale = 1;
   window->snapshot.x = window->snapshot.y = NAN;
   window->snapshot.outer_width = window->snapshot.outer_height = NAN;
+  window->theme = -1;
   window->snapshot.dark =
       adw_style_manager_get_dark(adw_style_manager_get_default());
   window->snapshot.occluded = true;
@@ -229,15 +259,14 @@ SWResult scoop_window_create(SWApplication *app, int64_t identity,
   gtk_window_set_title(GTK_WINDOW(window->window), name);
   free(name);
   gtk_window_set_resizable(GTK_WINDOW(window->window), window->resizable);
-  gtk_window_set_decorated(GTK_WINDOW(window->window), window->frame_mode != 2);
   gtk_widget_add_css_class(window->window, "scoop-window");
-  if (window->frame_mode == 2)
-    gtk_widget_add_css_class(window->window, "scoop-client");
+  gtk_widget_get_size_request(window->window, &window->default_min_width,
+                              &window->default_min_height);
   window->toolbar = adw_toolbar_view_new();
   window->header = adw_header_bar_new();
   adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(window->toolbar),
                                window->header);
-  gtk_widget_set_visible(window->header, window->frame_mode != 2);
+  sw_frame_configure(window);
   window->view = GTK_WIDGET(g_object_new(sw_content_get_type(), NULL));
   ((SWContent *)window->view)->owner = window;
   g_signal_connect(window->view, "notify::scale-factor",
@@ -250,6 +279,7 @@ SWResult scoop_window_create(SWApplication *app, int64_t identity,
   g_signal_connect(window->window, "close-request", G_CALLBACK(close_requested),
                    window);
   g_signal_connect(window->window, "realize", G_CALLBACK(realized), window);
+  g_signal_connect(window->window, "unrealize", G_CALLBACK(unrealized), window);
   g_signal_connect(window->window, "notify::is-active", G_CALLBACK(changed),
                    window);
   g_signal_connect(window->window, "map", G_CALLBACK(mapped), window);
@@ -275,8 +305,11 @@ void scoop_window_destroy(SWWindow *window) {
   window->destroying = true;
   sw_drag_window_destroy(window);
   sw_drop_window_destroy(window);
-  if (window->frame_idle)
-    g_source_remove(window->frame_idle);
+  sw_frame_detach(window);
+  if (window->size_idle)
+    g_source_remove(window->size_idle);
+  if (window->hide_idle)
+    g_source_remove(window->hide_idle);
   free(window->hit_rects);
   if (window->input_region)
     cairo_region_destroy(window->input_region);
@@ -328,22 +361,50 @@ int64_t sw_request_size(SWWindow *window, double width, double height) {
                      NULL, &native_height, NULL, NULL);
   if (ceil(native_height * window->snapshot.scale) > INT_MAX)
     return EOVERFLOW;
+  window->verify_size = window->application->kind == SW_WAYLAND &&
+                        gtk_widget_get_mapped(window->window);
   gtk_window_set_default_size(GTK_WINDOW(window->window), (int)outer_width,
                               native_height);
   return 0;
 }
 int64_t scoop_window_size(SWWindow *window, double width, double height) {
+  window->last_correction_width = window->last_correction_height = 0;
   return sw_request_size(window, width, height);
 }
-int64_t scoop_window_visible(SWWindow *window, int32_t visible) {
-  window->requested_visible = visible != 0;
-  gtk_widget_set_visible(window->window, visible != 0);
+static gboolean hide_window(gpointer data) {
+  SWWindow *window = data;
+  window->hide_idle = 0;
+  gtk_widget_set_visible(window->window, FALSE);
+  return G_SOURCE_REMOVE;
+}
+
+void sw_set_visible(SWWindow *window, bool visible, bool activate) {
+  if (window->hide_idle) {
+    g_source_remove(window->hide_idle);
+    window->hide_idle = 0;
+  }
+  if (!visible && window->application->kind == SW_WAYLAND &&
+      gtk_widget_get_mapped(window->window)) {
+    // Coalesce hide/show within one dispatch. Reassigning the xdg role
+    // while the compositor still holds a committed GPU buffer can disconnect
+    // the entire display. Keep the GtkNative and renderer alive across remaps.
+    window->hide_idle =
+        g_idle_add_full(G_PRIORITY_HIGH, hide_window, window, NULL);
+  } else if (visible && activate) {
+    gtk_window_present(GTK_WINDOW(window->window));
+  } else {
+    gtk_widget_set_visible(window->window, visible);
+  }
   sw_snapshot_update(window);
   sw_wake(window->application);
+}
+
+int64_t scoop_window_visible(SWWindow *window, int32_t visible) {
+  sw_set_visible(window, visible != 0, false);
   return 0;
 }
 int64_t scoop_window_focus(SWWindow *window) {
-  gtk_window_present(GTK_WINDOW(window->window));
+  sw_set_visible(window, true, true);
   return 0;
 }
 void *scoop_window_gtk_window(SWWindow *window) { return window->window; }
