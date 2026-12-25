@@ -1,0 +1,158 @@
+package scoop.examples.android.gallery
+
+import scoop.asyncio.currentEventLoop
+import scoop.examples.ui.shadcn.GalleryScene
+import scoop.graphics.text.FontCollection
+import scoop.ui.*
+import scoop.window.*
+import scoop.window.android.AndroidApplication
+import scoop.window.asyncio.attachAndroidWindow
+import scoop.window.asyncio.currentApplicationScope
+
+@CLayout
+private struct HostApi(
+    val loop: Ptr<Unit>,
+    val reportError: FunPtr<(Ptr<UInt8>, Long) -> Unit>
+)
+
+@CLayout
+private struct SceneApi(
+    val invoke: FunPtr<(Int, Ptr<Unit>, Ptr<Unit>) -> Int>,
+    val context: Ptr<Unit>
+)
+
+private class SceneRoot(private val owner: Scene, scope: ComponentScope) : Component(scope) {
+    public override fun render(): View = direction(
+        component({ scope -> owner.model.root(scope) }), owner.layoutDirection.value
+    )
+}
+
+private class Scene(private val host: HostApi) {
+    val model = GalleryScene()
+    val layoutDirection = state(LayoutDirection.Ltr)
+    private var connection: Closeable? = None
+    private var window: Window? = None
+    private var application: AndroidApplication? = None
+    private var closing = false
+
+    fun report(error: Throwable) {
+        val primary = if (error is ResourceUseException) error.primaryFailure else error
+        val message = if (primary is Exception)
+            primary.message ?: "Scoop Gallery scene failed"
+        else
+            "Scoop Gallery scene failed"
+        @Unsafe {
+            message
+                .withUtf8Bytes { bytes, length ->
+                    @Unsafe {
+                        host.reportError(bytes, length)
+                    }
+                }
+        }
+    }
+
+    @Unsafe
+    private fun start() {
+        val fonts = FontCollection()
+        try {
+            context(model.theme) {
+                val content = UiHost(onRootError = { _, error -> throw error }) {
+                    content,
+                    _,
+                    event
+                    ->
+                    when (event) {
+                        case SceneConnected(val target) -> {
+                            model
+                                .bindTasks(currentApplicationScope()) { duration ->
+                                    currentEventLoop().sleep(duration)
+                                }
+                            model
+                                .bind(
+                                    content
+                                        .attach(
+                                            target, { scope -> SceneRoot(this @Scene, scope) },
+                                            fonts = Some(fonts)
+                                        )
+                                )
+                        }
+
+                        else -> {}
+                    }
+                }
+                connection = Some(
+                    attachAndroidWindow(
+                        host.loop, content, { app, target ->
+                            application = Some(app)
+                            window = Some(target)
+                        }
+                    ) { failure ->
+                        connection = None
+                        window = None
+                        application = None
+                        closing = false
+                        try {
+                            model.bind(None)
+                            content.close()
+                        } finally {
+                            fonts.close()
+                        }
+                        when (failure) {
+                            case Some(val error) -> report(error)
+                            case None -> {}
+                        }
+                    }
+                )
+            }
+        } catch (error: Throwable) {
+            fonts.close()
+            throw error
+        }
+    }
+
+    @Unsafe
+    fun invoke(operation: Int, input: Ptr<Unit>): Int {
+        if (operation == 1)
+            when (connection) {
+                case None -> start()
+                case Some(_) -> {}
+            }
+        // The owner connects inside the first attached asyncio turn. A View
+        // retries its initial bind, keeping JNI local references out of the queue.
+        if (closing) return 0
+        val app = application ?: return 0
+        val target = window ?: return 0
+        if (target.state != WindowState.Open) return 0
+        if (operation == 13 || operation == 14) {
+            layoutDirection.value = if (operation == 13)
+                LayoutDirection.Ltr
+            else
+                LayoutDirection.Rtl
+            return 1
+        }
+        if (!app.dispatch(target, input)) return 0
+        if (operation == 9) {
+            closing = true
+            connection?.close()
+        }
+        return 1
+    }
+}
+
+@Unsafe
+fun appInit(hostApi: Ptr<Unit>, outAppApi: Ptr<Unit>) {
+    val scene = Scene(hostApi.cast<HostApi>().load())
+    val callback = foreignCallback<(Int, Ptr<Unit>, Ptr<Unit>) -> Int>(
+        { operation: Int, input: Ptr<Unit> ->
+            try {
+                @Unsafe {
+                    return@foreignCallback scene.invoke(operation, input)
+                }
+            } catch (error: Throwable) {
+                scene.report(error);
+                return@foreignCallback -1
+            }
+        }, 2L, ForeignCallbackMode.Reusable
+    )
+    outAppApi.cast<SceneApi>().store(SceneApi(callback.function, callback.context))
+}

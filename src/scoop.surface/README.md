@@ -2,6 +2,8 @@
 
 窗口上的绘图、帧调度和输入区域层。SurfaceHost 将 graphics 目标接到已有 Application／Window，提供按需绘制、动画、精确命中、焦点、事件路由和原生文本输入。
 
+Android 通过 `ANativeWindow` 与 EGL 连接 Skia 的 OpenGL ES 3 上下文。帧需求交给主线程 `AChoreographer`，应用退到后台或 Surface 被移除时暂停请求。Activity 仍存活时，旋转与重建 Surface 保留原有窗口。见 [Android Gallery](../scoop.ui.component/examples/shadcn/android/README.md)。
+
 在 Web 目标上，SurfaceHost 沿用窗口事件和按需绘制。每帧向借用的 Skia 画布绘制。默认的 `raster` 经 Canvas 2D 提交，`webgl2` 使用 Ganesh 和设备内合成，`auto` 在取得 GL 上下文前可回退到 CPU。绘制失败或丢弃的帧不会提交。WebGL 上下文丢失时暂停绘制，恢复后用新目标重画。已绑定 GL 的画布切换到 CPU 需要新的画布和实例。尺寸和输入采用 CSS 像素，设备缩放已由渲染目标应用。页面需要为 canvas 指定独立于位图大小的 CSS 宽高。
 
 ## Linux GNU 渲染后端
@@ -69,7 +71,7 @@ await app.done
 ```toml
 [dependencies]
 "scoop:scoop.graphics" = "0.1.6"
-"scoop:scoop.window" = "0.1.5"
+"scoop:scoop.window" = "0.1.7"
 "scoop:scoop.surface" = "0.1.7"
 ```
 

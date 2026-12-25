@@ -94,7 +94,7 @@ int64_t scoop_window_drag_preview(void *pointer, int32_t width, int32_t height,
     return ENOMEM;
   }
 }
-void scoop_window_hmos_drag_position(void *pointer, double x, double y) {
+void scoop_window_mobile_drag_position(void *pointer, double x, double y) {
   auto *window = static_cast<SWHWindow *>(pointer);
   if (auto *preview = static_cast<Preview *>(window->dragPreview)) {
     int code = preview->shown
@@ -104,7 +104,7 @@ void scoop_window_hmos_drag_position(void *pointer, double x, double y) {
       swh_failure("native drag preview positioning failed");
   }
 }
-void scoop_window_hmos_drag_end(void *pointer) {
+void scoop_window_mobile_drag_end(void *pointer) {
   auto *window = static_cast<SWHWindow *>(pointer);
   if (window->dragPreview)
     window->dragPreview->retire();

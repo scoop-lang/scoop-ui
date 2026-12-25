@@ -31,6 +31,6 @@
 ## 实施与验证
 
 - 桌面平台见[窗口后端](windowing/DESIGN.md)、[桌面 UI](desktop-ui/DESIGN.md) 和 [Linux GUI 实施记录](linux-gui/PROGRESS.md)。
-- 移动平台见 [iOS 移植](ui/IOS-PORT.md)、[鸿蒙移植方案](harmonyos/UI-PLAN.md)和[鸿蒙实施记录](harmonyos/UI-IMPLEMENTATION.md)。
+- 移动平台见 [Android 适配与验收](android/VALIDATION.md)、[iOS 移植](ui/IOS-PORT.md)、[鸿蒙移植方案](harmonyos/UI-PLAN.md)和[鸿蒙实施记录](harmonyos/UI-IMPLEMENTATION.md)。
 - 浏览器见 [Web UI 设计](wasm/web-ui/DESIGN.md)、[WebGPU](wasm/web-ui/WEBGPU.md) 和[验收记录](wasm/web-ui/VALIDATION.md)。
 - 性能数据与复现步骤见 [Gallery 与绘制基准](../benchmark/ui/README.md)。

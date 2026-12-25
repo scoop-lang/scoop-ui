@@ -2,6 +2,8 @@
 
 字体、shaping 与段落排版库，提供中英混排、复杂文字、字体回退、文字命中、caret 和选区几何。它依赖 graphics 的几何与画布，离屏排版无需创建 Window 或 UiHost。
 
+Android API 30 及以上通过 Skia 的 NDK 字体管理器查找系统字体，必要时回退到 Android 字体配置。支持 `sans-serif`、`serif` 与 `monospace` 通用字体族。可用文字覆盖由设备安装的字体决定。
+
 ## 主要 API
 
 | 需求 | 入口 |

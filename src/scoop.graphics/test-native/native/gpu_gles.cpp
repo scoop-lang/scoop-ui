@@ -1,4 +1,4 @@
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
 #include "gpu_vulkan.h"
 #endif
 #include <EGL/egl.h>
@@ -11,7 +11,7 @@ struct GpuFrame {
   std::atomic<int32_t> retains{0}, releases{0}, references{1};
   GLuint texture = 0;
   std::atomic<uint32_t> state{0};
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
   std::unique_ptr<VulkanFrame> vk;
 #endif
   ~GpuFrame() {
@@ -40,7 +40,7 @@ GpuFrame *scoop_graphics_test_gpu_create(void *first, void *second, void *queue,
                                          uint64_t format, uint32_t family) {
   try {
     auto frame = std::make_unique<GpuFrame>();
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
     if (queue) {
       frame->vk =
           std::make_unique<VulkanFrame>((VkDevice)second, (VkQueue)queue);
@@ -61,7 +61,7 @@ GpuFrame *scoop_graphics_test_gpu_create(void *first, void *second, void *queue,
   }
 }
 void *scoop_graphics_test_gpu_texture(GpuFrame *frame) {
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
   if (frame->vk)
     return frame->vk->image;
 #endif
@@ -91,7 +91,7 @@ void (*scoop_graphics_test_gpu_release())(void *, uint32_t) {
 bool scoop_graphics_test_gpu_fill(GpuFrame *frame, void *image,
                                   uint32_t texture, uint32_t state, double r,
                                   double g, double b, double a) {
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
   if (frame->vk)
     return frame->vk->fill((VkImage)image, (VkImageLayout)state,
                            {{float(r), float(g), float(b), float(a)}});
@@ -114,7 +114,7 @@ bool scoop_graphics_test_gpu_fill(GpuFrame *frame, void *image,
 }
 bool scoop_graphics_test_gpu_close(GpuFrame *frame) {
   bool ok = true;
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
   if (frame->vk)
     ok = frame->vk->drain();
   else

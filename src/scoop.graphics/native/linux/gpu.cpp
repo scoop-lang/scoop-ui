@@ -1,12 +1,12 @@
 #include "../shared/gpu.h"
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
 #include "vulkan.h"
 #endif
 #include "include/gpu/ganesh/gl/GrGLBackendSurface.h"
 #include <GLES3/gl3.h>
 
 namespace {
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
 struct VulkanCompletion final : SGCompletion {
   SGDeviceInfo device;
   explicit VulkanCompletion(const SGDeviceInfo &info) : device(info) {}
@@ -28,14 +28,14 @@ struct GLCompletion final : SGCompletion {
 } // namespace
 std::unique_ptr<SGCompletion> sg_gpu_completion(const SGDeviceInfo &device,
                                                 const GrBackendTexture &) {
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
   if (device.backend == 4)
     return std::make_unique<VulkanCompletion>(device);
 #endif
   return std::make_unique<GLCompletion>();
 }
 bool sg_gpu_drain_native(const SGDeviceInfo &device) {
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
   if (device.backend == 4)
     return sg_vk_drain(device);
 #endif
@@ -44,14 +44,14 @@ bool sg_gpu_drain_native(const SGDeviceInfo &device) {
 }
 
 GrBackendFormat sg_gpu_format(const SGDeviceInfo &device, uint64_t format) {
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
   if (device.backend == 4)
     return GrBackendFormats::MakeVk(static_cast<VkFormat>(format));
 #endif
   return GrBackendFormats::MakeGL(static_cast<GrGLenum>(format));
 }
 bool sg_gpu_srgb(const SGDeviceInfo &device, uint64_t format) {
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
   if (device.backend == 4)
     return format == VK_FORMAT_R8G8B8A8_SRGB;
 #endif
@@ -60,7 +60,7 @@ bool sg_gpu_srgb(const SGDeviceInfo &device, uint64_t format) {
 GrBackendTexture sg_gpu_import(const SGDeviceInfo &device,
                                SGTextureInfo texture, int width, int height,
                                uint64_t format) {
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
   if (device.backend == 4) {
     GrVkImageInfo info;
     info.fImage = (VkImage)texture.pointer;
@@ -81,7 +81,7 @@ GrBackendTexture sg_gpu_import(const SGDeviceInfo &device,
   return GrBackendTextures::MakeGL(width, height, skgpu::Mipmapped::kNo, info);
 }
 SGTextureInfo sg_gpu_texture(const GrBackendTexture &texture) {
-#ifndef __OHOS__
+#if !defined(__OHOS__) && !defined(__ANDROID__)
   if (texture.backend() == GrBackendApi::kVulkan) {
     GrVkImageInfo vk;
     return GrBackendTextures::GetVkImageInfo(texture, &vk)

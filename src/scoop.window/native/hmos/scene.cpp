@@ -131,7 +131,7 @@ SWHSnapshot swh_snapshot(SWHWindow *window) {
           height};
 }
 extern "C" {
-void *scoop_window_hmos_scene_create(void *pointer, int64_t identity) {
+void *scoop_window_scene_create(void *pointer, int64_t identity) {
   auto *window = new (std::nothrow) SWHWindow;
   if (!window)
     return nullptr;
@@ -150,7 +150,7 @@ int64_t scoop_window_hmos_scene_bind(void *pointer, void *component,
   auto found = bindings.find(value);
   if (found != bindings.end())
     return found->second == window ? 0 : -5;
-  scoop_window_hmos_scene_unbind(window);
+  scoop_window_scene_unbind(window);
   try {
     bindings.emplace(value, window);
     window->component = value;
@@ -172,14 +172,14 @@ int64_t scoop_window_hmos_scene_bind(void *pointer, void *component,
         geometry(value, surface);
       return 0;
     }
-    scoop_window_hmos_scene_unbind(window);
+    scoop_window_scene_unbind(window);
     return status < 0 ? 1 : status;
   } catch (...) {
-    scoop_window_hmos_scene_unbind(window);
+    scoop_window_scene_unbind(window);
     return 1;
   }
 }
-void scoop_window_hmos_scene_unbind(void *pointer) {
+void scoop_window_scene_unbind(void *pointer) {
   ownerThread();
   auto *window = static_cast<SWHWindow *>(pointer);
   auto previous = swh_snapshot(window);
@@ -202,9 +202,9 @@ void scoop_window_hmos_scene_unbind(void *pointer) {
     swh_failure("component retirement failed");
   }
 }
-void scoop_window_hmos_scene_destroy(void *pointer) {
+void scoop_window_scene_destroy(void *pointer) {
   auto *window = static_cast<SWHWindow *>(pointer);
-  scoop_window_hmos_scene_unbind(window);
+  scoop_window_scene_unbind(window);
   swh_text_close(window);
   delete window;
 }
@@ -269,10 +269,10 @@ int64_t scoop_window_hmos_scene_update(
     return 1;
   }
 }
-SWHSnapshot scoop_window_hmos_snapshot(void *pointer) {
+SWHSnapshot scoop_window_mobile_snapshot(void *pointer) {
   return swh_snapshot(static_cast<SWHWindow *>(pointer));
 }
-ScoopHmosSurface scoop_window_hmos_acquire_surface(void *pointer) {
+ScoopEglSurface scoop_window_egl_acquire_surface(void *pointer) {
   auto *window = static_cast<SWHWindow *>(pointer);
   auto snapshot = swh_snapshot(window);
   if (window->surface && OH_NativeWindow_NativeObjectReference(window->surface))
@@ -284,7 +284,7 @@ ScoopHmosSurface scoop_window_hmos_acquire_surface(void *pointer) {
           window->scale,
           snapshot.visible && window->width > 0 && window->height > 0};
 }
-int32_t scoop_window_hmos_surface_current(void *pointer, uint64_t generation) {
+int32_t scoop_window_egl_surface_current(void *pointer, uint64_t generation) {
   auto *window = static_cast<SWHWindow *>(pointer);
   auto viewport = swh_snapshot(window);
   if (window->generation != generation || !swh_snapshot(window).visible ||
@@ -299,17 +299,17 @@ int32_t scoop_window_hmos_surface_current(void *pointer, uint64_t generation) {
          width == static_cast<uint64_t>(window->width) &&
          height == static_cast<uint64_t>(window->height);
 }
-void *scoop_window_hmos_event_loop(void *pointer) {
+void *scoop_window_egl_event_loop(void *pointer) {
   return static_cast<SWHWindow *>(pointer)->app->loop;
 }
-int32_t scoop_window_hmos_claim_renderer(void *pointer, void *renderer) {
+int32_t scoop_window_egl_claim_renderer(void *pointer, void *renderer, int (*)(void *)) {
   auto *window = static_cast<SWHWindow *>(pointer);
   if (window->renderer)
     return 0;
   window->renderer = renderer;
   return 1;
 }
-void scoop_window_hmos_release_renderer(void *pointer, void *renderer) {
+void scoop_window_egl_release_renderer(void *pointer, void *renderer) {
   auto *window = static_cast<SWHWindow *>(pointer);
   if (window->renderer == renderer)
     window->renderer = nullptr;

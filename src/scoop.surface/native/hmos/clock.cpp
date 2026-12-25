@@ -1,4 +1,4 @@
-#include "renderer.h"
+#include "../egl/renderer.h"
 #include <scoop_rt.h>
 #include <algorithm>
 #include <mutex>

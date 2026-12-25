@@ -16,6 +16,10 @@ scoop pm package -p scoop:scoop.graphics --list
 
 [终端组件及多标签示例](src/scoop.ui.terminal/README.md)通过 registry 依赖 [终端模拟器](https://github.com/scoop-lang/scoop-base-cones/tree/main/src/scoop.terminal.emulator)。
 
+## Android
+
+[Android Gallery](src/scoop.ui.component/examples/shadcn/android/README.md) 在 API 30 及以上的 ARM64 设备上运行，与其他平台共用页面、状态和五套样式。构建目标为 `aarch64-linux-android`，使用 Android 原生窗口、Skia 和 OpenGL ES 3。可查看[适配范围与验收](docs/android/VALIDATION.md)。
+
 ## WebAssembly GC
 
 使用 Emscripten 7.0.5 和支持 Wasm GC、SIMD128 与标准异常处理的浏览器。先看[离屏绘制](examples/wasm-graphics/README.md)和[可直接部署的编辑器](examples/wasm-editor/README.md)。浏览器应用通过一张 HTML 画布挂载。Skia 支持默认的 CPU 光栅化、WebGL 2 和[显式启用的 WebGPU](src/scoop.surface/README.md#选择-webgpu)。输入法和辅助功能使用与画布关联的 DOM 节点。字体需随应用部署。

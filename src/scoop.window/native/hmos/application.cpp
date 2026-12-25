@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 [[noreturn]] void swh_failure(const char *message) {
-  std::fprintf(stderr, "Scoop Harmony window: %s\n", message);
+  std::fprintf(stderr, "Scoop mobile window: %s\n", message);
   std::abort();
 }
 SWEventHeader swh_header(SWHWindow *window, int32_t kind) {
@@ -54,7 +54,7 @@ extern "C" {
 int32_t scoop_window_is_main_thread(void) {
   return syscall(SYS_gettid) == getpid();
 }
-void *scoop_window_hmos_application_create(void *loop, SWHCallback callback,
+void *scoop_window_mobile_application_create(void *loop, SWHCallback callback,
                                            void *context) {
   if (!loop || !callback || !scoop_window_is_main_thread())
     return nullptr;
@@ -102,7 +102,7 @@ void scoop_window_application_deadline(void *pointer, double seconds) {
           static_cast<uint64_t>(milliseconds), 0))
     swh_failure("deadline scheduling failed");
 }
-void scoop_window_hmos_application_destroy(void *pointer) {
+void scoop_window_mobile_application_destroy(void *pointer) {
   auto *app = static_cast<SWHApplication *>(pointer);
   {
     std::lock_guard lock(app->mutex);
@@ -136,8 +136,11 @@ SWEventHeader scoop_window_event_header(void *event) {
 SWEventData scoop_window_event_data(void *event) {
   return static_cast<SWHEvent *>(event)->data;
 }
-SWHSnapshot scoop_window_hmos_event_snapshot(void *event) {
+SWHSnapshot scoop_window_mobile_event_snapshot(void *event) {
   return static_cast<SWHEvent *>(event)->snapshot;
+}
+SWPointerData scoop_window_event_pointer(void *event) {
+  return static_cast<SWHEvent *>(event)->pointer;
 }
 SWContactData scoop_window_event_contact(void *event) {
   return static_cast<SWHEvent *>(event)->contact;

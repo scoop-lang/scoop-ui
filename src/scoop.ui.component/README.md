@@ -11,7 +11,7 @@
 ```toml
 [dependencies]
 "scoop:scoop.graphics.text" = "0.1.1"
-"scoop:scoop.window" = "0.1.0"
+"scoop:scoop.window" = "0.1.7"
 "scoop:scoop.ui" = "0.1.1"
 "scoop:scoop.ui.style" = "0.1.1"
 "scoop:scoop.ui.style.shadcn" = "0.1.1"

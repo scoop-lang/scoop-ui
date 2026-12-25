@@ -496,3 +496,13 @@ HMOS 的剪贴板通过 Pasteboard / UDMF 提供 `text/plain`，其他文本 MIM
 HarmonyApplication 构造可传 `onFailure: ((Throwable) -> Unit)?`，接收宿主 pump 中未被业务处理的异常，包括 deadline、proxy 投递及原生派发。回调在 owner 上执行，负责关闭应用或明确处理失败，不能再次抛错；未提供时保留未处理原生回调失败的终止行为。异步连接助手使用此入口将失败合并到 onClosed 的结果。
 
 文本连接通过实际 ArkUI_ContextHandle 调用 `OH_InputMethodController_AttachWithUIContext`，并用 `OH_TextEditorProxy_SetCallbackInMainThread(true)` 将编辑与查询固定在 owner 上；GetTextConfig 在调用 Attach 的同一线程执行。系统 UTF-16 位置转换为公共 UTF-8 字节范围，不能切开代理对；连续删除按完整字素边界生成替换。已发布文本与系统待应用投影分开，原生批次按连接与序号确认；程序发布不生成新编辑。关闭连接先 Detach，再删除回调关联及 TextEditorProxy，旧连接的状态或几何发布返回 false。候选矩形从逻辑内容位置按显示比例和宿主提供的屏幕原点换算为物理屏幕坐标。
+
+## 16. Android 宿主
+
+Android ARM64 从 API 30 起提供 `WindowBackend.Android` 和 `NativeWindowHandle.Android(host)`。Java 的 Activity 持有 SurfaceView 和主 Looper，宿主在普通 JNI 方法里调用一次 `scoop_app_init`。Scoop 通过 `scoop.window.asyncio.attachAndroidWindow` 在当前 Looper 附着异步作用域并连接窗口。主线程用 ALooper 监听 epoll、eventfd 和 timerfd，业务线程通过已有 ApplicationProxy 投递。所有 JNI 局部引用只在当前调用内使用，绑定期持有的 View 全局引用在解绑时释放。
+
+`scoop.window.android.AndroidApplication` 处理宿主传入的 View 绑定、Surface 更换、尺寸与密度、系统外观、焦点、触点、键盘和文本编辑。窗口内容尺寸按物理像素除以 density 计算。Surface 销毁、应用进入后台或失去焦点时撤销活跃输入，暂停无效绘制。更换 Surface 保留逻辑窗口及内容树。Activity 销毁时退休窗口与异步作用域，进程级入口函数表继续有效。
+
+Android 触点按 pointer ID 分派，手势途中新增和离开的触点分别处理，取消时结束全部活跃触点。文本连接使用 InputConnection 提供 UTF-16 选区和组合区，原生事件转换为 Scoop 的 UTF-8 字节区间，不能拆分代理对。剪贴板和文本操作通过当前 View 访问。桌面托盘和桌面窗口管理接口不参与 Android 构建。
+
+鼠标悬停、离开和滚轮沿用公共 PointerEvent，滚轮使用行单位。Android View 的 PointerIcon 按 CursorIcon 映射，文本区域在系统指针进入和移出时恢复正确形状。来自触摸屏的接触事件不再重复投递为鼠标事件。

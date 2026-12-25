@@ -216,7 +216,7 @@ TextLayout 提供以下纯查询；它们使用同一不可变布局和所属线
 | `moveCaret(position, movement, preferredX = None): CaretMove?` | 按实际视觉位置或行／文档边界返回新位置；CaretMove 同时返回 position 与供后续上下移动复用的 preferredX |
 | `logicalLineRange(position: TextPosition): TextRange?` | 返回显式换行分隔的整条逻辑行，合并其软换行片段并包含末尾换行；不可见位置返回 None |
 
-分词采用当前目标 SkUnicode 后端的 word iterator 和段落基础 TextStyle.locale，行内对象仍单独成段；不能以空格或 ASCII 分类近似。wordRange、moveWord 和 moveGrapheme 的输入必须是文档内的 UTF-8 标量边界，返回范围／偏移处于 grapheme 边界。moveWord 不把一次删除拆成每个码点的循环。
+分词采用当前目标 SkUnicode 后端的 word iterator 和段落基础 TextStyle.locale。不同平台的词典可以将连续汉字分为单字或词组，范围查询与前后移动必须使用同一组边界。行内对象仍单独成段；不能以空格或 ASCII 分类近似。wordRange、moveWord 和 moveGrapheme 的输入必须是文档内的 UTF-8 标量边界，返回范围／偏移处于 grapheme 边界。moveWord 不把一次删除拆成每个码点的循环。
 
 CaretMovement 包含 Left、Right、WordLeft、WordRight、Up、Down、LineStart、LineEnd、LineLeft、LineRight、DocumentStart、DocumentEnd。moveCaret 的输入必须是 grapheme 边界；LineStart／LineEnd 指当前视觉行的逻辑起止，保留行尾空白并排除显式换行；LineLeft／LineRight 指该视觉行物理上的最左／最右字形边缘。Left／Right 沿实际字形边缘移动，使用排版引擎的方向与 caret 几何，不按 UTF-8 大小排序视觉顺序。重合位置的别名不会使按键停顿；到达同一视觉位置时采用所跨字形相应边缘的 byteOffset 和 affinity。跨行的继续方向依段落基础方向，软换行前／后的同一 byteOffset 保留不同 affinity。
 
@@ -273,3 +273,7 @@ FontCollection、Paragraph 和 TextLayout 的普通 Scoop API 在创建线程使
 7. 独立 Cone 只依赖 graphics.text／graphics，完成真实 Skia 离屏图文绘制与查询，验证跨 Cone 画布借用和目标 native 链接。
 
 UI 自绘嵌入、控件状态保留、截断后的输入退出、动画重排和窗口关闭分别归 ui／component 的组合验收。测试围绕上述真实能力，不复制通用编译器负例，也不新增仅用于测试的排版后端。
+
+## 9. Android 系统字体
+
+Android API 30 起使用 Skia 的 Android 字体管理器和 FreeType 扫描器读取系统字体与语言回退。系统无衬线、衬线和等宽分类按 Android 的通用字体族别名选择。显式注册字体和已有的 HarfBuzz 排版路径保持一致。

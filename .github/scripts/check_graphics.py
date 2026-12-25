@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 from build_ui_inputs import WORK
@@ -47,12 +48,32 @@ def main():
     def run(*args):
         subprocess.run([driver, *args, "--release", "--sysroot", sdk], check=True)
 
+    android = target == "aarch64-linux-android"
+    names = ("graphics", "graphics.text", "window", "surface", "ui")
+    if android:
+        members = tomllib.loads(original.decode())["workspace"]["members"]
+        names = tuple(Path(member).name.removeprefix("scoop.") for member in members)
+
     # Test the checked-out bindings against their pinned native SDK.
     try:
         with manifest.open("a") as workspace:
             workspace.write("\n[overrides]\n")
-            for name in ("graphics", "graphics.text", "window", "surface", "ui"):
-                workspace.write(f'"scoop:scoop.{name}" = {{ path = "src/scoop.{name}" }}\n')
+            for name in names:
+                workspace.write(
+                    f'"scoop:scoop.{name}" = {{ path = "src/scoop.{name}" }}\n'
+                )
+        if android:
+            run("check", "src/scoop.ui.markdown", "--target", target)
+            run("test", "src/scoop.window", "--target", target, "--no-run")
+            subprocess.run(
+                [
+                    sys.executable,
+                    "src/scoop.ui.component/examples/shadcn/android/build.py",
+                ],
+                env=dict(os.environ, SCOOP_SYSROOT=str(sdk)),
+                check=True,
+            )
+            return
         run("check", "--workspace")
         run("test", "src/scoop.graphics", "--filter", "PortableDrawingTest")
         run("test", "src/scoop.graphics", "--filter", "ImageDecodingTest")
