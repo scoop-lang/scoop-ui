@@ -20,6 +20,8 @@ export WAYLAND_DISPLAY=wayland-0 GDK_BACKEND=wayland SCOOP_WINDOW_BACKEND=waylan
 在 X11 会话中改用 `GDK_BACKEND=x11 SCOOP_WINDOW_BACKEND=x11 /tmp/scoop-chrome`。加 `--smoke` 自动往返切换四个选项，检查提交帧、窗框策略和圆环窗口尺寸后退出。
 
 - 主窗口自绘标题栏和边框。拖动标题栏，切换 **GTK corners** 对比平台轮廓和无装饰模式。保留轮廓时可以单独开关 **GTK shadow**。
+- 四个开关支持单指点按，抬指时切换。滑出开关、明显拖动或再放下一根手指都会取消这次点按。
+- 在深色区域用两指或更多手指捏合、旋转或同向滑动，也可以组合操作。蓝圈标出触点，表盘和箭头随手势变化，下方显示缩放比例、旋转角度和滑动方向与距离。松手后保留读数，点 **Reset** 复位。
 - 把圆环拖到另一个应用上方。点击中孔、外边角或阴影应命中下层应用，拖动实色部分应移动圆环。关闭 **Hollow center** 后，中心也能拖动。
 - 开启 **Pass all clicks through** 后，整个圆环都能穿透。关闭该选项即可恢复当前形状的输入。用主窗口的关闭按钮退出。
 
