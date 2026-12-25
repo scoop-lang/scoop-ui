@@ -11,9 +11,13 @@ void frame(int64_t, void *data) {
     delete renderer;
     return;
   }
-  if (!renderer->wanted || !renderer->drawable || renderer->inFrame)
+  if (!renderer->drawable || renderer->inFrame || renderer->ready)
     return;
+  // Input for this refresh can arrive after the native frame callback.
+  // Keep one opportunity without waking an idle window or posting again.
   renderer->ready = true;
+  if (!renderer->wanted)
+    return;
   scoop_rt_attach_foreign_thread();
   renderer->dispatching = true;
   int result = renderer->callback(renderer->data, 1);
@@ -24,6 +28,13 @@ void frame(int64_t, void *data) {
   } else if (!result)
     ssh_clock_demand(renderer, false, false);
 }
+
+void requestFrame(SSHRenderer *renderer) {
+  if (!renderer->pending) {
+    renderer->pending = true;
+    AChoreographer_postFrameCallback64(renderer->clock, frame, renderer);
+  }
+}
 } // namespace
 
 int ssh_clock_install(SSHRenderer *renderer, ClockLoop *) {
@@ -32,13 +43,16 @@ int ssh_clock_install(SSHRenderer *renderer, ClockLoop *) {
 }
 
 int ssh_clock_demand(SSHRenderer *renderer, bool wanted, bool drawable) {
+  const bool wasWanted = renderer->wanted;
   renderer->wanted = wanted;
   renderer->drawable = drawable;
-  if (!wanted || !drawable) {
+  if (!drawable || (wasWanted && !wanted)) {
     renderer->ready = false;
-  } else if (!renderer->ready && !renderer->pending && !renderer->inFrame) {
-    renderer->pending = true;
-    AChoreographer_postFrameCallback64(renderer->clock, frame, renderer);
+  } else if (wanted && !renderer->inFrame) {
+    if (!renderer->ready)
+      requestFrame(renderer);
+    else if (!wasWanted)
+      return 2; // The owner can queue a redraw without waiting another refresh.
   }
   return 1;
 }
@@ -48,6 +62,8 @@ bool ssh_clock_acquire(SSHRenderer *renderer) {
     return false;
   renderer->ready = false;
   renderer->inFrame = true;
+  // Subscribe before painting and swapping can consume the rest of this tick.
+  requestFrame(renderer);
   return true;
 }
 

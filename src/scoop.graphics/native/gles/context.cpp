@@ -41,11 +41,25 @@ struct SGGLState {
   bool activate(EGLSurface surface = EGL_NO_SURFACE) {
     if (native == EGL_NO_CONTEXT || (context && context->abandoned()))
       return false;
+#if defined(__ANDROID__)
+    // Context-only resources (e.g. recorded drawings) can use the active
+    // window. Never retain a borrowed surface across activations.
+    if (eglGetCurrentContext() == native && eglGetCurrentDisplay() == display) {
+      const EGLSurface draw = eglGetCurrentSurface(EGL_DRAW);
+      if (draw != EGL_NO_SURFACE &&
+          (surface == EGL_NO_SURFACE || surface == draw) &&
+          eglGetCurrentSurface(EGL_READ) == draw)
+        return true;
+    }
+    if (surface == EGL_NO_SURFACE)
+      surface = pbuffer;
+#else
     if (surface == EGL_NO_SURFACE)
       surface = pbuffer;
     if (eglGetCurrentContext() == native &&
         eglGetCurrentSurface(EGL_DRAW) == surface)
       return true;
+#endif
     if (eglMakeCurrent(display, surface, surface, native))
       return true;
     if (context)
@@ -56,7 +70,8 @@ struct SGGLState {
   bool close() {
     bool ok = true;
     if (native != EGL_NO_CONTEXT) {
-      ok = activate();
+      // Teardown must not depend on a borrowed window still being usable.
+      ok = activate(pbuffer);
       if (context) {
         if (ok) {
           ok = context->flushAndSubmit(GrSyncCpu::kYes).fSuccess;
