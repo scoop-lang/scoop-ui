@@ -20,7 +20,7 @@
 
 [打印与终端示例](../../examples/android/README.md) 使用独立的应用包，复用 Gallery 的 Android 宿主。前台 Activity 通过 `PrintManager` 打开系统面板。终端由 `scoop.asyncio` 的 PTY 驱动，子进程运行在应用沙箱内。
 
-API 36 ARM64 模拟器通过打印 UI 的 9 项和终端组件的 110 项默认 release 测试。终端测试包含真实 PTY 的输入输出、重设尺寸、尾部数据与退出状态，另有 10 个手动测试和基准未计入。示例通过首次启动、禁止和恢复导出、打开和退出系统预览、[保存单页 PDF](../printing/VALIDATION.md)、终端输入回显及离开终端后关闭子进程的验证。
+在 API 30、API 35（16 KiB 内存页）和 API 36 ARM64 模拟器上，打印 UI 的 9 项和终端组件的 110 项默认 release 测试均通过。终端测试包含真实 PTY 的输入输出、重设尺寸、尾部数据与退出状态，另有 10 个手动测试和基准未计入。三套镜像均通过首次启动、禁止和恢复导出、打开和退出系统预览及终端输入回显的验证。在 API 36 上还验证了[保存单页 PDF](../printing/VALIDATION.md)和离开终端后关闭子进程。
 
 窗口由宿主 Activity 驱动。Android 的触摸、笔、鼠标、输入法与无障碍分别进入现有窗口与 UI 事件模型。文字输入跨 JNI 使用 UTF-16，Scoop 文本位置使用 UTF-8 字节偏移。引擎在前台且 Surface 可用时按需请求帧，渲染组件通过 EGL 管理 OpenGL ES 3 和 Skia。系统字体按设备提供的字体族回退。
 
