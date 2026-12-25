@@ -64,6 +64,7 @@ def main():
                 )
         if android:
             run("check", "src/scoop.ui.markdown", "--target", target)
+            run("test", "src/scoop.graphics", "--target", target, "--no-run")
             run("test", "src/scoop.window", "--target", target, "--no-run")
             subprocess.run(
                 [

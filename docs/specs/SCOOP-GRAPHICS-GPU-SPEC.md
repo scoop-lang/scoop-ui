@@ -51,3 +51,5 @@ release 接收 payload 与该纹理最终的原生状态；D3D12 为最后的 re
 ## 5. Android GLES
 
 Android API 30 ARM64 与 HarmonyOS 共用 `scoop.graphics.native.egl.GLESContext` 和 Skia Ganesh GLES 3 后端。调用方在创建上下文的线程使用 EGLDisplay、EGLConfig 和 EGLSurface，默认帧缓冲使用预乘 RGBA8888 sRGB。离屏渲染可在没有窗口时使用独立的 pbuffer。
+
+Android 上只依赖上下文的资源操作可以复用当前线程已绑定的同一显示和上下文，要求读写指向同一个非空表面。指定窗口目标的操作还须匹配该表面。没有可复用的绑定时，显式目标绑定指定表面，其余操作绑定自有 pbuffer。收尾使用自有 pbuffer，不延长借用窗口的生命周期。

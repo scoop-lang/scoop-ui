@@ -41,7 +41,18 @@ adb -s "$device" shell uiautomator dump /data/local/tmp/scoop-gallery.xml
 adb -s "$device" exec-out screencap -p > gallery.png
 ```
 
-CI 在 Linux 上交叉编译，使用仓库中的组件、锁定版本的 Skia 与已发布的基础库。CI 会检查 Markdown 组件、链接窗口测试、构建完整 Gallery 并验证 APK 签名和 16 KiB 对齐。设备交互在 ARM64 模拟器上另行验证。
+CI 在 Linux 上交叉编译，使用仓库中的组件、锁定版本的 Skia 与已发布的基础库。CI 会检查 Markdown 组件、链接图形和窗口测试、构建完整 Gallery 并验证 APK 签名和 16 KiB 对齐。设备交互在 ARM64 模拟器与真机上另行验证。
+
+## 真机帧率
+
+Android 14（API 34）平板，Mali-G57 MC2，1200 × 1920，60 Hz。使用 release 构建，在 Gallery 首页预热后，每轮通过 ADB 将列表上下交替拖动 6 次，每次 1.2 秒，起止坐标为 (620, 1580) 和 (620, 560)。从每次命令开始后 140 至 1220 毫秒内的 SurfaceFlinger 数据提取 Gallery SurfaceView 的实际呈现时间。仅计算同一段内的帧间隔，用间隔总数除以累计秒数。
+
+| 版本（graphics / surface） | 两轮拖动 FPS | 两轮帧间隔 P95 | Spinner 动画 FPS |
+| --- | --- | --- | --- |
+| 0.1.10 / 0.1.8 | 30.24、30.15 | 50.00、50.01 ms | 59.99 |
+| 0.1.11 / 0.1.9 候选 | 59.99、59.83 | 16.72、16.80 ms | 59.99 |
+
+新版停止 Spinner 后连续 3 秒没有新帧。设备端 `AndroidGLESBindingTest` 验证绘制记录复用当前 EGL 表面、修复读写绑定不一致以及窗口解绑后的离屏绘制环境。[帧时钟探针](../../scripts/tests/android_frame_clock.cpp) 使用真实 ALooper 和 AChoreographer 验证输入晚到、连续请求、空闲、隐藏和关闭，运行命令见文件头。
 
 ## 模拟器记录
 
