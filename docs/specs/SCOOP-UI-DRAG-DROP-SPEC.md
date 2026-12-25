@@ -24,9 +24,9 @@ UI 根请求 Window 的周期拖放更新，在活动拖放期间继续使用当
 
 ## 3. 拖出区域
 
-ComponentScope.dragSource(area, options = DragSourceOptions(), prepare): DragSource 借用本挂载的 InputArea，作用域退休时自动关闭；不创建第二份输入区域或路由。DragSourceOptions(threshold = 4.0, enabled = true) 的阈值为有限非负窗口逻辑距离，任一轴达到阈值即可开始，窗口缩放不重复应用。零阈值允许在按下的默认阶段开始。普通数据拖出只考虑非上下文菜单的左键单击；多击继续由文本选择等原行为处理。
+ComponentScope.dragSource(area, options = DragSourceOptions(), prepare): DragSource 借用本挂载的 InputArea，作用域退休时自动关闭；不创建第二份输入区域或路由。DragSourceOptions(threshold = 4.0, enabled = true) 的阈值为有限非负窗口逻辑距离，任一轴达到阈值即可开始，窗口缩放不重复应用。默认情况下，零阈值允许在按下的默认阶段开始。普通数据拖出只考虑非上下文菜单的左键单击；多击继续由文本选择等原行为处理。
 
-prepare: (DragSourceStart) -> DragSourceData? 只在达到阈值且默认动作仍有资格时调用一次。DragSourceStart 保存当前 Accepted 几何下的区域局部 start／position、原始 press 和当前 pointer 两个 PointerState，以及真实来源 input: DragInput。正文准备可据此核对原按下位置、时间、修饰键和当前业务状态。按下时只记录候选，不读取数据或消费点击。prepare 返回 None 时放弃该候选，不接管普通点击，祖先默认动作仍可继续；下一次按下可重新尝试。准备回调中更新、禁用或关闭该行为，会撤销本次准备。
+prepare: (DragSourceStart) -> DragSourceData? 只在达到阈值且默认动作仍有资格时调用一次。DragSourceStart 保存当前 Accepted 几何下的区域局部 start／position、原始 press 和当前 pointer 两个 PointerState，以及真实来源 input: DragInput。正文准备可据此核对原按下位置、时间、修饰键和当前业务状态。按下时只记录候选，不读取数据或消费点击。prepare 返回 None 时放弃该候选，下一次按下可重新尝试。在尚未认领长按时，这不接管普通点击，祖先默认动作仍可继续。准备回调中更新、禁用或关闭该行为，会撤销本次准备。
 
 DragSourceData(content: DragContent, effects = DragEffects(true, false, false), localData: Any? = None, preview: DragPreview? = None, onCompleted: (DragResult) -> Unit = {}) 描述本次具体数据和结果处理。localData 沿 Window 的真实来源关联传给同程序接收端，不写入原生数据表示。普通属性更新为下一次准备替换闭包；已准备数据的 onCompleted 始终与该次来源配对，不被下一行、下一文档或下一次 render 的处理器替换。需要 Move 的消费者在准备时捕获来源及修订，并在 Dropped(Move) 后核对来源仍可删除，再提交一次删除；库不自动删除业务数据。
 
@@ -47,6 +47,8 @@ isDragging 是可追踪的 UI 状态，表示该行为当前持有准备中或�
 ### 3.1 Touch／Pen 来源
 
 DragSourceOptions 增加 mouse=true、contacts=true 两个独立开关。直接接触保存 ContactId／ContactKind，达到阈值后沿 claimContacts 接管同一原始路径；鼠标继续 claimPointer。第二触点、被阻止的移动／结束、几何失效、配置改变和取消终止未识别候选。SystemOperation 结束普通输入路由而不撤销已准备的 Window 会话。平台原生来源要求及兼容鼠标去重见 Window 数据拖放规范第 5 节。
+
+`DragSourceOptions.requireTouchHold` 默认为 false。设为 true 时，手指触摸先沿 [公共长按](SCOOP-UI-SPEC.md#7101-公共-longpress) 的默认期限、移动容差、精确命中和取消规则等待。长按前不准备数据，也不消费移动，普通轻触和祖先滚动仍可响应。长按成功后取得接触归属并阻止同序列点击，继续等待手指移动。只有随后同一手指的真实移动相对长按识别点达到 threshold，才按上节准备并启动一次拖放。即使 threshold 为零也需等后续移动。DragSourceStart 仍保留最初按下的 press 与 start。抬手未拖动、准备被拒绝或中途取消均不触发点击，下一次触摸重新判断。鼠标和笔继续按原移动阈值拖出。
 
 文本拖出沿同一行为接入 Touch／Pen：仅在真实已选文字内部登记候选，端点把手仍由自己的输入区域取得归属；未拖出时交还原短按／多击／长按行为。选区内直接拖动使用 TextDragOptions.threshold，选区外仍可滚动和定位。候选期间第二触点、模型／选区变化或其他识别器接管使其失效；已开始会话继续使用捕获的正文修订和同一 Move／undo 合同。触摸开关关闭时不登记接触来源。三平台共用文本接收与复制策略，没有仅 macOS 分配编辑拖放资源的分支。
 
