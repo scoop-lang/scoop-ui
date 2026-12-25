@@ -8,6 +8,15 @@ export WAYLAND_DISPLAY=wayland-0 GDK_BACKEND=wayland SCOOP_WINDOW_BACKEND=waylan
 /tmp/scoop-chrome
 ```
 
+如果需要在发布前联调源码，可在仓库根目录的 `Cone.toml` 临时加入以下配置。其他库也会使用本地窗口源码，联调结束后移除这组覆盖。
+
+```toml
+[overrides]
+"scoop:scoop.window" = { path = "src/scoop.window" }
+"scoop:scoop.surface" = { path = "src/scoop.surface" }
+"scoop:scoop.ui.component" = { path = "src/scoop.ui.component" }
+```
+
 在 X11 会话中改用 `GDK_BACKEND=x11 SCOOP_WINDOW_BACKEND=x11 /tmp/scoop-chrome`。加 `--smoke` 自动往返切换四个选项，检查提交帧、窗框策略和圆环窗口尺寸后退出。
 
 - 主窗口自绘标题栏和边框。拖动标题栏，切换 **GTK corners** 对比平台轮廓和无装饰模式。保留轮廓时可以单独开关 **GTK shadow**。

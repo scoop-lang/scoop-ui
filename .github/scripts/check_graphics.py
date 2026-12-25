@@ -49,25 +49,19 @@ def main():
         subprocess.run([driver, *args, "--release", "--sysroot", sdk], check=True)
 
     android = target == "aarch64-linux-android"
-    names = ("graphics", "graphics.text", "window", "surface", "ui")
-    root_manifest = tomllib.loads(original.decode())
+    names = ("graphics", "graphics.text", "window", "surface", "ui", "ui.component")
     if android:
-        members = root_manifest["workspace"]["members"]
+        members = tomllib.loads(original.decode())["workspace"]["members"]
         names = tuple(Path(member).name.removeprefix("scoop.") for member in members)
 
     # Test the checked-out bindings against their pinned native SDK.
     try:
-        existing = root_manifest.get("overrides", {})
-        additions = "".join(
-            f'"scoop:scoop.{name}" = {{ path = "src/scoop.{name}" }}\n'
-            for name in names
-            if f"scoop:scoop.{name}" not in existing
-        )
-        source = original.decode().replace("\r\n", "\n")
-        if "overrides" not in root_manifest:
-            source += "\n[overrides]\n"
-        header = "[overrides]\n"
-        manifest.write_bytes(source.replace(header, header + additions, 1).encode())
+        with manifest.open("a") as workspace:
+            workspace.write("\n[overrides]\n")
+            for name in names:
+                workspace.write(
+                    f'"scoop:scoop.{name}" = {{ path = "src/scoop.{name}" }}\n'
+                )
         if android:
             run("check", "src/scoop.ui.markdown", "--target", target)
             for package in ("graphics", "window", "printing.ui", "ui.terminal"):
