@@ -17,6 +17,8 @@ typedef struct {
   SWContactEntry *contacts;
   GtkEventController *click_controller;
   bool resetting_click, scroll_active;
+  SWGestureSequence pinch, swipe;
+  double pinch_scale;
   int pressed_clicks[32];
   uint64_t modifiers;
   uint32_t pressed_buttons;

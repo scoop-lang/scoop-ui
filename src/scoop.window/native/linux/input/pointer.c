@@ -44,7 +44,7 @@ static void pointer_pressed(GtkGestureClick *gesture, int count, double x,
   SWWindow *window = data;
   GdkEvent *event =
       gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(gesture));
-  if (sw_frame_pointer(window, event, x, y)) {
+  if (sw_frame_pointer(window, event, x, y, count)) {
     gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
     return;
   }

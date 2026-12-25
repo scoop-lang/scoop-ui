@@ -1,0 +1,297 @@
+package scoop.examples.window.chrome
+
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.time.Duration
+import scoop.window.*
+
+fun main(arguments: Array<String>) {
+    var smoke = false
+    for (arg in arguments)
+        if (arg == "--smoke") smoke = true
+    val demo = ChromeDemo(smoke)
+    SurfaceHost { host, app, event ->
+        when (event) {
+            case Resumed -> demo.open(host, app)
+            case Window(_, WindowEvent.CloseRequested) -> app.requestExit()
+            case Window(
+                val id,
+                WindowEvent.Pointer(
+                    PointerEvent.Button(val pointer, MouseButton.Left, ElementState.Pressed, _)
+                )
+            ) -> demo.press(id, pointer.logicalPosition)
+            else -> {}
+        }
+    }
+        .use { host -> Application().run(host) }
+}
+
+private class ChromeDemo(private val smoke: Boolean) {
+    private var main: Window? = None
+    private var ring: Window? = None
+    private var outline = true
+    private var shadow = true
+    private var hollow = true
+    private var ignore = false
+    private var step = 0
+    private var ticks = 0
+    private var deadline: WindowDeadline? = None
+    private var accepted = 0
+
+    fun open(host: SurfaceHost, app: ActiveApplication) {
+        val caps = app.desktopCapabilities().frame
+        if (!caps.clientOutline || !caps.inputRegion || !caps.requireInputRegion)
+            throw WindowException("GTK frame and input regions", WindowErrorKind.Unsupported)
+        val activate = !smoke
+        val panel = app
+            .createWindow(
+                windowAttributes {
+                    title = "Scoop · Window chrome"
+                    frame = WindowFrame.Client
+                    clientOutline = WindowClientOutline.Platform
+                    size = LogicalSize(560.0, 314.0)
+                    constraints = WindowSizeConstraints(Some(LogicalSize(520.0, 300.0)))
+                    requestActivation = activate
+                }
+            )
+        main = Some(panel)
+        val content = Panel(this)
+        content.attach(host.attach(panel, content))
+        val satellite = app
+            .createWindow(
+                windowAttributes {
+                    title = "Scoop · Ring"
+                    frame = WindowFrame.Client
+                    size = LogicalSize(160.0, 160.0)
+                    visible = false
+                    resizable = false
+                    requireInputRegion = true
+                    requestActivation = activate
+                }
+            )
+        ring = Some(satellite)
+        val hardClip = satellite.setTransparent(true) == RequestStatus.Unsupported
+        if (hardClip && !caps.windowRegion)
+            throw WindowException("transparent or shaped window", WindowErrorKind.Unsupported)
+        val badge = Ring(this)
+        badge.attach(host.attach(satellite, badge), hardClip)
+        satellite.setVisible(true)
+        if (activate) satellite.requestFocus()
+        if (smoke) {
+            deadline = Some(panel.createDeadline { tick(app, panel, satellite) })
+            schedule()
+        }
+    }
+
+    fun selected(index: Int): Boolean = when (index) {
+        0 -> outline
+        1 -> outline && shadow
+        2 -> hollow
+        else -> ignore
+    }
+
+    fun press(id: WindowId, point: LogicalPosition) {
+        val window = main ?: return
+        if (id != window.id) return
+        if (point.y < 44.0 && point.x > (window.metrics!!.logicalSize.width - 48.0))
+            window.requestClose()
+        if (point.x < 28.0 || point.x >= 492.0 || point.y < 154.0 || point.y >= 264.0) return
+        if ((point.x >= 250.0 && point.x < 270.0) || (point.y >= 200.0 && point.y < 218.0)) return
+        toggle((if (point.x < 250.0) 0 else 1) + (if (point.y < 200.0) 0 else 2))
+    }
+
+    private fun toggle(index: Int) {
+        when (index) {
+            0 -> {
+                outline = !outline
+                main!!
+                    .setClientOutline(
+                        if (outline) WindowClientOutline.Platform else WindowClientOutline.None
+                    )
+            }
+
+            1 -> {
+                if (!outline) return
+                shadow = !shadow
+                main!!.setShadow(if (shadow) WindowShadow.System else WindowShadow.None)
+            }
+
+            2 -> {
+                hollow = !hollow
+                ring!!.requestRedraw()
+            }
+
+            else -> {
+                ignore = !ignore
+                ring!!.setIgnoreMouse(ignore)
+            }
+        }
+        main!!.requestRedraw()
+    }
+
+    fun ringAccepted() {
+        accepted += 1
+    }
+
+    private fun schedule() {
+        deadline!!.schedule(MonotonicTimeSource.now() + Duration.milliseconds(125L))
+    }
+
+    private fun tick(app: ActiveApplication, panel: Window, satellite: Window) {
+        ticks += 1
+        if (ticks > 80) throw IllegalStateException(Some("Timed out waiting for a submitted frame"))
+        if (panel.state == WindowState.Open && accepted > 0) {
+            if (satellite.metrics!!.logicalSize != LogicalSize(160.0, 160.0))
+                throw IllegalStateException(Some("Unexpected small-window size"))
+            val expected = if (outline) WindowClientOutline.Platform else WindowClientOutline.None
+            if (panel.frameMetrics!!.clientOutline != expected)
+                throw IllegalStateException(Some("Unexpected outline policy"))
+            when (step) {
+                0 -> toggle(3)
+                1 -> toggle(3)
+
+                2 -> {
+                    accepted = 0;
+                    toggle(2)
+                }
+
+                3 -> {
+                    accepted = 0;
+                    toggle(2)
+                }
+
+                4 -> toggle(1)
+                5 -> toggle(1)
+                6 -> toggle(0)
+                7 -> toggle(0)
+
+                else -> {
+                    println("Window chrome smoke passed")
+                    app.requestExit()
+                    return
+                }
+            }
+            step += 1
+        }
+        schedule()
+    }
+}
+
+private class Ring(private val demo: ChromeDemo) : SurfaceContent {
+    private var input: WindowRegionHandle? = None
+    private var bounding: WindowRegionHandle? = None
+    private var caption: WindowRegionHandle? = None
+    fun attach(surface: SurfaceWindow, hardClip: Boolean) {
+        if (hardClip) bounding = Some(surface.createWindowRegion(WindowRegionKind.Shape))
+        input = Some(surface.createWindowRegion(WindowRegionKind.Input))
+        caption = Some(surface.createWindowRegion(WindowRegionKind.Hit(WindowHitRole.Caption)))
+    }
+    public override fun paint(frame: FrameContext) {
+        val canvas = frame.canvas
+        canvas.clear(Color.Transparent)
+        val hollow = demo.selected(2)
+        path(FillRule.EvenOdd) {
+            addOval(Rect(18.0, 18.0, 124.0, 124.0))
+            if (hollow) addOval(Rect(48.0, 48.0, 64.0, 64.0))
+        }
+            .use { shape ->
+                when (bounding) {
+                    case Some(val region) -> frame.place(region, shape)
+                    case None ->
+                        ImageFilter
+                            .dropShadowOnly(Point(0.0, 4.0), 4.0, 4.0, Color(0.0, 0.05, 0.17, 0.38))
+                            .use { filter ->
+                                canvas.saveLayer(filter = Some(filter))
+                                canvas.drawPath(shape, Paint(Color.Black))
+                                canvas.restore()
+                            }
+                }
+                canvas.drawPath(shape, Paint(Color(0.02, 0.57, 0.48)))
+                canvas.drawCircle(Point(80.0, 33.0), 6.0, Paint(Color(0.87, 1.0, 0.59)))
+                // Both regions use exactly the visible path. Shadow and hole pass through.
+                frame.place(input!!, shape)
+                frame.place(caption!!, shape)
+            }
+    }
+    public override fun onFrameComplete(frame: FrameCompletion) {
+        if (frame.submission == FrameSubmission.Accepted) demo.ringAccepted()
+    }
+    public override fun close() {
+        bounding?.close()
+        input?.close()
+        caption?.close()
+    }
+}
+
+private class Panel(private val demo: ChromeDemo) : SurfaceContent {
+    private val fonts = FontCollection()
+    private var caption: WindowRegionHandle? = None
+    private val ink = Color(0.08, 0.15, 0.22)
+    fun attach(surface: SurfaceWindow) {
+        caption = Some(surface.createWindowRegion(WindowRegionKind.Hit(WindowHitRole.Caption)))
+    }
+    private fun text(
+        canvas: Canvas,
+        value: String,
+        x: Double,
+        y: Double,
+        size: Double,
+        color: Color
+    ) {
+        Paragraph(
+            fonts,
+            value,
+            textStyle {
+                fontSize = size;
+                this.color = color
+            }
+        )
+            .use { paragraph -> paragraph.layout(500.0).use { canvas.drawText(it, Point(x, y)) } }
+    }
+    public override fun paint(frame: FrameContext) {
+        val canvas = frame.canvas
+        val width = frame.size.width
+        canvas.clear(Color(0.96, 0.97, 0.98))
+        canvas.drawRect(Rect(0.0, 0.0, width, 44.0), Paint(ink))
+        canvas
+            .drawRect(
+                Rect(0.5, 0.5, width - 1.0, frame.size.height - 1.0),
+                Paint(Color(0.08, 0.15, 0.22, 0.22), PaintingStyle.Stroke, 1.0)
+            )
+        canvas.drawCircle(Point(26.0, 22.0), 6.0, Paint(Color(0.87, 1.0, 0.59)))
+        text(canvas, "SCOOP   /   WINDOW", 44.0, 13.0, 13.0, Color.White)
+        val stroke = Paint(Color.White, PaintingStyle.Stroke, 1.8)
+        canvas.drawLine(Point(width - 30.0, 16.0), Point(width - 18.0, 28.0), stroke)
+        canvas.drawLine(Point(width - 30.0, 28.0), Point(width - 18.0, 16.0), stroke)
+        frame.place(caption!!, Rect(0.0, 0.0, width - 48.0, 44.0))
+        text(canvas, "Window chrome", 28.0, 65.0, 27.0, ink)
+        text(
+            canvas,
+            "Drag the title bar or the green ring. Click through its center.",
+            28.0,
+            107.0,
+            15.0,
+            ink
+        )
+        val labels = ["GTK corners", "GTK shadow", "Hollow center", "Pass all clicks through"]
+        for (i in 0..<4) {
+            val x = if (i % 2 == 0) 28.0 else 270.0
+            val y = if (i < 2) 154.0 else 218.0
+            val on = demo.selected(i)
+            val fill = if (on) Color(0.8, 0.94, 0.9) else Color(0.89, 0.91, 0.93)
+            canvas.drawRoundRect(Rect(x, y, 222.0, 46.0), 8.0, 8.0, Paint(fill))
+            canvas
+                .drawCircle(
+                    Point(x + 20.0, y + 23.0), 5.0,
+                    Paint(if (on) Color(0.0, 0.44, 0.35) else Color(0.54, 0.59, 0.65))
+                )
+            text(canvas, labels[i.toLong()], x + 36.0, y + 13.0, 15.0, ink)
+        }
+    }
+    public override fun close() {
+        caption?.close()
+        fonts.close()
+    }
+}

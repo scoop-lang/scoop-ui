@@ -123,6 +123,7 @@ void sw_set_geometry(SWWindow *window, double width, double height,
   value->scale = scale;
   window->configured = true;
   if (changed) {
+    sw_check_size(window);
     int64_t error = sw_transparency(window, window->transparent);
     if (error)
       sw_fail(window->application, error);

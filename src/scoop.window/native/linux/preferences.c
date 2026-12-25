@@ -34,6 +34,14 @@ SWInteractionPreferences scoop_window_interaction_preferences(void *pointer) {
 
 static void preferences_changed(GObject *object, GParamSpec *spec,
                                 gpointer data) {
+  if (!strcmp(spec->name, "gtk-decoration-layout")) {
+    SWApplication *app = data;
+    for (SWWindow *window = app->windows; window; window = window->next) {
+      sw_update_buttons(window);
+      sw_emit(window, 17);
+    }
+    return;
+  }
   static const char *names[] = {"gtk-overlay-scrolling",
                                 "gtk-enable-animations",
                                 "gtk-cursor-blink",

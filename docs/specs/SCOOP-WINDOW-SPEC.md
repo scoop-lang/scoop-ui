@@ -161,7 +161,7 @@ createWindow 默认创建非模态的独立顶层窗口，也可通过 WindowRel
 | 系统阴影 | shadow | setShadow |
 | 显示／隐藏 | visible | setVisible |
 
-WindowFrame 与 resizable 是独立属性；Client 去除宿主可见装饰并保留必要系统交互。窗框模式、实际几何、区域、外观和系统操作以[窗框规范](SCOOP-WINDOW-FRAME-SPEC.md)为准。
+WindowFrame 与 resizable 是独立属性。Client 默认去除宿主装饰，可通过 clientOutline 选择保留平台轮廓。窗框模式、实际几何、区域、外观和系统操作以[窗框规范](SCOOP-WINDOW-FRAME-SPEC.md)为准。
 
 macOS 的 TitlebarOptions 提供 transparent、titleHidden，通过 WindowAttributesBuilder.macOSTitlebar 配置创建值，或通过 Window.setMacOSTitlebar 更新现有窗口；内容延伸统一使用 WindowFrame.System(WindowContentMode.Extended)。无装饰窗口仍可成为 key／main window，沿用第 5 节的输入规则。透明背景属性不替代 renderer 的实际 alpha 呈现能力。
 
@@ -401,9 +401,13 @@ GTK 原始接触事件与原生鼠标控制器采用相同的内容逻辑坐标�
 
 X11 的 outerBounds 查询实际原生顶层外框：沿 X11 窗口树取得 WM frame，读取其当前几何并转换到 GDK 桌面坐标；不能取得时返回 None。位置请求也以外框左上角的桌面坐标表达，在 WM 声明支持时使用 EWMH `_NET_MOVERESIZE_WINDOW` 的 NorthWest gravity，否则沿现有 X11 移动请求交给 WM。请求坐标先转换为 X11 原生单位，成功仍只代表 Requested。托盘定位使用这份实际外框尺寸，不以内容区冒充窗口尺寸。
 
-GTK 不提供的窗口控制明确返回 Unsupported，包括内容保护、背景模糊、独立窗口的强制明暗主题、非默认 resize increments、最大内容尺寸约束。默认创建值不要求这些能力；调用方显式要求不支持的创建属性则创建失败。Requested 只表示已发出有效原生请求，不能把 desired state 当成观察结果。X11 的全局位置、层级与 attention 使用其原生窗口管理协议；Wayland 对没有对应协议的操作仍返回 Unsupported。
+GTK 按实际内容分配执行最小尺寸、最大尺寸和交互缩放步长。最大尺寸和步长在分配后尝试校正，同一目标不会反复请求。最大化、平铺和全屏由窗口管理器决定，最终以 GeometryChanged 为准。libadwaita 1.6 起可对单个窗口覆盖明暗配色变量，传 None 恢复跟随系统。
 
-默认内容背景由 libadwaita 提供，透明窗口通过去掉该窗口和内容区背景实现；窗口圆角和阴影仍由 GTK 合成。renderer 负责正确的预乘 alpha 像素。X11 透明需要实际合成器支持，window 不自行启动合成器。
+Wayland 可在合成器允许时请求最小化，`isMinimized` 返回 None，`requestMinimized(false)` 返回 Unsupported。X11 使用其窗口管理协议请求层级、位置与 attention。GTK 后端对内容保护、背景模糊和当前协议缺失的操作返回 Unsupported。显式要求不支持的创建属性会使创建失败。
+
+GDK 交付的触控板捏合和旋转转换为每次事件的相对缩放与角度增量。滑动在序列正常结束时交付一次方向。失焦或取消会结束活动序列。
+
+默认内容背景由 libadwaita 提供，透明窗口通过去掉该窗口和内容区背景实现；平台轮廓启用时由 GTK 合成圆角和阴影。renderer 负责正确的预乘 alpha 像素。X11 透明需要实际合成器支持，window 不自行启动合成器。
 
 物理键使用 Linux evdev 编码，未知物理键为 NativeKeyCode.LinuxEvdev，未知逻辑键保留 XkbKeysym。逻辑键和布局来自 GDK 键盘事件，普通组合键与输入法使用 GtkIMContext；正文只经 TextInputBatch 交付一次。失焦取消组合和鼠标序列，并补发已经交付按下键的 synthetic release。重复键和指针滚动节奏由 GTK 处理，不另起重复计时器。输入保留原生接收边界的 Observed 单调时间。
 
@@ -419,7 +423,7 @@ Linux native handle 为 `Gtk(window: Ptr<Unit>, view: Ptr<Unit>)`，分别是 Gt
 
 | 结果 | 构造入口与全部配置字段 |
 | --- | --- |
-| WindowAttributes | `windowAttributes(configure: WindowAttributesBuilder.() -> Unit = {})`；title: String = "Scoop"；size: LogicalSize = LogicalSize(800.0, 600.0)；visible: Boolean = true；frame: WindowFrame = WindowFrame.System(WindowContentMode.Standard)；resizable: Boolean = true；transparent: Boolean = false；requestActivation: Boolean = true；constraints: WindowSizeConstraints = WindowSizeConstraints()；position: DesktopPosition? = None；resizeIncrements: LogicalSize? = None；buttons: WindowButtons = WindowButtons()；level: WindowLevel = WindowLevel.Normal；theme: Theme? = None；blur: Boolean = false；contentProtected: Boolean = false；shadow: WindowShadow = WindowShadow.System |
+| WindowAttributes | `windowAttributes(configure: WindowAttributesBuilder.() -> Unit = {})`；title: String = "Scoop"；size: LogicalSize = LogicalSize(800.0, 600.0)；visible: Boolean = true；frame: WindowFrame = WindowFrame.System(WindowContentMode.Standard)；resizable: Boolean = true；transparent: Boolean = false；requestActivation: Boolean = true；constraints: WindowSizeConstraints = WindowSizeConstraints()；position: DesktopPosition? = None；resizeIncrements: LogicalSize? = None；buttons: WindowButtons = WindowButtons()；level: WindowLevel = WindowLevel.Normal；theme: Theme? = None；blur: Boolean = false；contentProtected: Boolean = false；shadow: WindowShadow = WindowShadow.System、clientOutline: WindowClientOutline = WindowClientOutline.None、requireInputRegion: Boolean = false |
 | ApplicationOptions | `applicationOptions(configure: ApplicationOptionsBuilder.() -> Unit = {})`；lastWindowPolicy: LastWindowPolicy = LastWindowPolicy.KeepRunning；applicationId: String? = None |
 
 表中有新构造入口的 class 构造器内部化，不保留长参数重载、旧 companion 方法工厂或转发别名。Builder 构造器内部化。协议 struct 与少量小型完整值保留普通构造，copy 和父级配置成员直接复用同一值模型，不为它们另设顶层工厂。所有字段类型、默认策略和非法组合的领域检查仍以上文合同为准。

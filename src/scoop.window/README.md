@@ -25,7 +25,7 @@ Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个
 
 ```toml
 [dependencies]
-"scoop:scoop.window" = "0.1.7"
+"scoop:scoop.window" = "0.1.9"
 ```
 
 以下片段使用公开 API：
@@ -58,7 +58,24 @@ fun main() {
 
 Linux GNU 可通过 SCOOP_WINDOW_BACKEND 选择 Wayland 或 X11。Wayland 的全局定位、原生拖放或窗口状态应按实际能力使用，不推测任务栏位置。
 
+## Linux 自绘窗框与异形窗口
+
+用 `application.desktopCapabilities().frame` 查询当前后端。GTK 支持 `clientOutline` 时，可以隐藏原生标题栏，让应用绘制整个客户区，同时保留平台圆角、系统阴影和边缘缩放。
+
+```scoop
+val panel = application.createWindow(windowAttributes {
+    frame = WindowFrame.Client
+    clientOutline = WindowClientOutline.Platform
+})
+```
+
+`panel.setClientOutline(WindowClientOutline.None)` 恢复无装饰模式。`setShadow` 单独控制平台阴影。自绘按钮可以按 `frameState` 给出的布局和可用操作排列。
+
+异形窗口使用默认无装饰的 Client、透明背景和形状对应的输入区域。开启 `requireInputRegion` 后，首帧前以及区域失效期间，点击会穿过窗口。Wayland 用透明像素定义外观，X11 支持 SHAPE 时还可设置原生裁剪区域。Linux 构建需要 GTK 4、libadwaita 和 Xext 开发文件。
+
 ## 示例与参考
+
+- [Linux 自绘窗框与可拖动圆环](examples/chrome/README.md)
 
 - [Metal 窗口示例](examples/metal/README.md)
 - [Windows DXGI 示例](examples/dxgi/README.md)

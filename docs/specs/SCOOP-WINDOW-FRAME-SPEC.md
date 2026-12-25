@@ -8,9 +8,13 @@
 
 `WindowFrame.System(WindowContentMode.Standard | Extended)` 由平台宿主绘制装饰；`WindowFrame.Client` 由应用绘制，应用也可以完全不绘制标题栏。创建属性 `frame` 默认 System(Standard)，运行中使用 `setFrame`。删除 decorations／setDecorations；macOS TitlebarOptions 只保留 transparent、titleHidden，fullSizeContent 合并为 Extended，不保留双轨配置。resizable、buttons、transparent、level 继续独立工作。
 
-System 包含 GTK/libadwaita CSD 标题栏；Client 隐藏该标题栏和系统可见边框，保留现有内容 widget／renderer。Extended 保留系统按钮，让内容进入标题栏：AppKit 使用 FullSizeContentView，Win32 使用 NCCALCSIZE／DWM 原生按钮，GTK 使用 AdwToolbarView 的内容延伸。不能实现的后端或具体组合返回 Unsupported，不悄悄替换模式。
+GTK 的 Client 模式隐藏 AdwHeaderBar，保留现有内容 widget 和 renderer。创建属性 `clientOutline` 默认为 `WindowClientOutline.None`，去掉装饰和宿主默认的最小窗口尺寸。`Platform` 保留 GTK 圆角、缩放边缘和可单独关闭的系统阴影，应用自绘标题栏和边框。`setClientOutline` 在运行中切换，经过 System 再切回 Client 时沿用选择。`frameMetrics.clientOutline` 返回当前生效的策略。
+
+Extended 保留系统按钮，让内容进入标题栏：AppKit 使用 FullSizeContentView，Win32 使用 NCCALCSIZE／DWM 原生按钮，GTK 使用 AdwToolbarView 的内容延伸。不能实现的后端或具体组合返回 Unsupported，不悄悄替换模式。
 
 `Window.frameMetrics: WindowFrameMetrics?` 返回已配置窗口的实际 frame、相应 WindowMetrics、contentLayout（不被宿主标题栏占用的内容矩形）、systemButtons（Close／Minimize／Maximize 的真实占用矩形）和 visibleBorderThickness（未知为 None）。所有矩形均为内容左上角逻辑坐标；Standard 下按钮可能在内容之外。GTK 未分配、DWM 尚未给出按钮几何时，未知字段为空；不得填入常量标题栏高度或虚构按钮宽度。WindowEvent.FrameChanged 通知需要重新读取几何，GeometryChanged 仍描述内容尺寸与 DPI。
+
+GTK 通过 `Window.frameState` 报告平铺状态、平铺边、可缩放边、挂起状态、窗口菜单、全屏、启用按钮及两侧顺序。GTK 4.20 起读取可用的 GdkToplevel capabilities，早期版本按窗口属性和已知状态判断。不提供该快照的后端返回 None。FrameChanged 也通知状态和桌面按钮布局变化。只有 frameRevision 改变时，Surface 才因该事件撤销已发布的区域。
 
 Win32 Extended 在计算安全内容区域时，必须计入实际可见系统按钮的占用；自定义客户区后，WM_GETTITLEBARINFOEX 的整体标题栏矩形可能退化到客户区上沿，不能据此忽略仍位于客户区内的按钮。标题栏与按钮均无有效几何时 contentLayout 为空。
 
@@ -20,7 +24,7 @@ Win32 当前的 HWND 宿主不组合 Extended 与非空原生菜单栏：HMENU �
 
 完成全屏切换时，原生窗框及区域失效并发送 FrameChanged。再次读取 `frameMetrics` 得到实际布局与按钮占用，读取 `isFullscreen` 得到当前状态。全屏请求见[窗口规范第 4.4 节](SCOOP-WINDOW-SPEC.md#44-全屏)。
 
-`DesktopCapabilities.frame` 分别声明 client、extendedContent、systemResizeEdges、beginMove、beginResize、windowMenu、windowRegion、inputRegion、ignoreMouse、shadow、resizeHitRegions、systemButtonHitRegions。它描述后端提供的操作，具体窗口状态仍会影响请求；不表示 WM 已接受异步请求。
+`DesktopCapabilities.frame` 分别声明 client、extendedContent、systemResizeEdges、beginMove、beginResize、windowMenu、windowRegion、inputRegion、ignoreMouse、shadow、resizeHitRegions、systemButtonHitRegions、clientOutline、requireInputRegion。它描述后端提供的操作，具体窗口状态仍会影响请求；不表示 WM 已接受异步请求。
 
 ## 2. 原生外观
 
@@ -36,7 +40,9 @@ platform.windows 提供 `WindowsFrameCapabilities` 与独立的边框色、标�
 
 `setWindowRegion(region?)` 控制原生 bounding region，可能同时裁剪外观与输入；`setInputRegion(region?)` 只控制输入覆盖；`setIgnoreMouse(Boolean)` 控制整窗忽略鼠标。None 恢复默认，Some(empty) 表示空区域，二者不可混淆。Win32 SetWindowRgn 只实现前者，不将 HTTRANSPARENT 声称为跨进程穿透。AppKit 没有公开任意独立输入形状时明确 Unsupported；其 ignoresMouseEvents 提供整窗穿透。GTK 使用 GdkSurface.set_input_region，转换包含真实标题栏、菜单栏、阴影与 native surface 偏移。
 
-区域在尺寸、DPI、窗框配置变化后失效：旧覆盖撤销并通知 FrameChanged，应用或下一帧以新几何重发；不把旧坐标自动拉伸到新窗口。GTK 实际分配可能重写输入区域，库在真实配置更新时协调覆盖，不靠每帧无条件重设。整窗 ignoreMouse 是逻辑属性，不随布局失效。
+GTK 在布局结束后、提交前恢复有效的输入覆盖。尺寸、DPI、窗框配置或内容偏移失效时撤销旧区域，应用按新几何重发。默认回到宿主输入区域。创建时启用 `requireInputRegion` 后，首帧前、清除或失效时都使用空输入区域，直到设置有效区域。整窗 ignoreMouse 优先，关闭后恢复当前区域。
+
+Wayland 用预乘 alpha 透明像素定义外观，配合输入区域形成异形窗口，windowRegion 能力为 false。X11 具备 SHAPE 扩展时还支持 bounding region，按实际 surface 比例转换成设备像素。没有合成器时可以用硬裁剪，无法保留软阴影。
 
 `setHitRegions(Array<WindowHitRegion>)` 发布 Client／Caption／Resize(edge)／SystemButton(role)；每项含 WindowRegion。原生按钮保留区域优先，其余按发布顺序先命中者优先，未命中为 Client。全部数据复制到 native，OS 回调只读取快照；不回调 managed layout。禁用缩放／最大化时不产生 resize 命中。后端没有对应原生命中能力时，对该角色返回 Unsupported，不接受后再忽略。
 
@@ -55,6 +61,8 @@ Extended 最大化时，客户区裁到显示器工作区可能使 DwmDefWindowP
 请求返回 Requested；它表示已把有效请求交给原生系统，不保证 WM 完成移动／缩放。可能进入嵌套原生循环的操作在 handler 和 session pump 退栈后执行；队列持有必要窗口及事件使用，关闭时取消尚未执行的请求，释放发生在真实使用结束之后。原生嵌套循环继续推进既有 I/O／有限事件批次，不递归进入同一个 managed pump。
 
 系统接管时以 PointerCancelReason.SystemOperation 结束旧按下序列，后来的释放不得触发残留 click。AppKit 使用 performWindowDragWithEvent，公共 beginResize 在无公开等价 API 时 Unsupported；这与 AppKit 自带窗口边缘缩放能力分别报告。GTK 调用 GdkToplevel 的 begin_move／begin_resize／show_window_menu，使用原事件 device、时间、surface 坐标，由 GDK 保持 Wayland serial。Win32 使用系统 move／size／menu 与实际非客户区语义。
+
+GTK 的 Caption 命中区支持触摸拖动，双击、右键和中键按桌面标题栏偏好执行。自定义交互区在原始按下事件中调用 `performTitlebarGesture`。缩放操作检查当前可用边，角必须同时允许两个相邻方向。
 
 ## 5. 验证
 

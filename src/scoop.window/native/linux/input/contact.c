@@ -42,7 +42,11 @@ static gboolean contact_event(GtkEventControllerLegacy *controller,
   (void)controller;
   SWWindow *window = user_data;
   GdkEventType type = gdk_event_get_event_type(event);
+  if (type == GDK_TOUCHPAD_PINCH || type == GDK_TOUCHPAD_SWIPE)
+    return window->input_blocked || window->ignore_mouse ||
+           sw_touchpad_event(window, event);
   if (type == GDK_GRAB_BROKEN) {
+    sw_cancel_gestures(window);
     sw_cancel_contacts(window, SWPointerCaptureLost);
     return FALSE;
   }
@@ -81,7 +85,7 @@ static gboolean contact_event(GtkEventControllerLegacy *controller,
       cancel_contact(window, entry, SWPointerCaptureLost);
     return TRUE;
   }
-  if (began && sw_frame_pointer(window, event, x, y))
+  if (began && sw_frame_pointer(window, event, x, y, 1))
     return TRUE;
   if (began)
     gtk_widget_grab_focus(window->view);
