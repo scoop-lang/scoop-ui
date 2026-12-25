@@ -77,7 +77,9 @@ static gboolean contact_event(GtkEventControllerLegacy *controller,
     cancel_contact(window, entry, SWPointerCaptureLost);
     entry = NULL;
   }
-  if (!began && !entry)
+  bool hover = !touch && type == GDK_MOTION_NOTIFY && !entry &&
+               !(gdk_event_get_modifier_state(event) & GDK_BUTTON1_MASK);
+  if (!began && !entry && !hover)
     return TRUE;
   double x, y;
   if (!sw_input_position(window->view, event, &x, &y)) {
@@ -106,6 +108,32 @@ static gboolean contact_event(GtkEventControllerLegacy *controller,
                         .physical_x = x * scale,
                         .physical_y = y * scale,
                         .scale = scale};
+  // GTK supplies normalized tablet axes. A motion without a pen-down
+  // sequence is a hover sample, never a fake contact or mouse movement.
+  if (tool && !touch) {
+    double tilt;
+    data.pen_flags = 4;
+    if (gdk_device_tool_get_tool_type(tool) == GDK_DEVICE_TOOL_TYPE_ERASER)
+      data.pen_flags |= 8;
+    if (gdk_event_get_axis(event, GDK_AXIS_XTILT, &tilt) && isfinite(tilt) &&
+        fabs(tilt) <= 1) {
+      data.pen_flags |= 1;
+      data.tilt_x = tilt * 90;
+    }
+    if (gdk_event_get_axis(event, GDK_AXIS_YTILT, &tilt) && isfinite(tilt) &&
+        fabs(tilt) <= 1) {
+      data.pen_flags |= 2;
+      data.tilt_y = tilt * 90;
+    }
+    if (hover) {
+      SWEvent *sample = sw_event(window, SWPenHover);
+      if (sample) {
+        sample->contact = data;
+        sw_enqueue(window->application, sample);
+      }
+      return TRUE;
+    }
+  }
   double pressure;
   if (gdk_event_get_axis(event, GDK_AXIS_PRESSURE, &pressure) &&
       isfinite(pressure) && pressure >= 0 && pressure <= 1) {
@@ -133,4 +161,16 @@ void sw_contact_install(SWWindow *window) {
   gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
   g_signal_connect(controller, "event", G_CALLBACK(contact_event), window);
   gtk_widget_add_controller(window->view, controller);
+}
+
+int32_t scoop_window_device_mask(SWWindow *window) {
+  GdkDisplay *display = gtk_widget_get_display(window->view);
+  GdkSeat *seat = gdk_display_get_default_seat(display);
+  if (!seat)
+    return -1;
+  GdkSeatCapabilities caps = gdk_seat_get_capabilities(seat);
+  return ((caps & GDK_SEAT_CAPABILITY_KEYBOARD) ? 1 : 0) |
+         ((caps & GDK_SEAT_CAPABILITY_POINTER) ? 2 : 0) |
+         ((caps & GDK_SEAT_CAPABILITY_TOUCH) ? 4 : 0) |
+         ((caps & GDK_SEAT_CAPABILITY_TABLET_STYLUS) ? 16 : 0);
 }

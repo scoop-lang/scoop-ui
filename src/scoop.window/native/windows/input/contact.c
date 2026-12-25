@@ -80,7 +80,11 @@ void sw_contact_message(SWWindow *window, UINT message, WPARAM wp) {
     cancel_contact(window, entry, SWPointerCaptureLost);
     entry = NULL;
   }
-  if (message != WM_POINTERDOWN && !entry)
+  bool hover = message == WM_POINTERUPDATE && !entry &&
+               info.pointerType == PT_PEN &&
+               (info.pointerFlags & POINTER_FLAG_INRANGE) &&
+               !(info.pointerFlags & POINTER_FLAG_INCONTACT);
+  if (message != WM_POINTERDOWN && !entry && !hover)
     return;
   POINT position = info.ptPixelLocation;
   if (!ScreenToClient(window->hwnd, &position)) {
@@ -100,6 +104,8 @@ void sw_contact_message(SWWindow *window, UINT message, WPARAM wp) {
                                  : message == WM_POINTERUP ? SWContactEnded
                                                            : SWContactMoved,
                         .has_device = info.sourceDevice != NULL,
+                        .has_frame = 1,
+                        .frame_id = info.frameId,
                         .x = position.x / scale,
                         .y = position.y / scale,
                         .physical_x = position.x,
@@ -114,10 +120,28 @@ void sw_contact_message(SWWindow *window, UINT message, WPARAM wp) {
     }
   } else {
     POINTER_PEN_INFO pen;
-    if (GetPointerPenInfo(id, &pen) && (pen.penMask & PEN_MASK_PRESSURE) &&
-        pen.pressure <= 1024) {
-      data.has_pressure = true;
-      data.pressure = pen.pressure / 1024.0;
+    if (GetPointerPenInfo(id, &pen)) {
+      if ((pen.penMask & PEN_MASK_PRESSURE) && pen.pressure <= 1024) {
+        data.has_pressure = true;
+        data.pressure = pen.pressure / 1024.0;
+      }
+      data.pen_flags = 4 | ((pen.penFlags & PEN_FLAG_ERASER) ? 8 : 0);
+      if ((pen.penMask & PEN_MASK_TILT_X) && abs(pen.tiltX) <= 90) {
+        data.pen_flags |= 1;
+        data.tilt_x = pen.tiltX;
+      }
+      if ((pen.penMask & PEN_MASK_TILT_Y) && abs(pen.tiltY) <= 90) {
+        data.pen_flags |= 2;
+        data.tilt_y = pen.tiltY;
+      }
+    }
+    if (hover) {
+      SWEvent *sample = sw_event(window, SWPenHover);
+      if (sample) {
+        sample->contact = data;
+        sw_enqueue(window->application, sample);
+      }
+      return;
     }
   }
   if (data.phase == SWContactBegan) {
@@ -132,4 +156,13 @@ void sw_contact_message(SWWindow *window, UINT message, WPARAM wp) {
     sw_contact_remove(&window->input.contacts, entry);
   enqueue_contact(window, data);
   // The caller leaves every pointer message to DefWindowProc consistently.
+}
+
+int32_t scoop_window_device_mask(SWWindow *window) {
+  (void)window;
+  int digitizer = GetSystemMetrics(SM_DIGITIZER);
+  return (GetSystemMetrics(SM_MOUSEPRESENT) ? 2 : 0) |
+         ((digitizer & (NID_INTEGRATED_TOUCH | NID_EXTERNAL_TOUCH)) ? 4 : 0) |
+         ((digitizer & (NID_INTEGRATED_PEN | NID_EXTERNAL_PEN)) ? 16 : 0) |
+         (GetSystemMetrics(SM_MAXIMUMTOUCHES) << 8);
 }

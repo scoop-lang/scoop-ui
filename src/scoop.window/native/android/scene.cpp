@@ -180,6 +180,24 @@ static int64_t dispatch(Window &window, const Input &input, const uint8_t *text,
     }
     break;
   }
+  case 17: {
+    auto &pen = window.emit(SWPenHover).contact;
+    pen.kind = SWContactPen;
+    pen.phase = SWContactMoved;
+    pen.has_device = true;
+    pen.device = input.d;
+    pen.modifiers = window.modifiers;
+    pen.pen_flags = 4 | (input.c == 2 ? 8 : 0);
+    pen.physical_x = input.x;
+    pen.physical_y = input.y;
+    pen.scale = window.scale;
+    pen.x = input.x / window.scale;
+    pen.y = input.y / window.scale;
+    break;
+  }
+  case 16:
+    window.emit(SWDevicesChanged);
+    break;
   case 15: {
     if (input.a < SWPointerEntered || input.a > SWPointerCancelled)
       return -4;

@@ -104,6 +104,8 @@
     [self
         enqueueContact:(SWContactData){
                            .id = identity.longLongValue,
+                           .has_frame = event != nil,
+                           .frame_id = (int64_t)(event.timestamp * 1000000.0),
                            .kind = touch.type == UITouchTypePencil
                                        ? SWContactPen
                                        : SWContactTouch,

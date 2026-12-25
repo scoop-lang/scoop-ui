@@ -1,6 +1,6 @@
 # scoop-ui
 
-本仓库维护 22 个 Scoop Cone。每个库的源码、原生胶水、测试和示例位于同一 `src/scoop.*` 目录。根 `Cone.toml` 列出工作区成员。
+本仓库维护 23 个 Scoop Cone。每个库的源码、原生胶水、测试和示例位于同一 `src/scoop.*` 目录。根 `Cone.toml` 列出工作区成员。
 
 [UI 文档索引](docs/README.md)汇总框架、控件、图形、窗口和桌面规范，以及各平台的实现与性能验证记录。
 
@@ -10,6 +10,7 @@
 
 ```sh
 scoop pm members
+scoop test src/scoop.input --release
 scoop test src/scoop.graphics --release
 scoop pm package -p scoop:scoop.graphics --list
 ```

@@ -6,6 +6,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.PixelFormat;
+import android.hardware.input.InputManager;
 import android.util.Log;
 import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
@@ -66,6 +67,9 @@ public final class ScoopView
       return;
     }
     bound = true;
+    InputManager input = getContext().getSystemService(InputManager.class);
+    if (input != null)
+      input.registerInputDeviceListener(devices, null);
     accessibilityBound();
     requestFocus();
     refresh();
@@ -126,6 +130,9 @@ public final class ScoopView
 
   public void close() {
     if (bound) {
+      InputManager input = getContext().getSystemService(InputManager.class);
+      if (input != null)
+        input.unregisterInputDeviceListener(devices);
       accessibilityUnbound();
       signal(9);
       bound = false;
@@ -135,13 +142,58 @@ public final class ScoopView
     overlays.endDragPreview();
   }
 
+  private final InputManager.InputDeviceListener devices =
+      new InputManager.InputDeviceListener() {
+        private void changed() {
+          if (bound && !closed)
+            signal(16);
+        }
+        @Override
+        public void onInputDeviceAdded(int id) {
+          changed();
+        }
+        @Override
+        public void onInputDeviceRemoved(int id) {
+          changed();
+        }
+        @Override
+        public void onInputDeviceChanged(int id) {
+          changed();
+        }
+      };
+
+  // Queried only on demand or when a device observer is registered.
+  public int inputDevices() {
+    int mask = 0;
+    for (int id : InputDevice.getDeviceIds()) {
+      InputDevice device = InputDevice.getDevice(id);
+      if (device == null || device.isVirtual())
+        continue;
+      if (device.supportsSource(InputDevice.SOURCE_KEYBOARD))
+        mask |= 1;
+      if (device.supportsSource(InputDevice.SOURCE_MOUSE))
+        mask |= 2;
+      if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN))
+        mask |= 4;
+      if (device.supportsSource(InputDevice.SOURCE_TOUCHPAD))
+        mask |= 8;
+      if (device.supportsSource(InputDevice.SOURCE_STYLUS))
+        mask |= 16;
+    }
+    return mask;
+  }
+
+  private int contactFrame;
   private void contact(MotionEvent event, int index, int phase) {
     int tool = event.getToolType(index);
     boolean pen = tool == MotionEvent.TOOL_TYPE_STYLUS ||
                   tool == MotionEvent.TOOL_TYPE_ERASER;
-    send(4, phase, event.getPointerId(index), pen ? 1 : 0, event.getDeviceId(),
-         event.getX(index), event.getY(index), event.getPressure(index), 0,
-         null);
+    send(4, phase, event.getPointerId(index),
+         tool == MotionEvent.TOOL_TYPE_ERASER ? 2
+         : pen                                ? 1
+                                              : 0,
+         event.getDeviceId(), event.getX(index), event.getY(index),
+         event.getPressure(index), contactFrame, null);
   }
 
   @Override
@@ -167,6 +219,7 @@ public final class ScoopView
                     0, null);
       }
     }
+    ++contactFrame;
     switch (event.getActionMasked()) {
     case MotionEvent.ACTION_DOWN:
       requestFocus();
@@ -333,6 +386,14 @@ public final class ScoopView
   @Override
   public boolean onHoverEvent(MotionEvent event) {
     int action = event.getActionMasked();
+    int tool = event.getToolType(0);
+    if (tool == MotionEvent.TOOL_TYPE_STYLUS ||
+        tool == MotionEvent.TOOL_TYPE_ERASER) {
+      if (action == MotionEvent.ACTION_HOVER_EXIT)
+        return true;
+      return send(17, 0, 0, tool == MotionEvent.TOOL_TYPE_ERASER ? 2 : 1,
+                  event.getDeviceId(), event.getX(), event.getY(), 0, 0, null);
+    }
     int kind = action == MotionEvent.ACTION_HOVER_ENTER  ? 0
                : action == MotionEvent.ACTION_HOVER_EXIT ? 1
                                                          : 2;

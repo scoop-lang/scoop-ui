@@ -251,9 +251,15 @@ AppKit 的 NSNotFound replacement 表示替换当前 marked segment 或应用选
 
 Pointer 区分位置、按钮、进入／离开、滚轮；滚轮区分行／像素并保留相位。DeviceId 不可得时为 None。失焦清理组合与按下状态，必要的补发 release 标记 synthetic。后续 raw motion 使用设备单位，Touch 保留 contact id、phase 和可选压力；原始接触不被已识别手势替代。
 
-WindowEvent.Gesture(GestureEvent) 交付系统已经识别的手势。GestureEvent.Magnify(PointerState, GesturePhase, Double) 的值为相对缩放增量，当前事件的缩放倍率是 1 + delta；Rotate 的同形载荷使用顺时针为正的弧度增量。两者的 GesturePhase 为 None／Began／Changed／Ended／Cancelled；None 表示系统未提供序列相位，该事件独立消费。GestureEvent.Swipe(PointerState, Double, Double) 是离散方向动作，x 向右、y 向下；方向值不冒充像素位移、速度或接触轨迹。PointerState 在此只保存位置、DPI、修饰键、时间和可得设备身份，不修改鼠标按钮状态或伪造触点。
+WindowEvent.Gesture(GestureEvent) 默认交付系统识别的手势。GestureEvent.Magnify(PointerState, GesturePhase, Double) 的值为相对缩放增量，当前事件的缩放倍率是 1 + delta；Rotate 的同形载荷使用顺时针为正的弧度增量。两者的 GesturePhase 为 None／Began／Changed／Ended／Cancelled；None 表示系统未提供序列相位，该事件独立消费。GestureEvent.Swipe(PointerState, Double, Double) 是离散方向动作，x 向右、y 向下；方向值不冒充像素位移、速度或接触轨迹。PointerState 保存位置、DPI、修饰键、时间、可得设备身份和可选的触屏变换快照，不修改鼠标按钮状态或伪造触点。
 
-AppKit 的 magnifyWithEvent／rotateWithEvent／swipeWithEvent 在 Window input 内转换；旋转角度和 swipe 的坐标方向只在平台边界转换一次。连续缩放／旋转分别维护实际活动状态；失焦、模态、菜单跟踪或系统窗口操作取消仍活动的序列，重复取消不再发事件，结束／取消后的迟到更新不重启序列。无原生独立手势流的平台继续报告实际取得的滚轮／接触事实，不从普通滚轮合成缩放或 swipe。原始触摸的识别及自定义手势属于 Surface／UI 的输入消费层。
+AppKit 的 magnifyWithEvent／rotateWithEvent／swipeWithEvent 在 Window input 内转换；旋转角度和 swipe 的坐标方向只在平台边界转换一次。连续缩放／旋转分别维护实际活动状态；失焦、模态、菜单跟踪或系统窗口操作取消仍活动的序列，重复取消不再发事件，结束／取消后的迟到更新不重启序列。无原生独立手势流的平台继续报告实际取得的滚轮／接触事实，不从普通滚轮合成缩放或 swipe。触点归属与控件间的手势竞争由 Surface／UI 的输入消费层负责。
+
+[scoop.input](../../src/scoop.input/README.md) 提供输入类型、各平台键码映射、变换拟合、点按、速度及相对位移。scoop.window 公开重导出这些类型，已有构造参数、导入路径、枚举分支与无 GC 指针值继续有效。Window.inputCapabilities 分开报告后端支持、设备快照和触屏识别策略。未知的设备与可选轴使用 None。
+
+开启 Window.setTouchGesturesEnabled(true) 后，原始 Contact 仍按序交付。每批触点在同一窗口、同一设备、同一缩放比例下聚合，产生配对的 Magnify 和 Rotate。两者共享累计变换和中心点，只有 Magnify 的 transformDelta 携带组合增量。Swipe 仍单独报告方向。加减手指时重新建立基准，少于两指时结束。捕获取消、失焦、模态阻断、系统操作、停用及无效变换终止识别。关闭窗口清理会话和订阅。跨平台观察入口为 Window.observeGestures。桌面 WindowEvent.Gesture 与观察入口交付同一事件，应用按需选用一个。Surface 只把 Native 事件转入原生手势路由。
+
+Window.observeTaps 在原始触点分发后识别点按、双击和长按。长按复用窗口单次截止时间。Window.observeRelativeMotion 从相邻逻辑位置推导移动量。笔悬停经 Window.observePenHover 送达，不建立触点。Window.observeInputDevices 在收到平台通知后比较设备快照，变化时回调。
 
 WindowEvent.Contact 交付直接接触的 Began／Moved／Ended(ContactState) 和 Cancelled(ContactId, PointerCancelReason, InputTime)。ContactState 保存 id、kind: ContactKind.Touch／Pen、位置快照 pointer: PointerState 和 pressure: Double?。ContactId 是窗口内一次实际接触的身份，结束后平台可以复用数值；不能跨窗口比较或把它当作永久设备身份。pointer 保存发生时的逻辑／物理位置、DPI、修饰键、时间及可得设备身份，pressure 仅在系统提供有效的归一化 0～1 值时为 Some。笔尖接触与鼠标按钮保持不同来源；不以触点合成鼠标 hover 或按钮。
 
@@ -263,7 +269,7 @@ Windows 使用 WM_POINTER 及 GetPointerInfo／GetPointerTouchInfo／GetPointerP
 
 平台输入沿原 Application 队列与 owner 交付。native 事件头保存窗口、种类和观察时间；载荷按窗口事件、键盘、修饰键、鼠标、接触与原生手势分别保存，不把不同输入的字段叠加到一份无名参数表。三平台共用 native 输入结构和对应的 Scoop CLayout 声明；公共解码只处理 Scoop 的输入种类与相位，平台键码和修饰位通过各自的既有适配函数解释。原生输入附件由输入模块管理，复制、交付及释放仍遵守原系统窗口操作／拖放的时序。
 
-平台 input 模块负责键盘／鼠标／接触／原生手势采集、输入状态初始化与释放、焦点切换的输入收尾以及原生输入附件。Windows 和 GTK 的窗口输入状态随原窗口保存；GTK 的布局与修饰键来源状态仍随 Application 保存。AppKit 沿 SWView 的原生 responder 与对象寿命维护状态，不增加平行宿主。销毁时先停止相应回调，再释放输入资源；窗口事件循环、模态过滤和原生默认处理顺序保持，文本模块继续拥有 IME 文档事务。新增输入继续沿同一平台边界转换，识别和控件间归属由 Surface／UI 承担。
+平台 input 模块负责键盘／鼠标／接触／原生手势采集、输入状态初始化与释放、焦点切换的输入收尾以及原生输入附件。Windows 和 GTK 的窗口输入状态随原窗口保存；GTK 的布局与修饰键来源状态仍随 Application 保存。AppKit 沿 SWView 的原生 responder 与对象寿命维护状态，不增加平行宿主。销毁时先停止相应回调，再释放输入资源；窗口事件循环、模态过滤和原生默认处理顺序保持，文本模块继续拥有 IME 文档事务。新增输入继续沿同一平台边界转换，公共识别算法由 scoop.input 提供，控件间归属由 Surface／UI 承担。
 
 滚动相位使用 Window 自己的 None／MayBegin／Began／Stationary／Changed／Ended／Cancelled 编码。AppKit 在平台入口显式转换 NSEventPhase；GTK 的连续滚动开始、更新和结束分别转换为 Began／Changed／Ended，传统 wheel 或没有原生阶段的事件保持 None。PixelDelta 使用当前事件 scale 对应的物理像素；AppKit／GTK 的逻辑表面像素只在平台入口乘一次 scale，Surface 转为局部逻辑像素时再除一次，LineDelta 不随 DPI 缩放。contact 与 momentum 相位独立，不把 begin／end 合并成一个普通滚动更新。
 

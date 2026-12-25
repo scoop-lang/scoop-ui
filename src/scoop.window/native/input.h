@@ -9,7 +9,9 @@ enum {
   SWModifiers = 11,
   SWPointer = 12,
   SWGesture = 20,
-  SWContact = 21
+  SWContact = 21,
+  SWPenHover = 23,
+  SWDevicesChanged = 24
 };
 
 typedef enum { SWContactTouch, SWContactPen } SWContactKind;
@@ -24,6 +26,9 @@ typedef struct {
   int64_t id, device, modifiers;
   int32_t kind, phase, cancel_reason, has_device, has_pressure;
   double x, y, physical_x, physical_y, scale, pressure;
+  int64_t frame_id;
+  int32_t has_frame, pen_flags; /* tilt X, tilt Y, eraser known, eraser */
+  double tilt_x, tilt_y;
 } SWContactData;
 
 typedef enum {

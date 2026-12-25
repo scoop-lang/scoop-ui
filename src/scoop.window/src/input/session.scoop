@@ -1,0 +1,228 @@
+package scoop.window
+
+import scoop.platform.time.MonotonicTimeSource
+
+/** Snapshots platform support, current device presence and this window's recognition policy. */
+public val Window.inputCapabilities: InputCapabilities
+    get() {
+        owner.requireOpen()
+        return inputCapabilities(platformInputDevices(owner), owner.inputs?.enabled ?: false)
+    }
+
+/** Derive multi-touch GestureEvents alongside unmodified ContactEvents. Off by default.
+ * Native touchpad delivery is independent of this setting. */
+public fun Window.setTouchGesturesEnabled(enabled: Boolean) {
+    val inputs = owner.inputSession()
+    val effective = inputCapabilities(touchGesturesEnabled = enabled).touchGesturesEnabled
+    if (inputs.enabled == effective) return
+    inputs.enabled = effective
+    if (!effective) inputs.disableTransform()
+}
+
+/** Observes native and enabled derived gestures on every platform. Desktop hosts also
+ * deliver these as WindowEvent.Gesture. Use one route for each consumer. */
+public fun Window.observeGestures(callback: (GestureEvent) -> Unit): Closeable = owner
+    .inputSession()
+    .gestures
+    .listen(callback)
+
+/** Recognizes taps, double taps and long presses with the window's one-shot deadline. */
+public fun Window.observeTaps(callback: (TapEvent) -> Unit): Closeable {
+    val session = owner.inputSession()
+    if (!session.taps.listening) session.tap.cancel()
+    return session.taps.listen(callback)
+}
+
+/** Observes deltas in window-local logical units without capturing the pointer. */
+public fun Window.observeRelativeMotion(callback: (InputVector) -> Unit): Closeable {
+    val session = owner.inputSession()
+    if (!session.motion.listening) session.relative.reset()
+    return session.motion.listen(callback)
+}
+
+/** Observes stylus movement while in range and above the surface. */
+public fun Window.observePenHover(callback: (PenHover) -> Unit): Closeable = owner
+    .inputSession()
+    .hover
+    .listen(callback)
+
+/** Reports changes to the OS inventory sampled at window event batches.
+ * Read inputCapabilities.devices for the initial value. Hosts without inventory change notifications
+ * can only provide a snapshot on explicit reads. */
+public fun Window.observeInputDevices(callback: (InputDevices) -> Unit): Closeable {
+    val session = owner.inputSession()
+    if (!session.devices.listening) session.inventory = platformInputDevices(owner)
+    return session.devices.listen(callback)
+}
+
+private fun WindowOwner.inputSession(): WindowInputs {
+    requireOpen()
+    when (inputs) {
+        case Some(val existing) -> return existing
+        case None -> {}
+    }
+    val session = WindowInputs(this)
+    inputs = Some(session)
+    return session
+}
+
+internal class InputSignal<T>(private val owner: WindowOwner) {
+    private val observers = ArrayList<InputListener<T>>()
+    val listening: Boolean get() = observers.size > 0L
+    fun listen(callback: (T) -> Unit): Closeable {
+        val listener = InputListener(owner, observers, callback)
+        observers.add(listener)
+        return listener
+    }
+    fun emit(event: T) {
+        if (!listening) return
+        for (listener in observers.toArray()) {
+            if (owner.application.exiting || owner.phase != WindowState.Open) break
+            listener.invoke(event)
+        }
+    }
+    fun close() {
+        for (listener in observers.toArray())
+            listener.close()
+    }
+}
+
+private class InputListener<T>(
+    private val owner: WindowOwner,
+    private val list: ArrayList<InputListener<T>>,
+    callback: (T) -> Unit
+) : Closeable {
+    private var handler: ((T) -> Unit)? = Some(callback)
+    fun invoke(event: T) {
+        val block = handler ?: return
+        block(event)
+    }
+    public override fun close() {
+        owner.application.checkThread()
+        when (handler) {
+            case None -> return
+            case Some(_) -> {}
+        }
+        handler = None
+        for (index in 0L..<list.size)
+            if (list[index] === this) {
+                list.removeAt(index)
+                return
+            }
+    }
+}
+
+internal class WindowInputs(private val owner: WindowOwner) {
+    val gestures = InputSignal<GestureEvent>(owner)
+    val taps = InputSignal<TapEvent>(owner)
+    val hover = InputSignal<PenHover>(owner)
+    val motion = InputSignal<InputVector>(owner)
+    val devices = InputSignal<InputDevices>(owner)
+    val relative = RelativeMotionTracker()
+    val tap = TapGestureRecognizer()
+    private val transform = TransformGestureRecognizer()
+    private var timer: WindowDeadline? = None
+    var enabled = false
+    var inventory = InputDevices()
+    var inventoryChanged = false
+    private var pendingCancel: Array<GestureEvent> = []
+
+    private val open: Boolean get() = owner.phase == WindowState.Open && !owner.application.exiting
+
+    private fun publish(events: Array<GestureEvent>) {
+        for (event in events) {
+            if (!open) break
+            platformDeliverGesture(owner, event)
+            gestures.emit(event)
+        }
+    }
+
+    fun contact(event: ContactEvent) {
+        if (!open) return
+        deliverCancellation()
+        if (open && enabled) publish(transform.contact(event))
+        if (!open || !taps.listening) return
+        val result = tap.contact(event)
+        when (tap.deadline) {
+            case Some(val deadline) -> {
+                when (timer) {
+                    case Some(_) -> {}
+                    case None ->
+                        timer = Some(
+                            Window(owner)
+                                .createDeadline {
+                                    if (open && taps.listening && !owner.inputBlocked) {
+                                        when (tap.advance(MonotonicTimeSource.now())) {
+                                            case Some(val value) -> taps.emit(value)
+                                            case None -> {}
+                                        }
+                                    }
+                                }
+                        )
+                }
+                if (timer!!.scheduled != Some(deadline)) timer!!.schedule(deadline)
+            }
+
+            case None -> timer?.cancel()
+        }
+        when (result) {
+            case Some(val value) -> taps.emit(value)
+            case None -> {}
+        }
+    }
+
+    fun pointer(event: PointerEvent) {
+        if (!open || !motion.listening) return
+        when (relative.update(event)) {
+            case Some(val delta) -> motion.emit(delta)
+            case None -> {}
+        }
+    }
+
+    fun finish() {
+        if (!open) return
+        deliverCancellation()
+        if (open && enabled && !owner.inputBlocked) publish(transform.flush())
+        if (open && inventoryChanged && devices.listening) {
+            inventoryChanged = false
+            val next = platformInputDevices(owner)
+            if (next != inventory) {
+                inventory = next
+                devices.emit(next)
+            }
+        }
+    }
+
+    // Changing policy from an application callback must never re-enter the handler.
+    // Finish publishing the current pair and deliver its cancellation before the next contact.
+    fun disableTransform() {
+        val end = transform.cancel(InputTime.Observed(MonotonicTimeSource.now()))
+        if (end.size == 0L) return
+        pendingCancel = end
+        owner.application.mailbox.post { deliverCancellation() }
+    }
+
+    private fun deliverCancellation() {
+        if (pendingCancel.size == 0L) return
+        val events = pendingCancel
+        pendingCancel = []
+        publish(events)
+    }
+
+    fun cancel() {
+        relative.reset()
+        timer?.cancel()
+        tap.cancel()
+        deliverCancellation()
+        if (enabled) publish(transform.cancel(InputTime.Observed(MonotonicTimeSource.now())))
+    }
+
+    fun close() {
+        timer?.close()
+        gestures.close()
+        taps.close()
+        hover.close()
+        motion.close()
+        devices.close()
+    }
+}

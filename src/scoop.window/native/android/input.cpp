@@ -58,6 +58,10 @@ void Window::contact(const Input &input) {
   value.phase = input.a;
   value.has_device = true;
   value.device = input.d;
+  value.has_frame = input.w != 0;
+  value.frame_id = static_cast<int64_t>(input.w);
+  if (input.c)
+    value.pen_flags = 4 | (input.c == 2 ? 8 : 0);
   value.modifiers = modifiers;
   value.scale = scale;
   value.physical_x = input.x;
@@ -116,3 +120,11 @@ void Window::keyboardChanged(const Input &input) {
   data.w = state.height;
 }
 } // namespace android_scene
+
+extern "C" int32_t scoop_window_device_mask(android_scene::Window *window) {
+  auto method = window->method("inputDevices", "()I");
+  if (!method)
+    return -1;
+  auto mask = window->env->CallIntMethod(window->view, method);
+  return window->clearException() ? -1 : mask;
+}

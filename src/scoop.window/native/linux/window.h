@@ -106,6 +106,7 @@ struct SWWindow {
   SWApplication *application;
   SWWindow *owning_window;
   GtkWindowGroup *group;
+  GdkSeat *input_seat;
   SWWindow *next;
   GtkWidget *window, *view, *toolbar, *header;
   void *accessibility;

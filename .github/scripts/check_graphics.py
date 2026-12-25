@@ -49,7 +49,7 @@ def main():
         subprocess.run([driver, *args, "--release", "--sysroot", sdk], check=True)
 
     android = target == "aarch64-linux-android"
-    names = ("graphics", "graphics.text", "window", "surface", "ui", "ui.component")
+    names = ("graphics", "graphics.text", "input", "window", "surface", "ui", "ui.component")
     if android:
         members = tomllib.loads(original.decode())["workspace"]["members"]
         names = tuple(Path(member).name.removeprefix("scoop.") for member in members)
@@ -64,7 +64,7 @@ def main():
                 )
         if android:
             run("check", "src/scoop.ui.markdown", "--target", target)
-            for package in ("graphics", "window", "printing.ui", "ui.terminal"):
+            for package in ("graphics", "input", "window", "printing.ui", "ui.terminal"):
                 run("test", f"src/scoop.{package}", "--target", target, "--no-run")
             for script in (
                 "src/scoop.ui.component/examples/shadcn/android/build.py",
@@ -77,6 +77,19 @@ def main():
                 )
             return
         run("check", "--workspace")
+        run("test", "src/scoop.input")
+        if target.endswith("-linux-gnu"):
+            run("test", "src/scoop.window/examples/chrome")
+            subprocess.run(
+                [
+                    "dbus-run-session", "--", "xvfb-run", "-a", driver,
+                    "test", "src/scoop.window", "--filter", "LinuxInputSessionTest",
+                    "--release", "--sysroot", sdk,
+                ],
+                env=dict(os.environ, GDK_BACKEND="x11", SCOOP_WINDOW_BACKEND="x11"),
+                check=True,
+                timeout=600,
+            )
         run("test", "src/scoop.graphics", "--filter", "PortableDrawingTest")
         run("test", "src/scoop.graphics", "--filter", "ImageDecodingTest")
         run("test", "src/scoop.graphics.text", "--filter", "LineOutputTest")

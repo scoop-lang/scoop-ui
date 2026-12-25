@@ -9,7 +9,21 @@ static void focus_leave(GtkEventControllerFocus *controller, gpointer data) {
   sw_ime_update(window);
 }
 
+static void devices_changed(GdkSeat *seat, GdkDevice *device, gpointer data) {
+  SWWindow *window = data;
+  if (!window->destroying)
+    sw_emit(window, SWDevicesChanged);
+}
+
 void sw_input_init(SWWindow *window) {
+  GdkSeat *seat =
+      gdk_display_get_default_seat(gtk_widget_get_display(window->view));
+  if (seat) {
+    window->input_seat = g_object_ref(seat);
+    g_signal_connect(seat, "device-added", G_CALLBACK(devices_changed), window);
+    g_signal_connect(seat, "device-removed", G_CALLBACK(devices_changed),
+                     window);
+  }
   window->input.cursor_visible = true;
   sw_keyboard_install(window);
   sw_pointer_install(window);
@@ -21,6 +35,10 @@ void sw_input_init(SWWindow *window) {
 }
 
 void sw_input_destroy(SWWindow *window) {
+  if (window->input_seat) {
+    g_signal_handlers_disconnect_by_data(window->input_seat, window);
+    g_clear_object(&window->input_seat);
+  }
   GListModel *controllers = gtk_widget_observe_controllers(window->view);
   for (guint i = 0; i < g_list_model_get_n_items(controllers); ++i) {
     GObject *controller = G_OBJECT(g_list_model_get_item(controllers, i));
