@@ -67,7 +67,9 @@ def bridge(ndk, output, sdk):
     )
 
 
-def package(android, output, work, libs):
+def package(
+    android, output, work, libs, *, project=HERE, java=(), apk_name="scoop-ui-gallery"
+):
     tools = android / "build-tools" / BUILD_TOOLS
     jar = android / "platforms/android-36/android.jar"
     suffix = ".bat" if os.name == "nt" else ""
@@ -89,6 +91,7 @@ def package(android, output, work, libs):
         classes,
         *sorted((WINDOW / "java").glob("*.java")),
         *sorted((HERE / "java").glob("*.java")),
+        *java,
     )
     run(
         tools / ("d8" + suffix),
@@ -107,7 +110,7 @@ def package(android, output, work, libs):
         "-I",
         jar,
         "--manifest",
-        HERE / "AndroidManifest.xml",
+        project / "AndroidManifest.xml",
         "-o",
         raw,
     )
@@ -142,7 +145,7 @@ def package(android, output, work, libs):
             "-keypass",
             "android",
         )
-    result = output / "scoop-ui-gallery.apk"
+    result = output / f"{apk_name}.apk"
     run(
         tools / ("apksigner" + suffix),
         "sign",
@@ -159,8 +162,16 @@ def package(android, output, work, libs):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(
+    *,
+    project=HERE,
+    java=(),
+    activity=ACTIVITY,
+    apk_name="scoop-ui-gallery",
+    directory="android-gallery",
+    description=__doc__,
+):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument(
         "--offline", action="store_true", help="use only local Scoop package metadata"
     )
@@ -176,7 +187,7 @@ def main():
         or Path.home() / "Library/Android/sdk"
     )
     ndk = Path(os.environ.get("ANDROID_NDK_HOME", android / "ndk" / NDK))
-    output = WORKSPACE / "target/android-gallery"
+    output = WORKSPACE / "target" / directory
     output.mkdir(parents=True, exist_ok=True)
     libs = output / "lib" / ABI
     libs.mkdir(parents=True, exist_ok=True)
@@ -184,7 +195,7 @@ def main():
     run(
         driver,
         "build",
-        HERE,
+        project,
         "--sysroot",
         sdk,
         "--release",
@@ -197,15 +208,23 @@ def main():
         *(["--offline"] if options.offline else []),
     )
     bridge(ndk, libs, sdk)
-    with tempfile.TemporaryDirectory(dir=output) as directory:
-        result = package(android, output, Path(directory), libs)
+    with tempfile.TemporaryDirectory(dir=output) as temporary:
+        result = package(
+            android,
+            output,
+            Path(temporary),
+            libs,
+            project=project,
+            java=java,
+            apk_name=apk_name,
+        )
     print(result, flush=True)
     if options.run:
         adb = [android / "platform-tools/adb"]
         if options.serial:
             adb += ["-s", options.serial]
         run(*adb, "install", "--no-incremental", "-r", result)
-        run(*adb, "shell", "am", "start", "-W", "-n", ACTIVITY)
+        run(*adb, "shell", "am", "start", "-W", "-n", activity)
 
 
 if __name__ == "__main__":

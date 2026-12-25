@@ -6,11 +6,11 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.printing" = "0.1.0"
-"scoop:scoop.printing.ui" = "0.1.0"
+"scoop:scoop.printing" = "0.1.1"
+"scoop:scoop.printing.ui" = "0.1.1"
 ```
 
-macOS、Windows 和 Linux 支持原生打印面板和自定义直打。Linux 编译时需要 GTK 4.18 及以上和 CUPS 开发包。iOS 使用 UIKit，Web 由浏览器接管，鸿蒙系统面板需宿主注册打印桥。各平台的实际测试范围见[验证记录](../../docs/printing/VALIDATION.md)。
+macOS、Windows 和 Linux 支持原生打印面板和自定义直打。Linux 编译时需要 GTK 4.18 及以上和 CUPS 开发包。Android 使用 Activity 的 PrintManager，iOS 使用 UIKit，Web 由浏览器接管，鸿蒙系统面板需宿主注册打印桥。各平台的实际测试范围见[验证记录](../../docs/printing/VALIDATION.md)。
 
 ## 桌面示例
 
@@ -64,11 +64,23 @@ private class Preview(
 
 ## 宿主要求
 
-当 `PrintPolicy.allowExternal = false` 时，macOS、iOS、鸿蒙和 Web 禁用会导出或转发 PDF 原稿的系统入口。`state.panelAllowed` 同时反映打印权限和该平台的移交限制。Windows 仍可向设备输出，拒绝文件端口。Linux 保留内存绘制，禁用外部预览。应用直打以核心预检结果为准。
+当 `PrintPolicy.allowExternal = false` 时，macOS、iOS、Android、鸿蒙和 Web 禁用会导出或转发 PDF 原稿的系统入口。`state.panelAllowed` 同时反映打印权限和该平台的移交限制。Windows 仍可向设备输出，拒绝文件端口。Linux 保留内存绘制，禁用外部预览。应用直打以核心预检结果为准。
 
 - **Web** 需要绑定到当前应用的 Canvas、可用的 Blob URL 和用户手势。“打开 PDF 打印”把完整原稿交给浏览器的 PDF 阅读器。弹窗受阻或缺少内建阅读器时，在当前页面提供打开、下载和返回入口。“下载 PDF”仅触发浏览器下载。支持独立分页的浏览器还提供“打印此文档”。三个入口都要求允许外传和高质量打印。
 - **鸿蒙** 由应用显式为每个场景注册打印桥。见 [UIAbility 接入示例](examples/hmos/README.md)。离开场景时关闭 ArkTS 与 Scoop 两端的登记。
 - **iPad** 可用 `PrintDialogOptions.anchor` 指定窗口内容坐标中的弹出框锚点。
+
+### Android
+
+使用 API 30 及以上的 ARM64 目标和 `scoop.window` 0.1.8。把发布包中的 [ScoopPrint.java](native/android/java/ScoopPrint.java) 与 `scoop.window/native/android/java` 下的源码一起交给 Java 编译器。若应用启用代码收缩，请保留 JNI 使用的 `org.scooplang.printing.ScoopPrint` 类名、构造器及公开方法和 `ScoopView` 类名。
+
+在 [场景的 invoke 方法](../../examples/android/src/app.scoop) 中，JNI 输入只在当前调用内有效。绑定和关闭均在 Activity 主线程进行。
+
+1. 操作 1 经 `AndroidApplication.dispatch` 成功绑定视图后调用 `window.bindAndroidPrinting(input)`，保存返回的 `AndroidPrintBinding`。
+2. 将操作 16 直接交给 `binding.dispatch(input)`。其他窗口操作仍走原来的分发路径。
+3. 操作 9 解绑前以及场景异常关闭时调用 `binding.close()`。面板导致 Activity 暂停或 Surface 销毁时仍保留登记。
+
+用户点击后调用 `controller.openSystemDialog()`。打印服务收到完整 PDF，由用户在系统面板中选页。预览页码和自定义设置不会进入系统。没有系统打印功能或宿主未登记时仍可使用应用内预览。Android 无应用直打入口。请求取消不会强制关闭系统面板，仍在预览时请用系统返回键。保存文件或退出面板后，若系统没有可确认的任务状态，会话返回 `Indeterminate`。请先检查保存目标或打印队列，再决定是否重试。参见[可运行示例](../../examples/android/README.md)。
 
 ## 浏览器独立打印页
 

@@ -1,5 +1,7 @@
 # Scoop 终端模拟器
 
+Android 11（API 30）及以上的 ARM64 应用可将 `terminalView(session)` 嵌入 Activity。通过 `attachAndroidWindow` 接入窗口循环后，在 `currentApplicationScope()` 中调用 `TerminalEmulatorSession.start(command)`。[Android 示例](../../examples/android/README.md) 使用 `command(Path.fromString("/system/bin/sh"))` 启动设备上的 shell，并将工作目录设为应用缓存目录。子进程继承应用自身的权限和沙箱限制。关闭窗口时关闭会话。仓库的多标签 demo 和原生剪贴板手动测试使用桌面窗口入口。
+
 `scoop.terminal.emulator` 是纯 Scoop 的 VT 核心。`Terminal.feed()` 接收输出字节并更新屏幕和历史，`encodeInput()` 根据当前模式编码文本、按键、鼠标和粘贴。回包、标题和响铃以值返回，可以在无窗口环境回放测试。
 
 `scoop.ui.terminal` 提供桌面会话和 `terminalView(session)`。在 `Application.runWithAsyncio` 的作用域中调用 `TerminalEmulatorSession.start(command)`，把视图挂到 UI 树。会话通过 `EventLoop.spawnPty()` 启动子进程，按序写入用户输入和 VT 回包。demo 在窗口循环外使用 `withTerminalPtyLoop { application.runWithAsyncio(host) }`，让同一应用的所有会话共用独立的 PTY 线程。嵌入方也可以这样接入。省略外层调用时仍由窗口循环驱动 PTY。视图处理已接受的尺寸、历史浏览、选择、剪贴板和输入法。通过 `session.reading` 读取已提交的不可变画面；需要跨更新保留内容时取得 `session.snapshot()` 并在使用结束后关闭。嵌入方负责调用 `session.close()`，自然退出后可以继续展示最后的屏幕和状态。

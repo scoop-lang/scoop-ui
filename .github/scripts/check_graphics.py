@@ -64,16 +64,17 @@ def main():
                 )
         if android:
             run("check", "src/scoop.ui.markdown", "--target", target)
-            run("test", "src/scoop.graphics", "--target", target, "--no-run")
-            run("test", "src/scoop.window", "--target", target, "--no-run")
-            subprocess.run(
-                [
-                    sys.executable,
-                    "src/scoop.ui.component/examples/shadcn/android/build.py",
-                ],
-                env=dict(os.environ, SCOOP_SYSROOT=str(sdk)),
-                check=True,
-            )
+            for package in ("graphics", "window", "printing.ui", "ui.terminal"):
+                run("test", f"src/scoop.{package}", "--target", target, "--no-run")
+            for script in (
+                "src/scoop.ui.component/examples/shadcn/android/build.py",
+                "examples/android/package.py",
+            ):
+                subprocess.run(
+                    [sys.executable, script],
+                    env=dict(os.environ, SCOOP_SYSROOT=str(sdk)),
+                    check=True,
+                )
             return
         run("check", "--workspace")
         run("test", "src/scoop.graphics", "--filter", "PortableDrawingTest")
@@ -105,9 +106,18 @@ def main():
             # Run the actual two-page preview under Xvfb without exposing a host printer.
             subprocess.run(
                 [
-                    "dbus-run-session", "--", "xvfb-run", "-a", driver,
-                    "test", "src/scoop.printing.ui", "--test-cone", "preview",
-                    "--release", "--sysroot", sdk,
+                    "dbus-run-session",
+                    "--",
+                    "xvfb-run",
+                    "-a",
+                    driver,
+                    "test",
+                    "src/scoop.printing.ui",
+                    "--test-cone",
+                    "preview",
+                    "--release",
+                    "--sysroot",
+                    sdk,
                 ],
                 env=dict(
                     os.environ,

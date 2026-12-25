@@ -1,0 +1,259 @@
+package scoop.printing.ui
+
+import scoop.jni.*
+import scoop.platform.concurrent.currentThreadId
+import scoop.printing.*
+import scoop.ui.state
+import scoop.window.*
+
+internal val requiresExternalHandoff: Boolean get() = true
+
+// Only the prefix of ScoopAndroidInput is used. All references in it are borrowed.
+@CLayout
+private struct PrintInput(
+    val environment: Ptr<Unit>,
+    val view: Ptr<Unit>,
+    val payload: Ptr<Unit>?,
+    val kind: Int,
+    val status: Int
+)
+
+// Android binds on the main thread, sometimes after the first preview render.
+private object AndroidPrinting {
+    val bindings = state<Array<AndroidPrintBinding>>([])
+
+    fun add(binding: AndroidPrintBinding) {
+        val previous = bindings.value
+        bindings.value = Array<AndroidPrintBinding>(previous.size + 1L) { i ->
+            if (i == previous.size) binding else previous[i]
+        }
+    }
+
+    fun find(window: Window): AndroidPrintBinding? {
+        for (binding in bindings.value)
+            if (binding.window === window) return Some(binding)
+        return None
+    }
+
+    fun remove(binding: AndroidPrintBinding) {
+        val previous = bindings.value
+        for (i in 0L..<previous.size)
+            if (previous[i] === binding) {
+                bindings.value = Array<AndroidPrintBinding>(previous.size - 1L) { j ->
+                    previous[if (j < i) j else j + 1L]
+                }
+                return
+            }
+    }
+}
+
+/** A print endpoint for a single bound ScoopView, owned by its Activity's main thread. */
+public class AndroidPrintBinding internal constructor(
+    internal val window: Window,
+    private val env: JniEnv,
+    private val bridge: Ptr<Unit>,
+    private val present: JniMethod,
+    private val cancel: JniMethod,
+    private val detach: JniMethod,
+    internal val available: Boolean
+) : Closeable {
+    private val thread = currentThreadId()
+    private var closed = false
+    private var active: PrintSession? = None
+
+    private fun checkThread() {
+        if (thread != currentThreadId())
+            throw IllegalStateException(Some("wrong Android window thread"))
+    }
+
+    private fun finish(result: PrintSessionResult) {
+        val session = active ?: return
+        active = None
+        session.finish(result)
+    }
+
+    /** Deliver operation 16 from this scene with its borrowed ScoopAndroidInput still valid. */
+    @Unsafe
+    public fun dispatch(input: Ptr<Unit>): Boolean {
+        checkThread()
+        if (closed || !hasPrintValue(active)) return false
+        val event = input.cast<PrintInput>().load()
+        if (event.kind != 16 || !env.isSameObject(Some(bridge), event.payload)) return false
+        finish(
+            when (event.status) {
+                case 1 -> PrintSessionResult.SystemCompleted
+                case 2 -> PrintSessionResult.Cancelled
+                case 3 -> panelFailure(PrintErrorKind.Backend, "Android print job failed")
+                case 4 -> PrintSessionResult.HandedOff
+                else ->
+                    PrintSessionResult
+                        .Indeterminate(
+                            "Check the Android print queue or saved file before retrying"
+                        )
+            }
+        )
+        return true
+    }
+
+    @Unsafe
+    private fun send(document: PrintDocument, title: String): Int {
+        val name = env.newString(title)
+        try {
+            val bytes = env.newByteArray(document.bytes)
+            try {
+                return env
+                    .callIntMethod(
+                        bridge,
+                        present,
+                        [
+                            JniValue.reference(Some(name)),
+                            JniValue.reference(Some(bytes)),
+                            JniValue.int(document.pageCount.toInt())
+                        ]
+                    )
+            } finally {
+                env.deleteLocalRef(bytes)
+            }
+        } finally {
+            env.deleteLocalRef(name)
+        }
+    }
+
+    internal fun start(document: PrintDocument, title: String, session: PrintSession) {
+        checkThread()
+        if (closed || window.state != WindowState.Open || !window.isVisible || window.isInputBlocked
+        ) {
+            session.finish(panelFailure(PrintErrorKind.Unavailable, "inactive Android window"))
+            return
+        }
+        if (hasPrintValue(active)) {
+            session.finish(panelFailure(PrintErrorKind.Busy, "Android print dialog already open"))
+            return
+        }
+        active = Some(session)
+        @Unsafe {
+            val status = try {
+                send(document, title)
+            } catch (_: JniException) {
+                env.exceptionClear()
+                finish(PrintSessionResult.Indeterminate("Cannot confirm Android print handoff"))
+                return
+            }
+            when (status) {
+                case 1 -> {
+                    // The OS can enqueue the job before onFinish reaches the application.
+                    session.submissionStarted()
+                    session.cancel = Some {
+                        @Unsafe {
+                            try {
+                                env.callVoidMethod(bridge, cancel)
+                            } catch (_: JniException) {
+                                env.exceptionClear()
+                                finish(
+                                    PrintSessionResult
+                                        .Indeterminate("Cannot confirm Android print cancellation")
+                                )
+                            }
+                        }
+                    }
+                }
+
+                case - 1 ->
+                    finish(panelFailure(PrintErrorKind.Busy, "Android print dialog already open"))
+                case - 2 ->
+                    finish(panelFailure(PrintErrorKind.Unsupported, "no Android print service"))
+                case - 3 ->
+                    finish(panelFailure(PrintErrorKind.PermissionDenied, "Android printing denied"))
+                else ->
+                    finish(
+                        panelFailure(PrintErrorKind.Unavailable, "cannot open Android print dialog")
+                    )
+            }
+        }
+    }
+
+    /** Call before unbinding the scene. Closing the registration never retracts a submitted job. */
+    public override fun close() {
+        checkThread()
+        if (closed) return
+        closed = true
+        AndroidPrinting.remove(this)
+        @Unsafe {
+            try {
+                env.callVoidMethod(bridge, detach)
+            } catch (_: JniException) {
+                env.exceptionClear()
+            } finally {
+                env.deleteGlobalRef(bridge)
+            }
+        }
+        finish(PrintSessionResult.Indeterminate("Android window disconnected during printing"))
+    }
+}
+
+/** Register once from the successful bind call (operation 1), before returning to Java. */
+@Unsafe
+public fun Window.bindAndroidPrinting(input: Ptr<Unit>): AndroidPrintBinding {
+    val event = input.cast<PrintInput>().load()
+    if (event.kind != 1 || state != WindowState.Open)
+        throw IllegalStateException(Some("bind printing from the current Android view"))
+    if (hasPrintValue(AndroidPrinting.find(this)))
+        throw IllegalStateException(Some("close the previous Android print binding first"))
+    val env = JniEnv(event.environment)
+    try {
+        val type = env.findClass("org/scooplang/printing/ScoopPrint")
+        try {
+            val constructor = env.getMethodID(type, "<init>", "(Lorg/scooplang/window/ScoopView;)V")
+            val present = env.getMethodID(type, "present", "(Ljava/lang/String;[BI)I")
+            val cancel = env.getMethodID(type, "cancel", "()V")
+            val detach = env.getMethodID(type, "close", "()V")
+            val bridge = env.newObject(type, constructor, [JniValue.reference(Some(event.view))])
+            try {
+                val available = env
+                    .callBooleanMethod(bridge, env.getMethodID(type, "available", "()Z"))
+                val binding = AndroidPrintBinding(
+                    this,
+                    env,
+                    env.newGlobalRef(bridge),
+                    present,
+                    cancel,
+                    detach,
+                    available
+                )
+                AndroidPrinting.add(binding)
+                return binding
+            } finally {
+                env.deleteLocalRef(bridge)
+            }
+        } finally {
+            env.deleteLocalRef(type)
+        }
+    } catch (error: JniException) {
+        env.exceptionClear()
+        throw error
+    }
+}
+
+internal fun systemDialogSupported(): Boolean {
+    for (binding in AndroidPrinting.bindings.value)
+        if (binding.available) return true
+    return false
+}
+
+internal fun startSystemDialog(
+    app: ActiveApplication,
+    window: Window,
+    document: PrintDocument,
+    options: PrintDialogOptions,
+    session: PrintSession
+) {
+    if (!document.policy.allowExternal) {
+        session.finish(panelFailure(PrintErrorKind.PermissionDenied, "PDF export is restricted"))
+        return
+    }
+    when (AndroidPrinting.find(window)) {
+        case Some(val binding) -> binding.start(document, options.title, session)
+        case None ->
+            session.finish(panelFailure(PrintErrorKind.Unavailable, "Android print host not bound"))
+    }
+}

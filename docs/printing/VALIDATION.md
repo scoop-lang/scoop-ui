@@ -1,4 +1,12 @@
-# 打印库 0.1.0 验证记录
+# 打印库验证记录
+
+## 0.1.1 Android
+
+使用 Scoop 0.1.12、Android API 36 ARM64 模拟器、`scoop.pdf.reader` 和 `scoop.pdf.writer` 0.1.3。交互库 9 项默认测试通过。[打印与终端示例](../../examples/android/README.md) 在应用内生成并预览红蓝两页文档。禁止外传时仍能预览，恢复许可后可以进入系统面板，返回后可再次打开。
+
+在 Android 系统打印面板中选择“另存为 PDF”，取消第 1 页、保留第 2 页。回读结果仅一页，尺寸为 Letter 纸的 612 × 792 pt，页面中部九处取样均为源文档第 2 页的蓝色。模拟器上保存文件和按返回键退出时，系统在适配器结束时都没有返回确定的作业终态，会话均返回 `Indeterminate`。未向实体打印机发送作业。
+
+## 0.1.0
 
 无界面库位于 [scoop-base-cones](https://github.com/scoop-lang/scoop-base-cones/tree/main/src/scoop.printing)，交互库位于 [scoop-ui](../../src/scoop.printing.ui/README.md)。本版采用 Scoop 0.1.10、`scoop.pdf.reader` 0.1.2 和 `scoop.window` 0.1.6。最初设想和验收清单见[实施计划](PLAN.md)。下表区分编译、实际界面、虚拟输出与设备验证。
 

@@ -1,0 +1,140 @@
+package scoop.examples.android.printdemo
+
+import scoop.graphics.*
+import scoop.pdf.PdfPageSize
+import scoop.pdf.writer.writePdf
+import scoop.platform.env.environmentVariable
+import scoop.platform.fs.Path
+import scoop.platform.process.command
+import scoop.platform.system.OsString
+import scoop.printing.*
+import scoop.printing.ui.*
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.terminal.*
+
+private fun sample(): PrintSource {
+    val output = writePdf { document ->
+        for (color in [Color(0.9, 0.1, 0.1), Color(0.1, 0.2, 0.9)]) {
+            document
+                .page(PdfPageSize(300.0, 400.0)) { page ->
+                    page.canvas.drawRect(Rect(20.0, 20.0, 260.0, 360.0), Paint(color))
+                }
+        }
+    }
+    return PrintSource.Bytes(output.bytes)
+}
+
+internal class PrintDemo(
+    service: PrintService,
+    private val jobs: CoroutineScope,
+    scope: ComponentScope
+) : Component(scope) {
+    private val controller = scope.printController(service)
+    private val document = sample()
+    private val terminal = state(false)
+    private val restricted = state(false)
+
+    public override fun onMount() {
+        controller.load(document)
+    }
+
+    private fun changePolicy() {
+        restricted.value = !restricted.value
+        controller.load(document, PrintPolicy(allowExternal = !restricted.value))
+    }
+
+    public override fun render(): View {
+        val showTerminal = terminal
+        val owner = controller
+        val demo = this
+        val panel = owner.state
+        val content = if (showTerminal.value)
+            component({ mount -> TerminalPane(jobs, mount) })
+        else
+            printPreview(owner)
+        return column {
+            alignment = CrossAlignment.Stretch
+            spacing = 8.0
+            row {
+                spacing = 8.0
+                button(
+                    if (showTerminal.value) "Preview" else "Terminal",
+                    { showTerminal.value = !showTerminal.value }
+                )
+                if (!showTerminal.value) {
+                    button(
+                        "Print",
+                        { val _ = owner.openSystemDialog(PrintDialogOptions("Scoop-Two-Pages")) }
+                    ) { enabled = owner.supportsSystemDialog && panel.panelAllowed && !panel.busy }
+                    button(
+                        if (demo.restricted.value) "Allow export" else "Restrict",
+                        { demo.changePolicy() }
+                    ) { enabled = !panel.busy }
+                }
+            }
+            if (!showTerminal.value) {
+                val message = when (panel.dialogResult) {
+                    case Some(PrintSessionResult.Failed(val error)) -> error.message
+                    case Some(PrintSessionResult.Indeterminate(val hint)) -> hint
+                    case Some(PrintSessionResult.Cancelled) -> "Cancelled"
+                    case Some(PrintSessionResult.SystemCompleted) -> "Completed by Android"
+                    case Some(_) -> "Sent to Android"
+                    case None ->
+                        if (demo.restricted.value)
+                            "Export disabled"
+                        else
+                            "Page 1 is red, page 2 is blue."
+                }
+                label(message)
+            }
+            item(content) {
+                grow = 1.0
+                basis = FlexBasis.Fixed(0.0)
+            }
+        }
+    }
+}
+
+private class TerminalPane(private val jobs: CoroutineScope, scope: ComponentScope) :
+    Component(scope) {
+    private val running = state<TerminalEmulatorSession?>(None)
+    private val message = state("Starting Android shell…")
+    private var task: Job? = None
+
+    public override fun onMount() {
+        val pane = this
+        task = Some(jobs.launch { pane.run() })
+    }
+
+    private suspend fun run() {
+        try {
+            val child = command(Path.fromString("/system/bin/sh")) {
+                workingDirectory = Path.fromOsString(environmentVariable("TMPDIR")!!)
+                env(OsString.fromString("TERM"), OsString.fromString("xterm-256color"))
+            }
+            val session = TerminalEmulatorSession.start(child)
+            try {
+                running.value = Some(session)
+                val _ = session.awaitExit()
+                message.value = "Shell exited"
+            } finally {
+                running.value = None
+                session.close()
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            message.value = error.message ?: "Cannot open Android shell"
+        }
+    }
+
+    public override fun onUnmount() {
+        task?.cancel()
+    }
+
+    public override fun render(): View = when (running.value) {
+        case Some(val session) -> terminalView(session, autoFocus = true)
+        case None -> label(message.value)
+    }
+}
