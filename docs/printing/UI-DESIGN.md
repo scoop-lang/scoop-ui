@@ -135,6 +135,12 @@
 
 检查 present 的返回值，回调优先保留 error，明确成功返回 SystemCompleted，无错误且未完成按确认的取消语义处理。已通过选择器获得 `UIPrinter` 时可提供 UI 库专属的定向打印能力，仍由 UIKit 管理，不在核心宣称无界面可用。[交互控制器](https://developer.apple.com/documentation/uikit/uiprintinteractioncontroller) · [指定打印机](https://developer.apple.com/documentation/uikit/uiprintinteractioncontroller/print%28to%3Acompletionhandler%3A%29)
 
+#### Android
+
+Android 的打印登记与窗口绑定同寿命，`scoop.jni` 在 Java 主线程为每个场景持有一个 [ScoopPrint](../../src/scoop.printing.ui/native/android/java/ScoopPrint.java) 全局引用。登记晚于首次 UI 挂载时，支持状态的变化使已显示的按钮更新。窗口断开即释放引用。每次交互独占一个适配器，回调先检查当前适配器，再由 Scoop 比对登记对象的 Java 身份，避免旧窗口或迟到回调改变新会话。
+
+已校验的固定版式文档按原页数响应布局，写入在后台线程进行。每次写入关闭目标并只报告一次结果。报告完整原稿实际包含的全部页面，Android 将用户选页映射到输出文件。面板退出后查询 `PrintJob` 状态，仍为 `CREATED` 时保留结果不确定性。[PrintManager](https://developer.android.com/reference/android/print/PrintManager) · [写入契约](https://developer.android.com/reference/android/print/PrintDocumentAdapter) · [AOSP 页面映射](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/packages/PrintSpooler/src/com/android/printspooler/util/PageRangeUtils.java)
+
 #### HarmonyOS
 
 `HarmonyApplication.bind` 接收的 [ArkUI 上下文](../../src/scoop.window/platform/hmos/scene.scoop)不能替代 ArkTS 的 `UIAbilityContext`。由宿主显式登记当前 Ability 的打印桥和有效期，桥按窗口及会话 ID 关联回调。准备私有 PDF，关闭写端，通过 `fileUri.getUriFromPath` 和 `print.print([uri], context)` 打开系统预览。宿主需要声明 `ohos.permission.PRINT`。绑定缺失、能力缺失和拒绝授权分别给出诊断。

@@ -82,9 +82,9 @@ Promise 返回 `PrintTask` 后监听 `block`、`succeed`、`fail`、`cancel`。�
 - 已有 PDF 时，生成 `application/pdf` 的 Blob，提供“打开 PDF 打印”和“下载 PDF”。在查看器中由用户执行打印。可用 `navigator.pdfViewerEnabled` 提示查看能力。等引用结束后释放 Blob URL。[HTML 的 PDF 查看能力](https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewing-support) · [Blob URL](https://www.w3.org/TR/FileAPI/#dfn-revokeObjectURL)
 - 需要从应用直接打开打印面板时，准备独立的同源 HTML 打印视图，一页一个块，按需放入可选择的文字和高分辨率页面内容。用 `@media print` 隐藏工具栏、`@page` 设置纸张与边距、相邻页面间用 `break-before: page`。等字体与图像就绪后对该文档调用 `window.print()`。受限 iframe 可能连打印事件都收不到。`afterprint` 仅用于恢复界面，无法判断是打印还是取消。[HTML 打印流程](https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#printing) · [CSS 分页媒体](https://www.w3.org/TR/css-page-3/) · [分页属性](https://www.w3.org/TR/css-break-3/#break-between)
 
-### 将来接入 Android
+### Android
 
-当前清单没有 Android 目标。将来由前台 Activity 调用 `PrintManager.print`。在 `PrintDocumentAdapter.onLayout` 响应纸张、方向变化并返回页数，在可能重复调用的 `onWrite` 中按 `PageRange` 向目标文件描述符写 PDF。起止页从 0 起且包含两端。耗时工作移到后台，响应 `CancellationSignal`，每次回调只报告一次结果。[Android 打印框架](https://developer.android.com/reference/android/print/PrintManager) · [自定义文档](https://developer.android.com/training/printing/custom-docs) · [页码约定](https://developer.android.com/reference/android/print/PageRange)
+前台 Activity 调用 `PrintManager.print`。`PrintDocumentAdapter.onLayout` 返回固定版式 PDF 的页数，`onWrite` 在后台写入完整快照，响应 `CancellationSignal`，关闭目标描述符后报告一次结果。适配器报告实际写入的 `ALL_PAGES`，由系统在这些页面中应用用户选择的页码。[Android 打印框架](https://developer.android.com/reference/android/print/PrintManager) · [写入回调](https://developer.android.com/reference/android/print/PrintDocumentAdapter.WriteResultCallback) · [AOSP 页码映射](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/packages/PrintSpooler/src/com/android/printspooler/util/PageRangeUtils.java)
 
 ## 本次验证与下一步
 

@@ -28,7 +28,7 @@
 
 重排由宿主显式启动。宿主从 `PrintPlan.document.revision` 和 `PrintPlan.placement(index)` 取得版本、纸型、可打印区与内容矩形，使用应用定义的内容边距和原文档限制生成新快照。更换原稿或设备、编辑草稿会取消已接管的重排。重排失败后原稿保持可见，确认按钮保持禁用，重新预检需由用户发起。
 
-打印许可要求 `document.permissions.print` 和 `document.highQualityPrint` 同时为真。`state.panelAllowed` 还核对该平台能否阻止系统面板导出或转发原稿。macOS、iOS、浏览器和鸿蒙的系统入口要求 `document.policy.allowExternal`。禁止外部移交时，Windows 只允许设备输出并拒绝文件端口，Linux 在内存中绘制并禁用外部预览。是否可直打由核心独立判定。可预览的原稿不因缺失队列或受到打印限制而丢失。
+打印许可要求 `document.permissions.print` 和 `document.highQualityPrint` 同时为真。`state.panelAllowed` 还核对该平台能否阻止系统面板导出或转发原稿。macOS、iOS、Android、浏览器和鸿蒙的系统入口要求 `document.policy.allowExternal`。禁止外部移交时，Windows 只允许设备输出并拒绝文件端口，Linux 在内存中绘制并禁用外部预览。是否可直打由核心独立判定。可预览的原稿不因缺失队列或受到打印限制而丢失。
 
 ## 预览几何
 
@@ -56,6 +56,14 @@
 - iOS 和 iPadOS 只允许活动场景持有共享打印控制器。iPad 锚点使用窗口内容区的点坐标，缺省时取中心，完全越界时拒绝展示。旧会话的取消请求不能影响新会话。请求关闭后仍等待 UIKit 确认，超时且无法确认结果时返回 `Indeterminate`。
 - 浏览器按每个 Wasm 挂载实例读取所属文档。明确手势触发时将完整的 PDF 字节复制到 Blob。新页面拥有独立的查看器 URL，用户关闭页面时释放。弹窗受阻或缺少阅读器时显示链接和返回按钮，通过关闭、页面离开或挂载退出移除。已经点击的下载链接保留延迟释放期。独立 HTML 分页采用下述单独入口。
 - 鸿蒙在窗口拥有者线程调用 `Window.bindHarmonyPrinting(environment, function)`。两参数分别为当前 NAPI 环境和实际 ArkTS 调度函数。宿主必须在窗口断开前关闭登记。令牌不重复，事件必须同时匹配窗口、存活登记和在途请求。阻塞为可恢复状态，创建 `PrintTask` 不构成完成。场景失效时未决请求按不确定处理。清理文件前必须确认打印服务不再读取。详见[鸿蒙宿主接入](../../src/scoop.printing.ui/examples/hmos/README.md)。
+
+### Android 系统打印
+
+Android API 30 及以上由宿主在所属 Activity 的主线程绑定。宿主在 `ScoopView` 绑定成功后用本次 `ScoopAndroidInput` 调用 `Window.bindAndroidPrinting(input)`，把操作 16 交给 `AndroidPrintBinding.dispatch(input)`，在解绑前关闭登记。登记持有 Java 全局引用，单个窗口同时最多有一个系统面板。断开后释放登记并将未决会话置为 `Indeterminate`。旧适配器的迟到通知不能结束新会话。
+
+只有用户发起的系统打印命令可以调用 [PrintManager.print](https://developer.android.com/reference/android/print/PrintManager)。使用已校验 PDF 的完整快照、源页数和任务标题。每次写入在后台完成，关闭文件描述符后向 [PrintDocumentAdapter](https://developer.android.com/reference/android/print/PrintDocumentAdapter) 报告一次结果。写入完整 PDF 时始终声明写入了全部页，系统根据用户选择决定实际输出的页。重排可能取消某一次写入或重新请求数据，这不会结束会话。
+
+创建 `PrintJob`、结束一次写入和收到 `onFinish` 都不能证明打印成功。按系统可观察的任务状态报告 `SystemCompleted`、`Cancelled`、`Failed` 或已入队的 `HandedOff`。无法确认时返回 `Indeterminate`。系统创建任务后，卸载预览不会撤回任务。取消是显式请求，仍在预览时由用户在系统界面退出。不会因取消、失败或状态不明而重发任务。
 
 ### Web 独立打印页
 

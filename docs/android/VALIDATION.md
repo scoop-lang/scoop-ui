@@ -4,7 +4,7 @@
 
 ## 仓库范围
 
-工作区 22 个成员中，以下 16 个支持 Android。
+工作区 22 个成员中，以下 18 个支持 Android。
 
 | 方向 | 已适配的 Cone |
 | --- | --- |
@@ -12,14 +12,15 @@
 | 窗口与异步 | `scoop.window`、`scoop.window.asyncio`、`scoop.surface` |
 | UI | `scoop.ui`、`scoop.ui.component`、`scoop.ui.markdown` |
 | 样式 | `scoop.ui.style` 及其 `fluent`、`liquidglass`、`macos`、`material`、`shadcn` 五套实现 |
+| 打印与终端 | [`scoop.printing.ui`](../../src/scoop.printing.ui/README.md)、[`scoop.ui.terminal`](../../src/scoop.ui.terminal/README.md) |
 
 另有图形测试辅助包 `scoop.tests:graphics-native`。Markdown 编辑器在 Android 上使用系统编辑菜单。额外的桌面菜单项以及通过外部命令渲染 MathJax 和 Mermaid 的接口只在桌面提供。
 
-其余 6 个成员保留原有平台范围。
+其余 4 个成员 `scoop.desktop`、`scoop.tray`、`scoop.ui.component.desktop` 和 `scoop.ui.component.tray` 提供桌面系统菜单、托盘和桌面专属组件，保留原有平台范围。
 
-- `scoop.desktop`、`scoop.tray`、`scoop.ui.component.desktop` 和 `scoop.ui.component.tray` 提供桌面系统菜单、托盘和桌面专属组件。
-- `scoop.ui.terminal` 的本地会话需要子进程和 PTY，当前 Android 目标没有相应后端。
-- [`scoop.printing.ui`](../../src/scoop.printing.ui/README.md) 需要 PDF 阅读器、PDFium 和系统打印集成，这些依赖尚未适配 Android。
+[打印与终端示例](../../examples/android/README.md) 使用独立的应用包，复用 Gallery 的 Android 宿主。前台 Activity 通过 `PrintManager` 打开系统面板。终端由 `scoop.asyncio` 的 PTY 驱动，子进程运行在应用沙箱内。
+
+在 API 30、API 35（16 KiB 内存页）和 API 36 ARM64 模拟器上，打印 UI 的 9 项和终端组件的 110 项默认 release 测试均通过。终端测试包含真实 PTY 的输入输出、重设尺寸、尾部数据与退出状态，另有 10 个手动测试和基准未计入。三套镜像均通过首次启动、禁止和恢复导出、打开和退出系统预览及终端输入回显的验证。在 API 36 上还验证了[保存单页 PDF](../printing/VALIDATION.md)和离开终端后关闭子进程。
 
 窗口由宿主 Activity 驱动。Android 的触摸、笔、鼠标、输入法与无障碍分别进入现有窗口与 UI 事件模型。文字输入跨 JNI 使用 UTF-16，Scoop 文本位置使用 UTF-8 字节偏移。引擎在前台且 Surface 可用时按需请求帧，渲染组件通过 EGL 管理 OpenGL ES 3 和 Skia。系统字体按设备提供的字体族回退。
 

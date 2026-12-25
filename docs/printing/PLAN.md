@@ -149,7 +149,7 @@ scoop pm package -p scoop:scoop.printing.ui --list
 1. 先发布本批使用到的 reader 增量。window 的增量只需在桌面面板接入前就绪，不阻塞核心发版。验证 PDF UI 和打印 UI 最终使用同一份 reader。
 2. 打包 `scoop.printing`，以独立 CLI 从候选包构建并执行无显示测试。检查没有引入窗口、UI、Skia 构建或 GTK 初始化。发布后锁定 registry 版本，在空白消费者中解析，再以 `--release --frozen` 复测。
 3. 打包 `scoop.printing.ui`，用已发布核心构建独立预览和系统面板示例。检查普通 `scoop.ui` 和 `scoop.window` 消费者没有新增打印依赖。复测无设备预览、所有已启用提交路径和失败恢复，再发布 UI。
-4. 更新两个包的 README、规范、文档索引和平台验证记录。列清已测组合、限制与未测项。Android、任意 RAW 指令、设备安装、持久化队列服务和业务文档编辑留在本轮之外。
+4. 更新两个包的 README、规范、文档索引和平台验证记录。列清已测组合、限制与未测项。Android 系统面板已在 0.1.1 接入，见[验证记录](VALIDATION.md)。任意 RAW 指令、设备安装、持久化队列服务和业务文档编辑留在本轮之外。
 
 ## 6. 设计阶段已经做过的检查
 
