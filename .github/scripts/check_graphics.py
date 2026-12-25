@@ -63,11 +63,11 @@ def main():
             for name in names
             if f"scoop:scoop.{name}" not in existing
         )
-        source = original.decode()
+        source = original.decode().replace("\r\n", "\n")
         if "overrides" not in root_manifest:
             source += "\n[overrides]\n"
         header = "[overrides]\n"
-        manifest.write_text(source.replace(header, header + additions, 1))
+        manifest.write_bytes(source.replace(header, header + additions, 1).encode())
         if android:
             run("check", "src/scoop.ui.markdown", "--target", target)
             for package in ("graphics", "window", "printing.ui", "ui.terminal"):

@@ -80,19 +80,16 @@ SWResult scoop_window_modal_create(SWWindow *window, int32_t scope,
 int64_t scoop_window_modal_start(SWModal *session) {
   if (session->ended)
     return 0;
-  session->window->requested_visible = true;
   gtk_window_set_modal(GTK_WINDOW(session->window->window), TRUE);
-  gtk_window_present(GTK_WINDOW(session->window->window));
+  sw_set_visible(session->window, true, true);
   return 0;
 }
 void scoop_window_modal_end(SWModal *session) {
   if (session->ended)
     return;
-  session->window->requested_visible = false;
-  gtk_widget_set_visible(session->window->window, FALSE);
+  sw_set_visible(session->window, false, false);
   gtk_window_set_modal(GTK_WINDOW(session->window->window), FALSE);
   session->ended = true;
-  sw_wake(session->window->application);
 }
 int32_t scoop_window_modal_finished(SWModal *session) { return session->ended; }
 void scoop_window_modal_release(SWModal *session) { free(session); }

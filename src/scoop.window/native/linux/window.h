@@ -117,7 +117,7 @@ struct SWWindow {
   bool input_blocked, saved_sensitive, tool;
   int64_t identity;
   SWSnapshot snapshot;
-  bool configured, requested_visible, resizable, transparent;
+  bool configured, resizable, transparent;
   int frame_mode, theme;
   int default_min_width, default_min_height;
   GdkFrameClock *frame_clock;
@@ -134,7 +134,7 @@ struct SWWindow {
   double requested_width, requested_height;
   double min_width, min_height, max_width, max_height;
   double increment_width, increment_height;
-  guint size_idle;
+  guint size_idle, hide_idle;
   bool verify_size;
   int last_correction_width, last_correction_height;
   double caret_x, caret_y, caret_width, caret_height;
@@ -195,6 +195,7 @@ void sw_ime_caret(SWWindow *window);
 void sw_ime_document(SWWindow *window);
 GtkIMContext *sw_ime_context(SWWindow *window);
 void sw_snapshot_update(SWWindow *window);
+void sw_set_visible(SWWindow *window, bool visible, bool activate);
 void sw_frame_invalidate(SWWindow *window);
 void sw_frame_configure(SWWindow *window);
 void sw_check_size(SWWindow *window);
