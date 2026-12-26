@@ -3,6 +3,7 @@ package scoop.examples.window.chrome
 import scoop.graphics.Point
 import scoop.graphics.Rect
 import scoop.math.*
+import scoop.platform.time.MonotonicInstant
 import scoop.window.*
 
 internal enum Control {
@@ -34,6 +35,19 @@ internal fun controlAt(point: Point, width: Double): Control? {
 
 internal class Finger(val id: ContactId, var point: Point)
 
+internal fun padBounds(width: Double, height: Double): Rect = Rect(
+    24.0,
+    272.0,
+    width - 48.0,
+    height - 354.0
+)
+
+internal enum TapKind {
+    Single, DoubleTap, Hold
+}
+
+internal struct TapMark(val kind: TapKind, val point: Point, val time: MonotonicInstant)
+
 private fun position(value: ContactState): Point {
     val p = value.pointer.logicalPosition
     return Point(p.x, p.y)
@@ -48,15 +62,27 @@ internal class GesturePad {
     var angle = 0.0
     var swipe = Point(0.0, 0.0)
     var discrete = false
+    var mark: TapMark? = None
 
     private val taps = TapGestureRecognizer()
+    private var padContact: ContactState? = None
+    private var mouseSequence = false
+    private var mouseDown = false
     private var startZoom = 1.0
     private var startAngle = 0.0
+
+    val deadline: MonotonicInstant? get() = taps.deadline
+    val pendingPress: ContactState? get() = if (taps.isPending) padContact else None
+    val holding: Boolean get() = mark?.kind == Some(TapKind.Hold) && padContact != None
 
     fun cancel() {
         taps.cancel()
         fingers.clear()
         pressed = None
+        padContact = None
+        mouseDown = false
+        mouseSequence = false
+        mark = None
     }
 
     fun reset() {
@@ -67,8 +93,68 @@ internal class GesturePad {
         discrete = false
     }
 
-    fun contact(event: ContactEvent, width: Double): Control? {
-        val tap = taps.contact(event)
+    // The recognizer owns both timing thresholds. A deadline also catches a still finger.
+    fun advance(now: MonotonicInstant) {
+        when (taps.advance(now)) {
+            case Some(val event) -> feedback(event, now)
+            case None -> {}
+        }
+    }
+
+    private fun feedback(event: TapEvent, now: MonotonicInstant) {
+        val(kind, state) = when (event) {
+            case Tap(val value) -> (TapKind.Single, value)
+            case DoubleTap(val value) -> (TapKind.DoubleTap, value)
+            case LongPress(val value) -> (TapKind.Hold, value)
+        }
+        if (kind == TapKind.Hold) pressed = None
+        if (padContact?.id == Some(state.id)) mark = Some(TapMark(kind, position(state), now))
+    }
+
+    private fun input(event: ContactEvent, area: Rect): Control? {
+        val result = taps.contact(event)
+        when (event) {
+            case Began(val value) -> {
+                padContact = if (taps.isPending && area.contains(position(value)))
+                    Some(value)
+                else
+                    None
+                mark = None
+            }
+
+            case Moved(val value) -> if (!area.contains(position(value))) padContact = None
+            case Ended(val value) -> if (!area.contains(position(value))) padContact = None
+
+            case Cancelled(_, _, _) -> {
+                mark = None
+                padContact = None
+            }
+        }
+        val now = event.time.mark()
+        when (result) {
+            case Some(val hit) -> feedback(hit, now)
+            case None -> {}
+        }
+        when (event) {
+            case Ended(_) -> {
+                // Keep the clock visible under a stationary finger, then fade from release.
+                if (holding) mark = Some(TapMark(TapKind.Hold, mark!!.point, now))
+                padContact = None
+            }
+
+            else -> {}
+        }
+        return when (result) {
+            case Some(TapEvent.Tap(_)) -> pressed
+            case Some(TapEvent.DoubleTap(_)) -> pressed
+            else -> None
+        }
+    }
+
+    fun contact(event: ContactEvent, size: LogicalSize): Control? {
+        val width = size.width
+        if (mouseSequence) cancel()
+        val action = input(event, padBounds(width, size.height))
         when (event) {
             case Began(val value) -> {
                 val p = position(value)
@@ -84,11 +170,6 @@ internal class GesturePad {
             }
 
             case Ended(val value) -> {
-                val action = when (tap) {
-                    case Some(TapEvent.Tap(_)) -> pressed
-                    case Some(TapEvent.DoubleTap(_)) -> pressed
-                    else -> None
-                }
                 release(value.id)
                 if (action == controlAt(position(value), width)) return action
             }
@@ -96,6 +177,44 @@ internal class GesturePad {
             case Cancelled(val id, _, _) -> release(id)
         }
         return None
+    }
+
+    // Adapt the left button only inside the pad. These samples never enter the
+    // window's touch stream, finger count or multi-touch recognizer.
+    private fun mouseSample(pointer: PointerState): ContactState = ContactState(
+        ContactId(0L),
+        ContactKind.Touch,
+        pointer
+    )
+
+    fun pointer(event: PointerEvent, area: Rect): Boolean {
+        if (fingers.size != 0L) return false
+        when (event) {
+            case Button(val p, MouseButton.Left, ElementState.Pressed, _) -> {
+                val sample = mouseSample(p)
+                if (!area.contains(position(sample))) return false
+                if (!mouseSequence || mouseDown) cancel()
+                mouseSequence = true
+                mouseDown = true
+                input(ContactEvent.Began(sample), area)
+            }
+
+            case Moved(val p) -> {
+                if (!mouseDown) return false
+                input(ContactEvent.Moved(mouseSample(p)), area)
+            }
+
+            case Button(val p, MouseButton.Left, ElementState.Released, _) -> {
+                if (!mouseDown) return false
+                input(ContactEvent.Ended(mouseSample(p)), area)
+                mouseDown = false
+            }
+
+            case Left(_) -> if (mouseDown) cancel() else return false
+            case Cancelled(_, _) -> if (mouseDown) cancel() else return false
+            else -> return false
+        }
+        return true
     }
 
     private fun release(id: ContactId) {
