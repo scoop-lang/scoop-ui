@@ -1,6 +1,9 @@
 #include "../../../native/clicks.h"
 #include "../../../native/hmos/desktop_input.h"
 
+int32_t scoop_test_click_sequence(int32_t scenario);
+int32_t scoop_test_harmony_input(int32_t scenario);
+
 #define CHECK(value)                                                           \
   do {                                                                         \
     if (!(value))                                                              \
@@ -81,6 +84,10 @@ int32_t scoop_test_harmony_input(int32_t scenario) {
   event.kind = SWPointerPressed;
   switch (scenario) {
   case 0:
+    event.button = -1;
+    CHECK(!swh_route_pointer(&mouse, 0, 0, &event));
+    event.button = 5;
+    CHECK(!swh_route_pointer(&mouse, 0, 0, &event));
     event.button = 1;
     CHECK(swh_route_pointer(&mouse, 0, 0, &event));
     CHECK(event.click_count == 1);
@@ -122,7 +129,8 @@ int32_t scoop_test_harmony_input(int32_t scenario) {
     event.scale = 2.0;
     sw_pointer_scroll(&event, true, -3, 5, SWScrollNone, SWScrollNone);
     CHECK(swh_route_pointer(&mouse, 0, 60, &event));
-    CHECK(event.delta_x == -6 && event.delta_y == 10);
+    CHECK(fabs(event.delta_x + 6.0) < 1e-8 &&
+          fabs(event.delta_y - 10.0) < 1e-8);
     break;
   case 2:
     for (uint32_t i = 0; i < 10; ++i) {
