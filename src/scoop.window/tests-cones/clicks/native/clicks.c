@@ -144,6 +144,23 @@ int32_t scoop_test_harmony_input(int32_t scenario) {
     CHECK(!swh_should_commit(2035, 's', 4, true, false));
     CHECK(swh_should_commit(2017, 0x1f600, 0, true, false));
     break;
+  case 3:
+    CHECK(swh_key_scalar(2035, 83, 1) == 's');
+    CHECK(swh_key_scalar(2031, 'O', 1) == 'o');
+    CHECK(swh_key_scalar(2002, 64, 1) == '2');
+    for (uint32_t i = 0; i < 26; ++i) {
+      CHECK(swh_key_scalar(2017 + i, 'A' + i, 1 | 2) == 'a' + i);
+      CHECK(swh_key_scalar(2017 + i, 'A' + i, 1 | 32) == 'a' + i);
+      CHECK(swh_key_scalar(2017 + i, 'A' + i, 2) == 'A' + i);
+    }
+    for (uint32_t i = 0; i < 10; ++i) {
+      CHECK(swh_key_scalar(2000 + i, '!', 1 | 2) == '0' + i);
+      CHECK(swh_key_scalar(2000 + i, '!', 2) == '!');
+    }
+    CHECK(swh_key_scalar(2035, 0x00df, 1 | 4) == 0x00df);
+    CHECK(swh_key_scalar(2002, '@', 1 | 4) == '@');
+    CHECK(!swh_should_commit(2035, 's', 1 | 2, true, false));
+    break;
   default:
     return -1;
   }

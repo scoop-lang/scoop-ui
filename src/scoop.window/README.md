@@ -78,11 +78,13 @@ UIAbility 创建并持有系统窗口。使用 `scoop-hmos` 桌面模板时，�
 
 ### ArkUI 输入
 
-把 `onMouse` 的原始 action、button 和局部 vp 坐标传给 `app.dispatchMouse(window, HarmonyMouseInput(...))`。轴事件用 action 6，横纵轴值取反后以 vp 传入。可传入 Ctrl、Shift、Alt 和 Meta 的位掩码。按下和抬起共享点击次数，取消、隐藏、失焦或解绑会清理按键与拖动状态。
+在与 XComponent 对齐的父容器上监听 `onMouse`，将局部 vp 坐标传给 `app.dispatchMouse(window, HarmonyMouseInput(...))`。宿主要按平台枚举成员转换动作和按钮，不能直接透传平台整数。窗口库的动作编码为按下 0、抬起 1、移动 2、悬停 3、进入 4、离开 5、滚轮 6、取消 13。按下和抬起的按钮编码为左键 0、右键 1、中键 2、后退 3、前进 4。
+
+轴事件的横纵轴值取反后以 vp 传入。可传入 Ctrl、Shift、Alt 和 Meta 的位掩码。按下和抬起共享点击次数，取消、隐藏、失焦或解绑会清理按键与拖动状态。
 
 触摸默认保留 `WindowEvent.Contact`。仅处理桌面指针的画布可显式调用 `app.setTouchAsMouse(window, true)`，单指接触将改走左键指针通道。手写笔仍按触点交付。桌面鼠标事件和系统投射出的触摸事件不会触发两次点击。
 
-在 `onKeyPreIme` 中仅拦截 Ctrl 加字母或数字的快捷键，转发后消费该事件。其余按键在 `onKeyEvent` 中交给 `app.dispatchKey`。缺失 Unicode 时窗口会补全数字和快捷键字符。活动输入连接未组词时，普通可打印键通过 `TextInputEvent.Edit` 提交一次。请只从文本编辑批次插入文字，键盘事件可用于快捷键与导航。
+在 `onKeyPreIme` 中仅拦截按住 Ctrl 且未按 Alt 的字母或数字快捷键，转发后消费该事件。其余按键在 `onKeyEvent` 中交给 `app.dispatchKey`。窗口按键码把 Ctrl 组合键还原为小写字母和主键盘数字，保留 Shift 等修饰键。普通数字键缺少 Unicode 时会补全数字。活动输入连接未组词时，普通可打印键通过 `TextInputEvent.Edit` 提交一次。请只从文本编辑批次插入文字，键盘事件可用于快捷键与导航。
 
 ## Linux 自绘窗框与异形窗口
 

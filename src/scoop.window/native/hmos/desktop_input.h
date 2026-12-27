@@ -4,15 +4,19 @@
 #include "../clicks.h"
 #include "../input.h"
 
-/* ArkUI KeyCode ranges. Preserve characters supplied by the active layout. */
+/* Ctrl chords can report uppercase letters or control characters even with
+ * Shift up. Derive the shortcut from KeyCode and keep the modifiers separate.
+ * Ctrl+Alt and ordinary typing retain the active keyboard layout. */
 static inline uint32_t swh_key_scalar(uint32_t code, uint32_t scalar,
                                       int64_t modifiers) {
-  bool ctrl = (modifiers & (1 | 4 | 16)) == 1;
-  if (scalar >= 0x20 && scalar != 0x7f)
-    return scalar;
+  bool ctrl = (modifiers & (1 | 4)) == 1;
   if (ctrl && code >= 2017 && code <= 2042)
     return 'a' + code - 2017;
-  if (code >= 2000 && code <= 2009 && (ctrl || !(modifiers & 23)))
+  if (ctrl && code >= 2000 && code <= 2009)
+    return '0' + code - 2000;
+  if (scalar >= 0x20 && scalar != 0x7f)
+    return scalar;
+  if (code >= 2000 && code <= 2009 && !(modifiers & 23))
     return '0' + code - 2000;
   if (code >= 2103 && code <= 2112 && (modifiers & 64) && !(modifiers & 23))
     return '0' + code - 2103;
