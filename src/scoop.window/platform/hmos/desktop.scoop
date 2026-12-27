@@ -1,0 +1,146 @@
+package scoop.window
+
+import scoop.window.hmos.HarmonyFrameState
+
+internal val ApplicationOwner.services: HarmonyServices
+    get() = sceneServices!! as HarmonyServices
+
+internal fun WindowOwner.updateFrame(value: HarmonyFrameState?) {
+    val frames = application.services.frames
+    if (frames[id] == value) return
+    when (value) {
+        case Some(val frame) -> frames[id] = frame
+        case None -> frames.remove(id)
+    }
+    // A NAPI callback can run inside an edit. Only deliver at an event-loop boundary.
+    val _ = application
+        .mailbox
+        .post {
+            if (phase == WindowState.Open && frames[id] == value)
+                application.notify(ApplicationEvent.Window(id, WindowEvent.FrameChanged))
+        }
+}
+
+/** Reports actual host teardown. A pending close request can still be ignored. */
+public val ActiveApplication.isExiting: Boolean
+    get() {
+        owner.checkThread()
+        return owner.exiting
+    }
+
+/** Selects native waiting, continuous polling, or one monotonic wake-up. */
+public fun ActiveApplication.setControlFlow(flow: ControlFlow) {
+    owner.setControlFlow(flow)
+}
+
+/**
+ * Asks the owning UIAbility to terminate after the application has accepted a close or exit.
+ * The ability's destruction callback closes the scene and drains native leases.
+ *
+ * @throws WindowException If the host has no exit service or refuses the request.
+ */
+public fun ActiveApplication.requestExit() {
+    owner.checkThread()
+    if (!owner.exiting && !owner.services.command(6, ""))
+        throw WindowException("terminate UIAbility", WindowErrorKind.Unavailable)
+}
+
+/** Posts an accepted exit to the owner thread. False means the application is already closing. */
+public fun ApplicationProxy.requestExit(): Boolean = post { active -> active.requestExit() }
+
+/**
+ * Queues an interceptable CloseRequested event. The host must defer system closure.
+ * Ignore it to keep editing or call ActiveApplication.requestExit to terminate the ability.
+ */
+public fun Window.requestClose(): Boolean {
+    owner.requireOpen()
+    return owner
+        .application
+        .mailbox
+        .post {
+            if (owner.phase == WindowState.Open)
+                owner.application.notify(ApplicationEvent.Window(id, WindowEvent.CloseRequested))
+        }
+}
+
+/** Requests a UTF-8 title from the owning desktop UIAbility. */
+public fun Window.setTitle(title: String) {
+    owner.requireOpen()
+    for (c in title)
+        requireWindow(c.code != 0, "window title contains NUL")
+    if (!owner.application.services.command(5, title))
+        throw WindowException("set Harmony window title", WindowErrorKind.Unavailable)
+}
+
+private val Window.desktopFrame: HarmonyFrameState?
+    get() {
+        owner.requireOpen()
+        return owner.application.services.frames[id]
+    }
+
+/** Observed immersive presentation. A request alone does not change this value. */
+public val Window.isFullscreen: Boolean get() = desktopFrame?.fullscreen ?: false
+
+/** Observed desktop maximization, or None before the desktop host reports its state. */
+public val Window.isMaximized: Boolean? get() = desktopFrame?.maximized
+
+private fun Window.frameCommand(operation: Int, text: String): RequestStatus {
+    if (desktopFrame == None) return RequestStatus.Unsupported
+    return if (owner.application.services.command(operation, text))
+        RequestStatus.Requested
+    else
+        RequestStatus.Unsupported
+}
+
+/** Asks the system to maximize or restore the desktop window. Observe FrameChanged for the result. */
+public fun Window.requestMaximized(value: Boolean): RequestStatus = frameCommand(
+    9,
+    if (value) "maximize" else "restore"
+)
+
+/** Asks the host to enter presentation mode or restore the state it changed on entry. */
+public fun Window.requestFullscreen(value: Boolean): RequestStatus = frameCommand(
+    7,
+    if (value) "enter" else "leave"
+)
+
+/**
+ * Extended content retains native window buttons, border, title-bar gestures and resize edges.
+ * The system manages corner clipping and shadows. No application-owned resize region is claimed.
+ */
+public val Window.frameCapabilities: WindowFrameCapabilities
+    get() {
+        val desktop = desktopFrame != None
+        return WindowFrameCapabilities(
+            client = false,
+            extendedContent = desktop,
+            systemResizeEdges = desktop,
+            beginMove = false,
+            beginResize = false,
+            windowMenu = false,
+            windowRegion = false,
+            inputRegion = false,
+            ignoreMouse = false,
+            shadow = false,
+            resizeHitRegions = false,
+            systemButtonHitRegions = false,
+            systemTitlebarGestures = desktop
+        )
+    }
+
+/** Uses the native title bar or extends content beneath the native system buttons. */
+public fun Window.setFrame(frame: WindowFrame): RequestStatus {
+    owner.requireOpen()
+    return when (frame) {
+        case System(WindowContentMode.Standard) -> frameCommand(8, "standard")
+        case System(WindowContentMode.Extended) -> frameCommand(8, "extended")
+        case Client -> RequestStatus.Unsupported
+    }
+}
+
+/** Observed layout in logical units. The OS reports one combined systemButtonArea. */
+public val Window.frameMetrics: WindowFrameMetrics?
+    get() {
+        val frame = desktopFrame ?: return None
+        return Some(frame.metrics(owner.snapshot().metrics()))
+    }

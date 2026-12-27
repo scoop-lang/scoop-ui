@@ -4,10 +4,10 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.input" = "0.1.0"
+"scoop:scoop.input" = "0.1.1"
 ```
 
-窗口应用直接依赖 [scoop.window](https://github.com/scoop-lang/scoop-ui/tree/main/src/scoop.window) 0.1.10 即可。原有的 `import scoop.window.*`、具名导入、枚举分支和构造参数仍然有效。两个包使用同一套类型。窗口拥有系统回调、键盘布局、输入法上下文、捕获与生命周期。输入库负责平台键码映射、快捷键匹配、坐标与事件、能力描述和识别算法。
+窗口应用直接依赖 [scoop.window](https://github.com/scoop-lang/scoop-ui/tree/main/src/scoop.window) 0.1.11 即可。原有的 `import scoop.window.*`、具名导入、枚举分支和构造参数仍然有效。两个包使用同一套类型。窗口拥有系统回调、键盘布局、输入法上下文、捕获与生命周期。输入库负责平台键码映射、快捷键匹配、坐标与事件、能力描述和识别算法。
 
 ## 窗口应用
 
@@ -39,7 +39,7 @@ fun listen(window: Window, update: (GestureDelta) -> Unit): Closeable {
 
 ## 能力与设备
 
-`inputCapabilities()` 提供当前编译目标的后端能力。窗口的 `inputCapabilities` 另含设备快照和窗口开关。支持级别为 `Native`、`Derived`、`Unsupported`、`Unknown`。可用设备以 `Some(true)`、`Some(false)` 或 `None` 报告，未知不等同于设备缺席。后端支持某轴时，具体设备仍可能没有该轴。
+`inputCapabilities()` 提供当前编译目标的后端能力。窗口的 `inputCapabilities` 另含设备快照和窗口开关。HarmonyOS 的 ArkUI 宿主支持原生鼠标位置和滚轮，相对位移按连续位置推导，设备是否已连接仍可能未知。支持级别为 `Native`、`Derived`、`Unsupported`、`Unknown`。可用设备以 `Some(true)`、`Some(false)` 或 `None` 报告，未知不等同于设备缺席。后端支持某轴时，具体设备仍可能没有该轴。
 
 | 后端 | 触屏变换 | 原生触控板缩放、旋转、滑动 | 笔尖之外的笔数据 | 设备快照 |
 | --- | --- | --- | --- | --- |

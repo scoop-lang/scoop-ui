@@ -21,7 +21,9 @@ public struct HarmonyViewState(
     /** Explicit backing dimensions in physical pixels, or None to use the native surface dimensions. */
     val viewport: PhysicalSize? = None,
     /** Platform motion preference, or None when no preference is supplied. */
-    val reduceMotion: Boolean? = None
+    val reduceMotion: Boolean? = None,
+    /** Current desktop frame observation, or None on hosts without desktop decorations. */
+    val frame: HarmonyFrameState? = None
 )
 
 /** Registers with the NAPI owner's uv_loop_t; the system continues to run the loop. */
@@ -30,7 +32,7 @@ public class HarmonyApplication @Unsafe public constructor(
     handler: ApplicationHandler,
     onFailure: ((Throwable) -> Unit)? = None
 ) : Closeable {
-    private val owner = ApplicationOwner(loop, handler, onFailure)
+    internal val owner = ApplicationOwner(loop, handler, onFailure, Some(HarmonyServices()))
 
     /** Creates a logical window, independently of its replaceable native surface. */
     public fun connect(): Window {
@@ -67,6 +69,7 @@ public class HarmonyApplication @Unsafe public constructor(
         @Unsafe {
             mobileSceneUnbind(window.owner.pointer!!)
         }
+        window.owner.updateFrame(None)
     }
 
     /**
@@ -93,6 +96,7 @@ public class HarmonyApplication @Unsafe public constructor(
             state.screenOrigin.x.isFinite() && state.screenOrigin.y.isFinite(),
             "invalid screen origin"
         )
+        state.frame?.validate()
         val insets = state.safeAreaInsets
         for (value in [insets.top, insets.left, insets.bottom, insets.right])
             requireWindow(value.isFinite() && value >= 0.0, "invalid safe area inset")
@@ -117,6 +121,48 @@ public class HarmonyApplication @Unsafe public constructor(
                 "update Harmony window"
             )
         }
+        window.owner.updateFrame(state.frame)
+    }
+
+    /** Queues an interceptable system exit request and leaves the ability open. */
+    public fun requestExit(reason: ExitReason = ExitReason.System): Boolean {
+        owner.checkThread()
+        return owner.mailbox.post { owner.notify(ApplicationEvent.ExitRequested(reason)) }
+    }
+
+    /**
+     * Queues mouse, button and axis input in the same native queue as keyboard and IME events.
+     * Map platform actions and buttons to HarmonyMouseInput codes and use XComponent-local
+     * coordinates. Forward each event once.
+     */
+    public fun dispatchMouse(window: Window, input: HarmonyMouseInput) {
+        owner.checkWindow(window)
+        window.owner.requireOpen()
+        input.validate()
+        @Unsafe {
+            checkNativeStatus(
+                hmosMouse(
+                    window.owner.pointer!!, input.action, input.button, input.x, input.y,
+                    input.deltaX, input.deltaY, input.modifiers ?: -1
+                ),
+                "deliver Harmony mouse"
+            )
+        }
+    }
+
+    /**
+     * Replaces direct finger contacts with a primary-button stream for a desktop-only canvas.
+     * Disabled by default. Pen input stays a contact. Changing policy cancels active touches.
+     */
+    public fun setTouchAsMouse(window: Window, enabled: Boolean) {
+        owner.checkWindow(window)
+        window.owner.requireOpen()
+        @Unsafe {
+            checkNativeStatus(
+                hmosTouchAsMouse(window.owner.pointer!!, flag(enabled)),
+                "configure Harmony touch delivery"
+            )
+        }
     }
 
     /** Disconnects the native scene from its Scoop window and retires its pending work. */
@@ -125,7 +171,11 @@ public class HarmonyApplication @Unsafe public constructor(
     }
 
     /**
-     * Delivers one unconsumed ArkTS key event without synthesizing text input.
+     * Delivers a key left unconsumed by the input method. With a live, non-composing
+     * editor, printable presses also produce one native text transaction. Forward Ctrl
+     * chords intercepted before the IME only once and consume them in the host.
+     * Ctrl without Alt maps letter and top-row number keys to lowercase ASCII letters
+     * and digits. Shift and other modifier states are reported separately.
      *
      * @throws IllegalArgumentException If the key code exceeds Int.MAX_VALUE or unicode is not a valid
      *   Unicode scalar.

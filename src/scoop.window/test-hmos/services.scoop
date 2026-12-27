@@ -1,0 +1,188 @@
+package scoop.window
+
+import scoop.test.*
+import scoop.platform.fs.Path
+import scoop.platform.system.OsString
+import scoop.window.hmos.*
+
+@Extern(name = "uv_default_loop")
+private fun servicesTestLoop(): Ptr<Unit>
+
+@Extern(name = "uv_run")
+private fun pumpServices(loop: Ptr<Unit>, mode: Int): Int
+
+private class ServiceRecorder : ApplicationHandler {
+    var last = 0
+    var operation = 0
+    var payload = ""
+    var delivered = 0
+    var accept = true
+
+    public override fun onEvent(application: ActiveApplication, event: ApplicationEvent) {
+        when (event) {
+            case FileDialogCompleted(_) -> delivered += 1
+            case PopupCompleted(_, _) -> delivered += 1
+            case PrintCompleted(_, _) -> delivered += 1
+            else -> Unit
+        }
+    }
+
+    fun run(test: (HarmonyApplication, ActiveApplication, Window) -> Unit) {
+        @Unsafe {
+            val loop = servicesTestLoop()
+            val app = HarmonyApplication(loop, this)
+            try {
+                app
+                    .setHostServices { kind, id, data ->
+                        operation = kind
+                        last = id
+                        if (kind != 4) payload = String.fromUtf8(data)
+                        accept
+                    }
+                val target = app.connect()
+                test(app, app.owner.active, target)
+            } finally {
+                app.close()
+                val _ = pumpServices(loop, 2)
+            }
+        }
+    }
+
+    fun flush() {
+        @Unsafe {
+            val _ = pumpServices(servicesTestLoop(), 2)
+        }
+    }
+}
+
+@Test
+private class HarmonyServicesTest {
+    @Test
+    fun `picker results survive UTF8 and literal percent escapes, and dispatch once`() {
+        val host = ServiceRecorder()
+        host
+            .run { app, active, target ->
+                val owner = DialogTarget.Owner(target)
+                val session = active
+                    .saveFile(
+                        owner,
+                        SaveFileOptions(
+                            suggestedName = Some(OsString.fromString("报告%0A.pdf")),
+                            types = FileTypes.Extensions(["pdf", "txt"])
+                        )
+                    )
+                assertEquals(2, host.operation)
+                assertEquals("pdf,txt\n报告%250A.pdf\n", host.payload)
+                assertEquals(FileDialogState.Showing, session.state)
+                assertEquals(
+                    WindowErrorKind.ResourceBusy,
+                    assertFailsWith<WindowException> { active.openFile(owner) }.kind
+                )
+                app.reply(host.last, 1, "/文档/报告%250A.pdf")
+                app.reply(host.last, 0)
+                assertEquals(0, host.delivered)
+                assertEquals(FileDialogState.Completed, session.state)
+                when (session.result) {
+                    case Some(FileDialogResult.Accepted(val path)) ->
+                        assertEquals(Path.fromString("/文档/报告%0A.pdf"), path)
+                    else -> fail()
+                }
+                host.flush()
+                assertEquals(1, host.delivered)
+                val many = active.openFiles(owner)
+                app.reply(host.last, 1, "/a\n/b%0Ac")
+                when (many.result) {
+                    case Some(FileDialogResult.Accepted(val paths)) -> {
+                        assertEquals(2L, paths.size)
+                        assertEquals(Path.fromString("/b\nc"), paths[1L])
+                    }
+
+                    else -> fail()
+                }
+            }
+    }
+
+    @Test
+    fun `cancellation and late replies never complete a newer session`() {
+        val host = ServiceRecorder()
+        host
+            .run { app, active, target ->
+                val owner = DialogTarget.Owner(target)
+                val first = active.openFile(owner)
+                val old = host.last
+                first.cancel()
+                first.cancel()
+                assertEquals(12, host.operation)
+                val second = active.openFile(owner)
+                app.reply(old, 1, "/stale")
+                assertEquals(FileDialogState.Showing, second.state)
+                app.reply(host.last, 0)
+                when (second.result) {
+                    case Some(FileDialogResult.Cancelled(val reason)) ->
+                        assertEquals(FileDialogCancelReason.UserCancelled, reason)
+                    else -> fail()
+                }
+                val third = active.selectDirectory(owner)
+                app.disconnect(target)
+                app.reply(host.last, 1, "/late")
+                when (third.result) {
+                    case Some(FileDialogResult.Cancelled(val reason)) ->
+                        assertEquals(FileDialogCancelReason.OwnerClosed, reason)
+                    else -> fail()
+                }
+                host.flush()
+                assertEquals(3, host.delivered)
+            }
+    }
+
+    @Test
+    fun `menu indexes map to stable items and print failures keep only the OS code`() {
+        val host = ServiceRecorder()
+        host
+            .run { app, active, target ->
+                val placement = PopupPlacement.Pointer(LogicalPosition(12.0, 36.0))
+                val menu = active.createMenu()
+                try {
+                    menu.insert(MenuItemDescription("A", enabled = false))
+                    val expected = menu.insert(MenuItemDescription("打印…"))
+                    val popup = target.showPopup(menu, placement)
+                    assertEquals(3, host.operation)
+                    app.reply(host.last, 1, "1")
+                    when (popup.result) {
+                        case Some(PopupResult.Selected(val item)) -> assertEquals(expected, item)
+                        else -> fail()
+                    }
+                    val cancelled = target.showPopup(menu, placement)
+                    menu.close()
+                    app.reply(host.last, 1, "0")
+                    when (cancelled.result) {
+                        case Some(PopupResult.Cancelled(val why)) ->
+                            assertEquals(PopupCancelReason.MenuClosed, why)
+                        else -> fail()
+                    }
+                } finally {
+                    menu.close()
+                }
+                val print = target.printPdf("pdf".toByteArray())
+                assertEquals(4, host.operation)
+                app.reply(host.last, -201, "untrusted text")
+                when (print.result) {
+                    case Some(PrintResult.Failed(val error)) -> {
+                        assertEquals(Some(201L), error.nativeCode)
+                        assertEquals("Harmony print", error.operation)
+                    }
+
+                    else -> fail()
+                }
+                host.accept = false
+                val refused = target.printPdf("pdf".toByteArray())
+                when (refused.result) {
+                    case Some(PrintResult.Failed(val error)) ->
+                        assertEquals(WindowErrorKind.Unavailable, error.kind)
+                    else -> fail()
+                }
+                host.flush()
+                assertEquals(4, host.delivered)
+            }
+    }
+}

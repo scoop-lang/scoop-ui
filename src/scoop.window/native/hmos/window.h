@@ -1,6 +1,7 @@
 #ifndef SCOOP_WINDOW_HMOS_INTERNAL_H
 #define SCOOP_WINDOW_HMOS_INTERNAL_H
 #include "../events.h"
+#include "desktop_input.h"
 #include "../preferences.h"
 #include "../egl/include/scoop_window_egl.h"
 #include <ace/xcomponent/native_interface_xcomponent.h>
@@ -76,6 +77,8 @@ struct SWHWindow {
   bool foreground = true, focused = true, surfaceVisible = true, dark = false;
   int32_t textCommands = 0;
   int64_t nextContact = 1;
+  SWHPointerState mouse{};
+  bool touchAsMouse = false;
   std::unordered_map<int32_t, SWContactData> contacts;
   std::unordered_map<int32_t, SWHKey> keys;
   SWHKeyboard keyboard{};
@@ -92,6 +95,7 @@ void swh_enqueue(SWHApplication *app, std::unique_ptr<SWHEvent> event);
 void swh_emit(SWHWindow *window, int32_t kind);
 void swh_cancel_contacts(SWHWindow *window, int32_t reason);
 void swh_cancel_keys(SWHWindow *window);
+void swh_modifiers(SWHWindow *window, int64_t flags);
 void swh_touch(OH_NativeXComponent *component, void *surface);
 void swh_focus(OH_NativeXComponent *component, void *surface);
 void swh_blur(OH_NativeXComponent *component, void *surface);

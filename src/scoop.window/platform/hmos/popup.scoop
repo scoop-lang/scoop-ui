@@ -1,0 +1,230 @@
+package scoop.window
+
+import scoop.collections.joinToString
+import scoop.text.*
+
+/** A flat ArkUI popup. One menu may have one active presentation. */
+public class Menu internal constructor(internal val app: ApplicationOwner) : Closeable {
+    /** Identity within this application. */
+    public val id = MenuId(app.services.menuIdentity())
+    private var phase = MenuState.Open
+    private val order = ArrayList<MenuItemId>()
+    private val entries = ArrayList<MenuItemDescription>()
+    internal var popup: PopupSession? = None
+
+    /** Whether this menu still accepts presentations. */
+    public val state: MenuState
+        get() {
+            app.checkThread()
+            return phase
+        }
+
+    internal fun requireOpen() {
+        app.checkThread()
+        if (phase != MenuState.Open || app.exiting)
+            throw WindowException("Harmony menu", WindowErrorKind.InvalidState)
+    }
+
+    private fun requireMutable() {
+        requireOpen()
+        when (popup) {
+            case Some(_) -> throw WindowException("Harmony menu", WindowErrorKind.ResourceBusy)
+            case None -> Unit
+        }
+    }
+
+    private fun checkEntry(description: MenuItemDescription) {
+        when (description.image) {
+            case Some(_) -> throw WindowException("Harmony menu image", WindowErrorKind.Unsupported)
+            case None -> Unit
+        }
+        when (description.shortcut) {
+            case Some(_) ->
+                throw WindowException("Harmony menu shortcut", WindowErrorKind.Unsupported)
+            case None -> Unit
+        }
+        if (description.command != MenuCommand.Action)
+            throw WindowException("Harmony menu item", WindowErrorKind.Unsupported)
+        when (description.kind) {
+            case Action -> Unit
+            case Checkbox(_) -> Unit
+            case Radio(_) -> Unit
+            else -> throw WindowException("Harmony menu item", WindowErrorKind.Unsupported)
+        }
+        for (c in description.text)
+            requireWindow(c.code != 0, "menu text contains NUL")
+    }
+
+    private fun position(item: MenuItemId): Long {
+        for (i in 0L..<order.size)
+            if (order[i] == item) return i
+        throw IllegalArgumentException(Some("item does not belong to this menu"))
+    }
+
+    /** Inserts an action, checkbox or radio item. Submenus and native roles are unsupported. */
+    public fun insert(
+        description: MenuItemDescription,
+        parent: MenuItemId? = None,
+        index: Long? = None
+    ): MenuItemId {
+        requireMutable()
+        if (parent != None) throw WindowException("Harmony submenu", WindowErrorKind.Unsupported)
+        checkEntry(description)
+        val location = index ?: order.size
+        val item = MenuItemId(app.services.menuIdentity())
+        order.add(location, item)
+        entries.add(location, description)
+        return item
+    }
+
+    /** Replaces an item when this menu has no active presentation. */
+    public fun update(item: MenuItemId, description: MenuItemDescription): RequestStatus {
+        requireMutable()
+        checkEntry(description)
+        entries[position(item)] = description
+        return RequestStatus.Applied
+    }
+
+    /** Moves an item to a new index before presenting the menu. */
+    public fun move(item: MenuItemId, index: Long): RequestStatus {
+        requireMutable()
+        if (index < 0L || index >= order.size) throw IndexOutOfBoundsException()
+        val old = position(item)
+        val description = entries[old]
+        order.removeAt(old)
+        entries.removeAt(old)
+        order.add(index, item)
+        entries.add(index, description)
+        return RequestStatus.Applied
+    }
+
+    /** Removes an item before presenting the menu. */
+    public fun remove(item: MenuItemId): RequestStatus {
+        requireMutable()
+        val index = position(item)
+        order.removeAt(index)
+        entries.removeAt(index)
+        return RequestStatus.Applied
+    }
+
+    /** Returns item identities in display order. */
+    public fun items(parent: MenuItemId? = None): Array<MenuItemId> {
+        requireOpen()
+        if (parent != None) throw WindowException("Harmony submenu", WindowErrorKind.Unsupported)
+        return order.toArray()
+    }
+
+    /** Returns the current description of the specified item. */
+    public fun description(item: MenuItemId): MenuItemDescription {
+        requireOpen()
+        return entries[position(item)]
+    }
+
+    internal fun payload(anchor: LogicalRect): Array<Byte> {
+        requireMutable()
+        checkRect(anchor)
+        requireWindow(order.size > 0L, "empty menu")
+        val x = anchor.origin.x
+        val y = anchor.origin.y + anchor.size.height
+        requireWindow(y.isFinite(), "invalid menu anchor")
+        val labels = entries
+            .joinToString("\n") { entry ->
+                val mark = when (entry.kind) {
+                    case Checkbox(true) -> "✓ "
+                    case Radio(true) -> "● "
+                    else -> ""
+                }
+                (if (entry.enabled) "1" else "0") + mark + harmonyField(entry.text)
+            }
+        return (f"${x}\n${y}\n" + labels).toByteArray()
+    }
+
+    internal fun select(value: String): PopupResult {
+        val i = value.toLongOrNone() ?: -1L
+        if (i < 0L || i >= order.size || !entries[i].enabled)
+            return PopupResult
+                .Failed(WindowException("Harmony menu response", WindowErrorKind.NativeFailure))
+        return PopupResult.Selected(order[i])
+    }
+
+    /** Retires a presentation and releases this menu. */
+    public override fun close() {
+        app.checkThread()
+        if (phase == MenuState.Closed) return
+        phase = MenuState.Closed
+        popup?.cancel(HarmonyReply.MenuClosed)
+        order.clear()
+        entries.clear()
+    }
+}
+
+/** Creates a menu for Window.showPopup. */
+public fun ActiveApplication.createMenu(): Menu {
+    owner.checkThread()
+    if (owner.exiting) throw WindowException("Harmony menu", WindowErrorKind.InvalidState)
+    return Menu(owner)
+}
+
+/** A nonblocking ArkUI popup session. */
+public class PopupSession internal constructor(
+    private val menu: Menu,
+    private val serial: Int
+) : Closeable {
+    /** Identity used by ApplicationEvent.PopupCompleted. */
+    public val id = PopupSessionId(serial.toLong())
+    private var completed: PopupResult? = None
+
+    /** The selected item, cancellation reason or failure, or None while active. */
+    public val result: PopupResult?
+        get() {
+            menu.app.checkThread()
+            return completed
+        }
+
+    internal fun finish(reply: HarmonyReply): ApplicationEvent {
+        val value = when (reply) {
+            case Accepted(val index) -> menu.select(index)
+            case Failed(val error) -> PopupResult.Failed(error)
+            case OwnerClosed -> PopupResult.Cancelled(PopupCancelReason.TargetClosed)
+            case MenuClosed -> PopupResult.Cancelled(PopupCancelReason.MenuClosed)
+            case ApplicationExit -> PopupResult.Cancelled(PopupCancelReason.ApplicationExit)
+            case Cancelled -> PopupResult.Cancelled(PopupCancelReason.ExplicitClose)
+            case UserCancelled -> PopupResult.Cancelled(PopupCancelReason.User)
+        }
+        completed = Some(value)
+        menu.popup = None
+        return ApplicationEvent.PopupCompleted(id, value)
+    }
+
+    internal fun cancel(reason: HarmonyReply) {
+        menu.app.services.finish(serial, reason)
+    }
+
+    /** Cancels this session if it is still active. */
+    public override fun close() {
+        menu.app.checkThread()
+        cancel(HarmonyReply.Cancelled)
+    }
+}
+
+/** Opens a popup at the pointer or below a rectangle in logical content coordinates. */
+public fun Window.showPopup(menu: Menu, placement: PopupPlacement): PopupSession {
+    owner.requireOpen()
+    val app = owner.application
+    requireWindow(menu.app === app, "menu belongs to another application")
+    val anchor = when (placement) {
+        case Pointer(val point) -> LogicalRect(point, LogicalSize(0.0, 0.0))
+        case Anchor(val rect) -> rect
+    }
+    val data = menu.payload(anchor)
+    val id = app.services.reserve(app)
+    val session = PopupSession(menu, id)
+    menu.popup = Some(session)
+    try {
+        app.services.start(app, Some(owner), id, 3, "Harmony menu", data) { session.finish(it) }
+    } catch (error: Throwable) {
+        menu.popup = None
+        throw error
+    }
+    return session
+}

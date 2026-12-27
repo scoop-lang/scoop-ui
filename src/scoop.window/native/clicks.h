@@ -1,13 +1,12 @@
-#ifndef SCOOP_WINDOW_WINDOWS_CLICKS_H
-#define SCOOP_WINDOW_WINDOWS_CLICKS_H
+#ifndef SCOOP_WINDOW_CLICKS_H
+#define SCOOP_WINDOW_CLICKS_H
 
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Screen-pixel history for the aggregate Win32 mouse, independent of HWND APIs.
- */
+/* Click history in one consistent coordinate space and a wrapping ms clock. */
 typedef struct {
   double x, y;
   uint32_t time;
