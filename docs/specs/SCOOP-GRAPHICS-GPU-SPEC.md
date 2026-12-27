@@ -38,7 +38,9 @@ macOS 与 iOS 共用 `scoop.graphics.native.metal.MetalContext`。它借用同�
 
 原生纹理描述分别携带 MTLTexture、ID3D12Resource 与初始 resource state、当前 GLES context 的 texture name，或 Vulkan 的 VkImage 与当前布局。Vulkan 导入要求同设备、同图形队列族、optimal tiling 的二维图像，单层、单采样，带 sampled 和 transfer src/dst 用途。调用方保证它们与声明的尺寸、格式、设备和线程一致。库执行实际需要的格式／设备兼容检查；不能验证的原生句柄有效性仍属于 Unsafe 责任。
 
-`NativeGpuImageOwner` 是 C ABI 值，包含原生 payload、retain 和 release 函数。两函数必须来自纯 native 代码，不能是托管 closure、ForeignCallback trampoline 或 Scoop 静态 callback。导入尝试取得一份引用，失败也配对释放；Image、Drawing 和已提交 GPU 使用共同保留引用，直到 Skia 确认可以释放纹理。关闭最外层 Image 不构成 GPU 已结束使用的通知。
+`NativeGpuImageOwner` 是 C ABI 值，包含原生 payload、retain 和 release 函数。两函数必须来自纯 native 代码，不能是托管 closure、ForeignCallback trampoline 或 Scoop 静态 callback。导入尝试取得一份引用，失败也配对释放。只有在 Skia 不再引用导入图像，且所有读取该图像的 GPU 命令执行完毕后，才允许调用对应的 release。关闭 Image、Shader 或 Drawing、Skia 销毁外层纹理对象、提交命令以及窗口接受帧都不能单独证明 GPU 已完成读取。多平面图像的每次成功导入独立遵守此约定。
+
+普通绘制保持异步。graphics 在同一上下文内跟踪提交完成，覆盖直接绘制、绘图记录回放、GPU 快照和原生借用前的提交。完成通知可在后续提交或显式同步时处理。完成前保留原生引用，无需生产者逐帧 drain。显式 drain 和设备关闭须处理已完成且无其他引用的导入图像。
 
 release 接收 payload 与该纹理最终的原生状态；D3D12 为最后的 resource state，Vulkan 为最后的 VkImageLayout，其他后端为零。原生池可据此归还或再次写入 buffer。回调可能发生在原生资源清理线程，必须短时、不阻塞、不抛异常、不调用 Scoop／GC／UI；需要线程归属的清理由原生 owner 自己安排。payload 不得是移动 GC 对象裸地址。原生生产者在 release 之前不得修改、回收或重复发布同一存储为其他帧。
 

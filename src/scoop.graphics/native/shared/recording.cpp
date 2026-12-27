@@ -5,7 +5,7 @@ namespace {
 struct Recording final : SGObject {
   SGResourceContext context;
   sk_sp<SkSurface> surface;
-  SGDeviceInfo device = {};
+  SGDevice device;
   std::shared_ptr<SGRecording> recording = std::make_shared<SGRecording>();
   SkRect bounds;
 };

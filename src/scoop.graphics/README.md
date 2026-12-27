@@ -64,6 +64,8 @@ fun main() {
 
 readPixels 显式同步并返回独立 RGBA8 数据，snapshot 返回独立图像。GPU 图像与目标必须满足设备和线程要求；普通 submit 不等待 GPU，显式读回、drain 和关闭属于同步点。
 
+从 0.1.12 起，`GpuDevice.importImage` 导入的纹理在 Skia 和 GPU 都结束使用后才调用 `NativeGpuImageOwner.release`。视频帧等外部缓冲区可在最后一个平面的引用释放后复用，无需每帧调用 `device.drain()`。完成通知可能在后续提交时处理。持续渲染时复用同一个 `GpuDevice`，关闭设备时会等待队列完成。
+
 macOS／iOS 使用 Metal，Windows 使用 D3D12，Linux GNU（x86-64、ARM64）支持 Ganesh GLES 和 Vulkan，HMOS 使用 EGL／GLES。原生宿主保留设备、窗口 surface 和借用连接到实际 GPU 收尾。文本排版与 SVG 分别由 `scoop.graphics.text` 和 `scoop.graphics.svg` 提供。
 
 ## Linux Vulkan

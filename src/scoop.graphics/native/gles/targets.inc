@@ -68,7 +68,8 @@ SGTarget *scoop_graphics_gles_offscreen(SGContext *context, int32_t width,
 int32_t scoop_graphics_gles_drain(SGContext *context) {
   try {
     return context->gl->activate() &&
-           context->context->flushAndSubmit(GrSyncCpu::kYes).fSuccess;
+           context->device.flushAndSubmit(context->context.get(),
+                                          GrSyncCpu::kYes);
   } catch (...) {
     return 0;
   }

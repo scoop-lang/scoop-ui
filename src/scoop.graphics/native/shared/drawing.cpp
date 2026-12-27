@@ -106,7 +106,11 @@ int32_t scoop_graphics_target_submit(SGTarget *target, bool wait) {
     auto access = target->external
                       ? SkSurfaces::BackendSurfaceAccess::kPresent
                       : SkSurfaces::BackendSurfaceAccess::kNoAccess;
-    auto flushed = target->context->flush(target->surface.get(), access, {});
+    GrFlushInfo info{};
+#if !defined(__EMSCRIPTEN__)
+    info = target->device.flushInfo();
+#endif
+    auto flushed = target->context->flush(target->surface.get(), access, info);
     return flushed.fSuccess &&
            target->context->submit(wait ? GrSyncCpu::kYes : GrSyncCpu::kNo);
   } catch (...) {
