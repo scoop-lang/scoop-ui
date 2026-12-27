@@ -136,9 +136,20 @@ struct SGDeviceInfo {
   const void *fourth;
   uint32_t family;
 };
+// Only SGDeviceInfo crosses the C ABI. All handles of one Ganesh context
+// share the same outstanding reads, including recordings and offscreen targets.
+struct SGImageReads;
+struct SGDevice : SGDeviceInfo {
+  std::shared_ptr<SGImageReads> reads;
+  SGDevice() : SGDeviceInfo{} {}
+  SGDevice(int32_t backend, const void *first, const void *second,
+           const void *third, const void *fourth, uint32_t family);
+  GrFlushInfo flushInfo() const;
+  bool flushAndSubmit(GrDirectContext *context, GrSyncCpu sync) const;
+};
 struct SGContext : SGObject {
   sk_sp<GrDirectContext> context;
-  SGDeviceInfo device = {};
+  SGDevice device;
 };
 struct SGTarget : SGObject {
 #if defined(__EMSCRIPTEN__) && defined(SK_GRAPHITE)
@@ -153,7 +164,7 @@ struct SGTarget : SGObject {
   }
   sk_sp<SkSurface> surface;
   sk_sp<GrDirectContext> context;
-  SGDeviceInfo device = {};
+  SGDevice device;
   bool external = true;
   virtual bool prepareWrite() { return true; }
   virtual sk_sp<SkImage> snapshot() { return surface->makeImageSnapshot(); }
@@ -186,7 +197,7 @@ struct SGClip {
 struct SGCanvas : SGObject {
   SGResourceContext context;
   sk_sp<SkSurface> surface;
-  SGDeviceInfo device = {};
+  SGDevice device;
   std::shared_ptr<SGRecording> recording;
   SkCanvas *canvas;
   float scale;

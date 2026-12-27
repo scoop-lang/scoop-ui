@@ -3,6 +3,9 @@
 #include "include/gpu/ganesh/SkImageGanesh.h"
 #include "include/gpu/ganesh/SkSurfaceGanesh.h"
 #include "include/private/chromium/GrSurfaceCharacterization.h"
+#include <atomic>
+#include <list>
+#include <mutex>
 
 namespace {
 SkColorType color_type(const SGDeviceInfo &device, int32_t layout,
@@ -35,6 +38,8 @@ struct BufferStorage {
 void release_storage(void *pointer) {
   delete static_cast<std::shared_ptr<BufferStorage> *>(pointer);
 }
+GrBackendTexture access_texture(SGTarget *target,
+                                SkSurfaces::BackendHandleAccess access);
 struct NativeBuffer final : SGTarget {
   GrSurfaceCharacterization description;
   std::shared_ptr<BufferStorage> storage;
@@ -62,8 +67,8 @@ struct NativeBuffer final : SGTarget {
     return true;
   }
   sk_sp<SkImage> snapshot() override {
-    auto texture = SkSurfaces::GetBackendTexture(
-        surface.get(), SkSurfaces::BackendHandleAccess::kFlushRead);
+    auto texture =
+        access_texture(this, SkSurfaces::BackendHandleAccess::kFlushRead);
     if (!texture.isValid() || !context->submit(GrSyncCpu::kNo))
       return nullptr;
     auto info = surface->imageInfo();
@@ -87,6 +92,8 @@ struct NativeAccess final : SGObject {
   }
 };
 struct ImportedTexture {
+  std::shared_ptr<SGImageReads> reads;
+  std::unique_ptr<ImportedTexture> next;
   SGImageOwner owner;
   GrBackendTexture texture;
   uint32_t initialState;
@@ -100,8 +107,93 @@ struct ImportedTexture {
                                      : initialState);
   }
 };
+} // namespace
+
+// Metal and GL can retire a borrowed SkImage while encoding its last read.
+// Only the GPU completion of the flush covering that read permits recycling.
+// D3D12 and Vulkan already retain the callback on the GPU resource itself.
+struct SGImageReads {
+  struct Batch {
+    std::shared_ptr<SGImageReads> reads;
+    std::unique_ptr<ImportedTexture> retired;
+    bool finished = false;
+
+    explicit Batch(std::shared_ptr<SGImageReads> r) : reads(std::move(r)) {}
+    ~Batch() {
+      // Release iteratively and outside the lock, including for large drawings.
+      while (retired) {
+        auto image = std::move(retired);
+        retired = std::move(image->next);
+      }
+    }
+  };
+  std::atomic<size_t> live{0};
+  std::mutex mutex;
+  std::list<Batch> pending;
+
+  static void finish(void *pointer) {
+    auto *batch = static_cast<Batch *>(pointer);
+    auto reads = batch->reads;
+    std::list<Batch> ready;
+    {
+      std::lock_guard lock(reads->mutex);
+      batch->finished = true;
+      // Failed flushes can complete immediately, ahead of earlier GPU work.
+      auto &pending = reads->pending;
+      while (!pending.empty() && pending.front().finished)
+        ready.splice(ready.end(), pending, pending.begin());
+    }
+  }
+};
+
+SGDevice::SGDevice(int32_t backend, const void *first, const void *second,
+                   const void *third, const void *fourth, uint32_t family)
+    : SGDeviceInfo{backend, first, second, third, fourth, family} {
+  if (backend == 1 || backend == 3)
+    reads = std::make_shared<SGImageReads>();
+}
+
+GrFlushInfo SGDevice::flushInfo() const {
+  GrFlushInfo info{};
+  if (!reads || !reads->live.load())
+    return info;
+  std::lock_guard lock(reads->mutex);
+  info.fFinishedProc = SGImageReads::finish;
+  // List nodes stay valid until their completion callback has run.
+  info.fFinishedContext = &reads->pending.emplace_back(reads);
+  return info;
+}
+
+bool SGDevice::flushAndSubmit(GrDirectContext *context, GrSyncCpu sync) const {
+  auto result = context->flush(flushInfo());
+  result.fSuccess &= context->submit(sync);
+  return result.fSuccess;
+}
+
+namespace {
 void release_texture(void *pointer) {
-  delete static_cast<ImportedTexture *>(pointer);
+  std::unique_ptr<ImportedTexture> image(
+      static_cast<ImportedTexture *>(pointer));
+  if (auto reads = std::move(image->reads)) {
+    std::lock_guard lock(reads->mutex);
+    --reads->live;
+    if (!reads->pending.empty()) {
+      // Release may occur during flush or much later when the client drops
+      // the last image or shader. Cover all submissions up to that point.
+      auto &retired = reads->pending.back().retired;
+      image->next = std::move(retired);
+      retired = std::move(image);
+    }
+  }
+}
+
+// GetBackendTexture can itself flush without accepting a completion callback.
+GrBackendTexture access_texture(SGTarget *target,
+                                SkSurfaces::BackendHandleAccess access) {
+  auto info = target->device.flushInfo();
+  if (info.fFinishedProc && !target->context->flush(info).fSuccess)
+    return {};
+  return SkSurfaces::GetBackendTexture(target->surface.get(), access);
 }
 } // namespace
 
@@ -125,7 +217,8 @@ SGContext *scoop_graphics_canvas_gpu(SGCanvas *canvas) {
 SGDeviceInfo scoop_graphics_gpu_info(SGContext *value) { return value->device; }
 int32_t scoop_graphics_gpu_drain(SGContext *value) {
   try {
-    return value->context->flushAndSubmit(GrSyncCpu::kYes).fSuccess &&
+    return value->device.flushAndSubmit(value->context.get(),
+                                        GrSyncCpu::kYes) &&
            sg_gpu_drain_native(value->device);
   } catch (...) {
     return 0;
@@ -169,7 +262,7 @@ NativeAccess *scoop_graphics_gpu_access(SGContext *device) {
     result->context = device->context;
     result->gl = device->gl;
     result->device = device->device;
-    if (!device->context->flushAndSubmit(GrSyncCpu::kNo).fSuccess)
+    if (!device->device.flushAndSubmit(device->context.get(), GrSyncCpu::kNo))
       return nullptr;
     return result.release();
   } catch (...) {
@@ -186,8 +279,8 @@ NativeAccess *scoop_graphics_gpu_write(SGTarget *target) {
     result->device = target->device;
     result->surface = target->surface;
     // Flush retained pixels before native commands use the current allocation.
-    result->texture = SkSurfaces::GetBackendTexture(
-        target->surface.get(), SkSurfaces::BackendHandleAccess::kFlushWrite);
+    result->texture =
+        access_texture(target, SkSurfaces::BackendHandleAccess::kFlushWrite);
     if (!result->texture.isValid() || !target->context->submit(GrSyncCpu::kNo))
       return nullptr;
     result->completion = sg_gpu_completion(result->device, result->texture);
@@ -229,6 +322,7 @@ SGImage *scoop_graphics_gpu_import(SGContext *device, SGTextureInfo texture,
     auto backend = imported->texture;
     // BorrowTextureFrom consumes the release callback on both success and
     // failure.
+    auto *record = imported.get();
     auto image = SkImages::BorrowTextureFrom(
         device->context.get(), backend,
         bottomLeft ? kBottomLeft_GrSurfaceOrigin : kTopLeft_GrSurfaceOrigin,
@@ -237,8 +331,13 @@ SGImage *scoop_graphics_gpu_import(SGContext *device, SGTextureInfo texture,
         : alpha == 1 ? kUnpremul_SkAlphaType
                      : kOpaque_SkAlphaType,
         color_space(linear), release_texture, imported.release());
-    return image ? new SGImage(std::move(image), device->context, device->gl)
-                 : nullptr;
+    if (!image)
+      return nullptr;
+    if (device->device.reads) {
+      record->reads = device->device.reads;
+      ++record->reads->live;
+    }
+    return new SGImage(std::move(image), device->context, device->gl);
   } catch (...) {
     return nullptr;
   }

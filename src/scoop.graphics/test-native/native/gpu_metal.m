@@ -48,6 +48,7 @@ void scoop_graphics_test_gpu_write_close(void *pointer) {
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
 @property(nonatomic, strong) id<MTLTexture> texture;
+@property(nonatomic, strong) id<MTLSharedEvent> gate;
 @end
 @implementation SGTestGpuFrame
 @end
@@ -99,6 +100,41 @@ int32_t scoop_graphics_test_gpu_metric(void *pointer, int32_t kind) {
     return 0;
   }
 }
+bool scoop_graphics_test_gpu_block(void *pointer) {
+  @autoreleasepool {
+    SGTestGpuFrame *frame = (__bridge SGTestGpuFrame *)pointer;
+    id<MTLSharedEvent> gate = [frame.device newSharedEvent];
+    id<MTLCommandBuffer> command = [frame.queue commandBuffer];
+    if (!gate || !command)
+      return false;
+    frame.gate = gate;
+    [command encodeWaitForEvent:gate value:1];
+    [command commit];
+    // A synchronous submission is a test failure, not a hung test process.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                     if (gate.signaledValue == 0)
+                       gate.signaledValue = 1;
+                   });
+    return true;
+  }
+}
+static bool wait_for_queue(SGTestGpuFrame *frame) {
+  id<MTLCommandBuffer> barrier = [frame.queue commandBuffer];
+  [barrier commit];
+  [barrier waitUntilCompleted];
+  return barrier && barrier.status == MTLCommandBufferStatusCompleted;
+}
+bool scoop_graphics_test_gpu_unblock(void *pointer) {
+  @autoreleasepool {
+    SGTestGpuFrame *frame = (__bridge SGTestGpuFrame *)pointer;
+    bool blocked = frame.gate.signaledValue == 0;
+    frame.gate.signaledValue = 1;
+    frame.gate = nil;
+    // Make GPU completion deterministic without asking Skia to drain or poll.
+    return blocked && wait_for_queue(frame);
+  }
+}
 static void retain_frame(void *pointer) {
   SGTestGpuFrame *frame = (__bridge SGTestGpuFrame *)pointer;
   atomic_fetch_add(&frame->retains, 1);
@@ -142,10 +178,7 @@ bool scoop_graphics_test_gpu_fill(void *pointer, void *texture, uint32_t name,
 bool scoop_graphics_test_gpu_close(void *pointer) {
   @autoreleasepool {
     SGTestGpuFrame *frame = (__bridge SGTestGpuFrame *)pointer;
-    id<MTLCommandBuffer> barrier = [frame.queue commandBuffer];
-    [barrier commit];
-    [barrier waitUntilCompleted];
-    bool ok = barrier.status == MTLCommandBufferStatusCompleted;
+    bool ok = wait_for_queue(frame);
     atomic_fetch_sub(&frame->references, 1);
     CFRelease(pointer);
     return ok;

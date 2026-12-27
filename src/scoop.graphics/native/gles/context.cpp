@@ -37,6 +37,7 @@ struct SGGLState {
   EGLContext native = EGL_NO_CONTEXT;
   EGLSurface pbuffer = EGL_NO_SURFACE;
   sk_sp<GrDirectContext> context;
+  SGDevice device;
 
   bool activate(EGLSurface surface = EGL_NO_SURFACE) {
     if (native == EGL_NO_CONTEXT || (context && context->abandoned()))
@@ -74,7 +75,7 @@ struct SGGLState {
       ok = activate(pbuffer);
       if (context) {
         if (ok) {
-          ok = context->flushAndSubmit(GrSyncCpu::kYes).fSuccess;
+          ok = device.flushAndSubmit(context.get(), GrSyncCpu::kYes);
           context->releaseResourcesAndAbandonContext();
         } else {
           context->abandonContext();
@@ -156,7 +157,8 @@ SGContext *scoop_graphics_egl_context() {
       return nullptr;
     auto result = std::make_unique<SGContext>();
     result->context = gl->context;
-    result->device = {3, gl->display, gl->native, nullptr, nullptr, 0};
+    gl->device = {3, gl->display, gl->native, nullptr, nullptr, 0};
+    result->device = gl->device;
     result->gl = std::move(gl);
     return result.release();
   } catch (...) {

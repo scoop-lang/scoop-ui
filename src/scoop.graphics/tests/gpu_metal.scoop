@@ -2,14 +2,88 @@ package scoop.graphics
 
 import scoop.graphics.native.RenderTarget
 import scoop.graphics.native.metal.MetalContext
+import scoop.tests.graphics.TestGpuFrame
 import scoop.tests.graphics.TestMetalSurface
 import scoop.tests.graphics.TestMetalWrite
 import scoop.tests.graphics.testMetalPixelFormat
+import scoop.tests.graphics.withBlockedMetalQueue
 import scoop.graphics.native.*
 import scoop.test.*
 
 @Test
 private class MetalGpuFormatTest {
+    @Test
+    fun `imported texture survives closing before asynchronous submission`() {
+        verifyDelayedRelease { _, target, image ->
+            target.draw { it.drawImage(image, Rect(0.0, 0.0, 16.0, 16.0)) }
+            image.close()
+            target.submit()
+        }
+    }
+
+    @Test
+    fun `imported texture survives closing after multiple submissions`() {
+        verifyDelayedRelease { _, target, image ->
+            for (_ in 1..2) {
+                target.draw { it.drawImage(image, Rect(0.0, 0.0, 16.0, 16.0)) }
+                target.submit()
+            }
+        }
+    }
+
+    @Test
+    fun `imported texture survives the implicit flush of a GPU snapshot`() {
+        verifyDelayedRelease { device, target, image ->
+            device
+                .createBuffer(16, 16, testFormat(device), testLayout(device))
+                .use { buffer ->
+                    buffer.draw { it.drawImage(image, Rect(0.0, 0.0, 16.0, 16.0)) }
+                    image.close()
+                    buffer
+                        .snapshot()
+                        .use { snapshot ->
+                            target.draw { it.drawImage(snapshot, Rect(0.0, 0.0, 16.0, 16.0)) }
+                        }
+                }
+        }
+    }
+
+    private fun verifyDelayedRelease(submit: (GpuDevice, RenderTarget, Image) -> Unit) {
+        withGpuTestTarget { target ->
+            target
+                .draw { it.gpuDevice()!! }
+                .use { device ->
+                    nativeFrame(device)
+                        .use { producer ->
+                            val image = importRedImage(device, producer)
+                            producer
+                                .withBlockedMetalQueue {
+                                    image.use { submit(device, target, it) }
+                                    assertEquals(0, producer.releases)
+                                }
+                            // A normal subsequent submission must collect finished reads without a drain.
+                            target
+                                .draw { it.drawRect(Rect(16.0, 0.0, 1.0, 1.0), Paint(Color.White)) }
+                            target.submit()
+                            assertEquals(1, producer.releases)
+                            assertEquals(255, channel(target.readPixels(), 64, 3, 3, 0))
+                            assertEquals(1, producer.releases)
+                        }
+                }
+        }
+    }
+
+    private fun importRedImage(device: GpuDevice, producer: TestGpuFrame): Image {
+        @Unsafe {
+            val texture = producerTexture(device, producer)
+            fillNative(producer, texture, Color(1.0, 0.0, 0.0))
+            return device
+                .importImage(
+                    texture, 16, 16, testFormat(device), testLayout(device), nativeOwner(producer)
+                )
+        }
+    }
+
     @Test
     fun `device close waits for a native producer even when no subsequent Skia work is submitted`() {
         withGpuTestTarget {

@@ -38,7 +38,8 @@ SGTarget *scoop_graphics_metal_target(SGContext *context, const void *texture,
 }
 int32_t scoop_graphics_metal_drain(SGContext *context) {
   try {
-    return context->context->flushAndSubmit(GrSyncCpu::kYes).fSuccess;
+    return context->device.flushAndSubmit(context->context.get(),
+                                          GrSyncCpu::kYes);
   } catch (...) {
     return 0;
   }

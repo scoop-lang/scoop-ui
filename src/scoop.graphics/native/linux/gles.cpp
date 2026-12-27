@@ -46,6 +46,7 @@ struct SGGLState {
   EGLConfig config = nullptr;
   EGLContext native = EGL_NO_CONTEXT;
   sk_sp<GrDirectContext> context;
+  SGDevice device;
   GdkGLContext *gtk = nullptr;
   std::shared_ptr<SGGLDisplay> displayOwner;
 
@@ -80,7 +81,7 @@ struct SGGLState {
     bool ok = activate();
     if (context) {
       if (ok) {
-        ok = context->flushAndSubmit(GrSyncCpu::kYes).fSuccess;
+        ok = device.flushAndSubmit(context.get(), GrSyncCpu::kYes);
         context->releaseResourcesAndAbandonContext();
       } else
         context->abandonContext();
@@ -178,7 +179,8 @@ SGContext *scoop_graphics_gles_context(int32_t platform, void *connection,
       return nullptr;
     auto result = std::make_unique<SGContext>();
     result->context = gl->context;
-    result->device = {3, gl->display, gl->native, nullptr, nullptr, 0};
+    gl->device = {3, gl->display, gl->native, nullptr, nullptr, 0};
+    result->device = gl->device;
     result->gl = std::move(gl);
     return result.release();
   } catch (...) {
@@ -218,7 +220,8 @@ SGContext *scoop_graphics_gles_gtk_context(void *display) {
       return nullptr;
     auto result = std::make_unique<SGContext>();
     result->context = gl->context;
-    result->device = {3, gl->display, gl->native, nullptr, nullptr, 0};
+    gl->device = {3, gl->display, gl->native, nullptr, nullptr, 0};
+    result->device = gl->device;
     result->gl = std::move(gl);
     if (g_getenv("SCOOP_RENDERER_DEBUG"))
       g_printerr("Scoop: Ganesh GLES on %s (GtkGLArea)\n",
