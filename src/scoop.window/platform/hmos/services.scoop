@@ -1,0 +1,136 @@
+package scoop.window
+
+import scoop.collections.HashMap
+import scoop.window.hmos.HarmonyFrameState
+
+internal enum HarmonyReply {
+    Accepted(String), Failed(WindowException), UserCancelled, Cancelled, MenuClosed, OwnerClosed,
+    ApplicationExit
+}
+
+private class PendingService(
+    val id: Int,
+    val application: ApplicationOwner,
+    val target: WindowOwner?,
+    val operation: String,
+    val complete: (HarmonyReply) -> ApplicationEvent
+)
+
+// One UIAbility owns one system presentation at a time. A request is retired before
+// dispatching its completion so that the event handler can immediately open another.
+internal class HarmonyServices : SceneServices {
+    val frames = HashMap<WindowId, HarmonyFrameState>()
+    var request: ((Int, Int, Array<Byte>) -> Boolean)? = None
+    private var pending: PendingService? = None
+    private var next = 1
+    private var nextMenu = 1L
+
+    fun command(kind: Int, text: String): Boolean {
+        val send = request ?: return false
+        return send(kind, 0, text.toByteArray())
+    }
+
+    fun menuIdentity(): Long {
+        if (nextMenu == Long.MAX_VALUE)
+            throw WindowException("Harmony menu identity", WindowErrorKind.NativeFailure)
+        val value = nextMenu
+        nextMenu += 1L
+        return value
+    }
+
+    fun reserve(application: ApplicationOwner): Int {
+        application.checkThread()
+        if (application.exiting || application.native == None)
+            throw WindowException("Harmony service", WindowErrorKind.InvalidState)
+        when (pending) {
+            case Some(_) -> throw WindowException("Harmony service", WindowErrorKind.ResourceBusy)
+            case None -> Unit
+        }
+        if (next == Int.MAX_VALUE)
+            throw WindowException("Harmony request identity", WindowErrorKind.NativeFailure)
+        val value = next
+        next += 1
+        return value
+    }
+
+    fun start(
+        application: ApplicationOwner,
+        window: WindowOwner?,
+        id: Int,
+        kind: Int,
+        operation: String,
+        data: Array<Byte>,
+        complete: (HarmonyReply) -> ApplicationEvent
+    ) {
+        val send = request ?: throw WindowException(operation, WindowErrorKind.Unsupported)
+        pending = Some(PendingService(id, application, window, operation, complete))
+        try {
+            if (!send(kind, id, data))
+                finish(
+                    id,
+                    HarmonyReply.Failed(WindowException(operation, WindowErrorKind.Unavailable))
+                )
+        } catch (error: Throwable) {
+            pending = None
+            throw error
+        }
+    }
+
+    fun receive(id: Int, status: Int, text: String) {
+        val session = pending ?: return
+        if (id != session.id) return
+        val response = when (status) {
+            1 -> HarmonyReply.Accepted(text)
+            0 -> HarmonyReply.UserCancelled
+            else ->
+                HarmonyReply
+                    .Failed(
+                        WindowException(
+                            session.operation, WindowErrorKind.NativeFailure,
+                            if (status < -1) Some(-status.toLong()) else None, Some("HarmonyOS")
+                        )
+                    )
+        }
+        finish(id, response)
+    }
+
+    fun finish(id: Int, reply: HarmonyReply) {
+        val session = pending ?: return
+        if (session.id != id) return
+        pending = None
+        val event = session.complete(reply)
+        val app = session.application
+        if (!app.exiting) {
+            val _ = app.mailbox.post { app.notify(event) }
+        }
+        // The acknowledgement may race a picker or a popup dismissal. The retired
+        // ID can no longer complete another presentation.
+        val stop = when (reply) {
+            case Cancelled -> true
+            case MenuClosed -> true
+            case OwnerClosed -> true
+            case ApplicationExit -> true
+            else -> false
+        }
+        if (stop) {
+            val send = request ?: return
+            val _ = send(12, id, [])
+        }
+    }
+
+    public override fun cancel(window: WindowOwner) {
+        val _ = frames.remove(window.id)
+        val session = pending ?: return
+        if (session.target?.id == Some(window.id)) finish(session.id, HarmonyReply.OwnerClosed)
+    }
+
+    public override fun close() {
+        frames.clear()
+        try {
+            val session = pending ?: return
+            finish(session.id, HarmonyReply.ApplicationExit)
+        } finally {
+            request = None
+        }
+    }
+}

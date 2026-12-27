@@ -3,7 +3,7 @@
 
 #include "../../contacts.h"
 #include "../../input.h"
-#include "clicks.h"
+#include "../../clicks.h"
 #include <windows.h>
 
 typedef struct {

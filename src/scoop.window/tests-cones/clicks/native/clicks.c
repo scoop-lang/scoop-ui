@@ -1,4 +1,5 @@
-#include "../../../native/windows/input/clicks.h"
+#include "../../../native/clicks.h"
+#include "../../../native/hmos/desktop_input.h"
 
 #define CHECK(value)                                                           \
   do {                                                                         \
@@ -67,6 +68,81 @@ int32_t scoop_test_click_sequence(int32_t scenario) {
     CHECK(sw_clicks_press(&clicks, 400, 0, 27, 30, 500, 16, 6, false) == 2);
     CHECK(sw_clicks_press(&clicks, 450, 0, 30, 30, 100, 4, 6, false) == 1);
     CHECK(sw_clicks_press(&clicks, 551, 0, 30, 30, 100, 4, 6, false) == 1);
+    break;
+  default:
+    return -1;
+  }
+  return 0;
+}
+
+int32_t scoop_test_harmony_input(int32_t scenario) {
+  SWHPointerState mouse = {0};
+  SWPointerData event = {0};
+  event.kind = SWPointerPressed;
+  switch (scenario) {
+  case 0:
+    event.button = 1;
+    CHECK(swh_route_pointer(&mouse, 0, 0, &event));
+    CHECK(event.click_count == 1);
+    CHECK(!swh_route_pointer(&mouse, 0, 5, &event));
+    event.kind = SWPointerReleased;
+    CHECK(swh_route_pointer(&mouse, 0, 10, &event));
+    event.kind = SWPointerPressed;
+    CHECK(swh_route_pointer(&mouse, 0, 80, &event));
+    CHECK(event.click_count == 2);
+    event.button = 2;
+    CHECK(swh_route_pointer(&mouse, 0, 85, &event));
+    CHECK(event.click_count == 1);
+    event.kind = SWPointerReleased;
+    event.button = 1;
+    CHECK(swh_route_pointer(&mouse, 0, 90, &event));
+    CHECK(event.click_count == 2);
+    event.kind = SWPointerCancelled;
+    CHECK(swh_route_pointer(&mouse, 0, 100, &event));
+    CHECK(!swh_route_pointer(&mouse, 0, 110, &event));
+    event.kind = SWPointerReleased;
+    event.button = 2;
+    CHECK(!swh_route_pointer(&mouse, 0, 115, &event));
+    break;
+  case 1:
+    CHECK(swh_route_pointer(&mouse, 1, 10, &event));
+    CHECK(!swh_route_pointer(&mouse, 2, 20, &event));
+    CHECK(!swh_route_pointer(&mouse, 0, 25, &event));
+    event.kind = SWPointerMoved;
+    CHECK(!swh_route_pointer(&mouse, 2, 30, &event));
+    CHECK(swh_route_pointer(&mouse, 1, 35, &event));
+    event.kind = SWPointerCancelled;
+    CHECK(swh_route_pointer(&mouse, 1, 40, &event));
+    event.kind = SWPointerPressed;
+    CHECK(swh_route_pointer(&mouse, 0, 45, &event));
+    CHECK(event.click_count == 1);
+    CHECK(!swh_route_pointer(&mouse, 3, 50, &event));
+    event.kind = SWPointerReleased;
+    CHECK(swh_route_pointer(&mouse, 0, 55, &event));
+    event.scale = 2.0;
+    sw_pointer_scroll(&event, true, -3, 5, SWScrollNone, SWScrollNone);
+    CHECK(swh_route_pointer(&mouse, 0, 60, &event));
+    CHECK(event.delta_x == -6 && event.delta_y == 10);
+    break;
+  case 2:
+    for (uint32_t i = 0; i < 10; ++i) {
+      CHECK(swh_key_scalar(2000 + i, 0, 0) == '0' + i);
+      CHECK(swh_key_scalar(2000 + i, 0, 1) == '0' + i);
+      CHECK(swh_should_commit(2000 + i, '0' + i, 0, true, false));
+      CHECK(!swh_should_commit(2000 + i, '0' + i, 1, true, false));
+      CHECK(!swh_should_commit(2000 + i, '0' + i, 0, true, true));
+      CHECK(!swh_should_commit(2000 + i, '0' + i, 0, false, false));
+    }
+    CHECK(swh_key_scalar(2035, 19, 1) == 's');
+    CHECK(swh_key_scalar(2031, 0, 1) == 'o');
+    CHECK(swh_key_scalar(2042, 26, 3) == 'z');
+    CHECK(swh_key_scalar(2001, 0, 2) == 0);
+    CHECK(swh_key_scalar(2001, '!', 2) == '!');
+    CHECK(swh_key_scalar(2104, 0, 64) == '1');
+    CHECK(swh_key_scalar(2104, 0, 0) == 0);
+    CHECK(!swh_should_commit(2054, '\r', 0, true, false));
+    CHECK(!swh_should_commit(2035, 's', 4, true, false));
+    CHECK(swh_should_commit(2017, 0x1f600, 0, true, false));
     break;
   default:
     return -1;

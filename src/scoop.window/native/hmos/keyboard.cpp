@@ -11,7 +11,9 @@ void deliver(SWHWindow *window, const SWHKey &key) {
   event->text = key.text;
   swh_enqueue(window->app, std::move(event));
 }
-void modifiers(SWHWindow *window, int64_t flags) {
+} // namespace
+
+void swh_modifiers(SWHWindow *window, int64_t flags) {
   if (window->modifiers == flags)
     return;
   window->modifiers = flags;
@@ -20,7 +22,6 @@ void modifiers(SWHWindow *window, int64_t flags) {
   event->keyboard.modifiers = flags;
   swh_enqueue(window->app, std::move(event));
 }
-} // namespace
 
 void swh_cancel_keys(SWHWindow *window) {
   for (auto &[code, key] : window->keys) {
@@ -30,7 +31,7 @@ void swh_cancel_keys(SWHWindow *window) {
     deliver(window, key);
   }
   window->keys.clear();
-  modifiers(window, 0);
+  swh_modifiers(window, 0);
 }
 
 void swh_keyboard(SWHWindow *window, SWHKeyboard value) {
@@ -59,7 +60,7 @@ extern "C" int64_t scoop_window_hmos_key(void *pointer, uint32_t code,
   if (!window->component || !swh_snapshot(window).focused)
     return 0;
   try {
-    modifiers(window, flags);
+    swh_modifiers(window, flags);
     auto found = window->keys.find(static_cast<int32_t>(code));
     if (!pressed && found == window->keys.end())
       return 0;
@@ -68,20 +69,31 @@ extern "C" int64_t scoop_window_hmos_key(void *pointer, uint32_t code,
     key.value.modifiers = flags;
     key.value.pressed = pressed != 0;
     key.value.repeat = pressed && found != window->keys.end();
+    char16_t text[2];
+    size_t size = 0;
+    if (pressed) {
+      key.text.clear();
+      scalar = swh_key_scalar(code, scalar, flags);
+    }
     if (pressed && scalar >= 0x20 && scalar != 0x7f) {
-      char16_t text[2];
-      size_t size = 1;
+      size = 1;
       if (scalar <= 0xffff) {
         text[0] = static_cast<char16_t>(scalar);
       } else {
-        scalar -= 0x10000;
-        text[0] = static_cast<char16_t>(0xd800 + (scalar >> 10));
-        text[1] = static_cast<char16_t>(0xdc00 + (scalar & 0x3ff));
+        const uint32_t pair = scalar - 0x10000;
+        text[0] = static_cast<char16_t>(0xd800 + (pair >> 10));
+        text[1] = static_cast<char16_t>(0xdc00 + (pair & 0x3ff));
         size = 2;
       }
       key.text = swh_utf8(text, size);
     }
     deliver(window, key);
+    // Only onKeyEvent keys left unconsumed by the IME can reach this path.
+    // Use the editor's range and native sequence, including edits still queued.
+    auto *editor = window->editor;
+    if (size && swh_should_commit(code, scalar, flags, editor && editor->input,
+                                  editor && editor->markedStart >= 0))
+      swh_text_replace(editor, text, size, -1, -1, false);
     if (pressed)
       window->keys[static_cast<int32_t>(code)] = std::move(key);
     else

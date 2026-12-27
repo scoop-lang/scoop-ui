@@ -1,0 +1,196 @@
+package scoop.window
+
+import scoop.collections.joinToString
+import scoop.platform.fs.Path
+import scoop.platform.system.OsString
+import scoop.text.*
+
+/** A single system picker presentation, with the same result ownership as desktop dialogs. */
+public class FileDialogSession<T> internal constructor(
+    private val app: ApplicationOwner,
+    private val serial: Int,
+    private val decode: (Array<Path>) -> T
+) {
+    /** Identity used by ApplicationEvent.FileDialogCompleted. */
+    public val id = FileDialogSessionId(serial.toLong())
+    private var completed: FileDialogResult<T>? = None
+
+    /** The presentation is active until an answer arrives or the host retires it. */
+    public val state: FileDialogState
+        get() {
+            app.checkThread()
+            return when (completed) {
+                case Some(_) -> FileDialogState.Completed
+                case None -> FileDialogState.Showing
+            }
+        }
+
+    /** The selected path, cancellation reason or failure, or None while active. */
+    public val result: FileDialogResult<T>?
+        get() {
+            app.checkThread()
+            return completed
+        }
+
+    /** Retires the request. The system picker may remain visible until dismissed. */
+    public fun cancel() {
+        app.checkThread()
+        app.services.finish(serial, HarmonyReply.Cancelled)
+    }
+
+    internal fun finish(reply: HarmonyReply, multiple: Boolean): ApplicationEvent {
+        completed = Some(
+            when (reply) {
+                case Accepted(val value) -> {
+                    val names = value.split('\n')
+                    val paths = ArrayList<Path>()
+                    for (name in names) {
+                        val path = name.replace("%0A", "\n").replace("%25", "%")
+                        if (path.startsWith("/") && !path.contains("\u0000"))
+                            paths.add(Path.fromString(path))
+                    }
+                    if (paths.size !=
+                        names.size ||
+                        paths.size ==
+                        0L ||
+                        (!multiple && paths.size != 1L)
+                    )
+                        FileDialogResult
+                            .Failed<T>(
+                                WindowException(
+                                    "Harmony picker response",
+                                    WindowErrorKind.NativeFailure
+                                )
+                            )
+                    else
+                        FileDialogResult.Accepted<T>(decode(paths.toArray()))
+                }
+
+                case Failed(val error) -> FileDialogResult.Failed<T>(error)
+                case UserCancelled ->
+                    FileDialogResult.Cancelled<T>(FileDialogCancelReason.UserCancelled)
+                case OwnerClosed ->
+                    FileDialogResult.Cancelled<T>(FileDialogCancelReason.OwnerClosed)
+                case ApplicationExit ->
+                    FileDialogResult.Cancelled<T>(FileDialogCancelReason.ApplicationExit)
+                else -> FileDialogResult.Cancelled<T>(FileDialogCancelReason.Cancelled)
+            }
+        )
+        return ApplicationEvent.FileDialogCompleted(id)
+    }
+}
+
+/** Presents a system picker for one readable file. */
+public fun ActiveApplication.openFile(
+    target: DialogTarget,
+    options: OpenFileOptions = OpenFileOptions()
+): FileDialogSession<Path> = picker(
+    target,
+    1,
+    options.title,
+    options.initialDirectory,
+    None,
+    options.types
+) { it[0L] }
+
+/** Presents a system picker for one or more readable files. */
+public fun ActiveApplication.openFiles(
+    target: DialogTarget,
+    options: OpenFileOptions = OpenFileOptions()
+): FileDialogSession<Array<Path>> = picker(
+    target,
+    10,
+    options.title,
+    options.initialDirectory,
+    None,
+    options.types
+) { it }
+
+/** Presents a system save picker. Only the returned file is granted, not its parent directory. */
+public fun ActiveApplication.saveFile(
+    target: DialogTarget,
+    options: SaveFileOptions = SaveFileOptions()
+): FileDialogSession<Path> = picker(
+    target,
+    2,
+    options.title,
+    options.initialDirectory,
+    options.suggestedName,
+    options.types
+) { it[0L] }
+
+/** Presents a system directory picker on devices supporting folder selection. */
+public fun ActiveApplication.selectDirectory(
+    target: DialogTarget,
+    options: DirectoryDialogOptions = DirectoryDialogOptions()
+): FileDialogSession<Path> = picker(
+    target,
+    11,
+    options.title,
+    options.initialDirectory,
+    None,
+    FileTypes.Any
+) { it[0L] }
+
+// Escape only the record separator and its escape character. Percent sequences in
+// paths are literal, including filenames that happen to contain "%0A".
+internal fun harmonyField(value: String): String = value.replace("%", "%25").replace("\n", "%0A")
+
+private fun <T> ActiveApplication.picker(
+    target: DialogTarget,
+    kind: Int,
+    title: String?,
+    directory: Path?,
+    suggestedName: OsString?,
+    types: FileTypes,
+    decode: (Array<Path>) -> T
+): FileDialogSession<T> {
+    owner.checkThread()
+    val parent = when (target) {
+        case Owner(val window) -> {
+            owner.checkWindow(window)
+            window.owner.requireOpen()
+            Some(window.owner)
+        }
+
+        case Application -> None
+    }
+    if (title != None) throw WindowException("Harmony picker title", WindowErrorKind.Unsupported)
+    val name = when (suggestedName) {
+        case Some(val text) -> {
+            requireWindow(Path.fromOsString(text).fileName == Some(text), "expected a file name")
+            text.decodeUtf8()
+        }
+
+        case None -> ""
+    }
+    val suffixes = when (types) {
+        case Any -> ""
+
+        case Extensions(val values) -> {
+            requireWindow(values.size > 0L, "empty file type filter")
+            for (value in values) {
+                requireWindow(value != "" && !value.startsWith("."), "invalid file extension")
+                for (c in value)
+                    requireWindow(
+                        c.code >= 32 && !"/\\*?;[],|".contains(c),
+                        "invalid file extension"
+                    )
+            }
+            values.joinToString(",")
+        }
+    }
+    val payload = suffixes +
+        "\n" +
+        harmonyField(name) +
+        "\n" +
+        harmonyField(directory?.decodeUtf8() ?: "")
+    val id = owner.services.reserve(owner)
+    val session = FileDialogSession<T>(owner, id, decode)
+    owner
+        .services
+        .start(owner, parent, id, kind, "Harmony picker", payload.toByteArray()) {
+            session.finish(it, kind == 10)
+        }
+    return session
+}

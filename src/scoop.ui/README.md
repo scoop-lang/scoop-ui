@@ -22,7 +22,7 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.ui" = "0.1.9"
+"scoop:scoop.ui" = "0.1.10"
 "scoop:scoop.ui.component" = "0.1.1"
 ```
 
@@ -38,6 +38,12 @@ class Counter(scope: ComponentScope) : Component(scope) {
     public override fun render(): View = button(f"Clicked ${count.value}", { count.value += 1 })
 }
 ```
+
+## HarmonyOS 桌面集成
+
+在组件挂载时用 `scope.claimWindowFrame()` 声明窗口装饰的唯一管理者。`scope.observeFrameMetrics` 会立即报告当前状态，并在窗口几何、最大化状态或系统按钮区域变化时再次调用。鸿蒙窗口的 `systemButtonArea` 表示系统三键的整体逻辑矩形。标题内容应避开这块区域，详见 [HarmonyOS 桌面窗口](../scoop.window/README.md#harmonyos-桌面窗口)。
+
+`ComponentScope` 和 `ApplicationScope` 可用 `observeFileDialog`、`observePopup` 和 `observePrint` 订阅系统交互结果。已经完成的请求会立即交付结果。组件卸载或关闭订阅后，迟到的回调不会再触发该组件的动作。
 
 ## 从代码更新文本框
 

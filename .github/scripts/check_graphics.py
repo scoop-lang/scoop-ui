@@ -78,6 +78,7 @@ def main():
             return
         run("check", "--workspace")
         run("test", "src/scoop.input")
+        run("test", "src/scoop.window", "--test-cone", "clicks")
         if target.endswith("-linux-gnu"):
             run("test", "src/scoop.window/examples/chrome")
             subprocess.run(

@@ -33,7 +33,7 @@ Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个
 
 ```toml
 [dependencies]
-"scoop:scoop.window" = "0.1.10"
+"scoop:scoop.window" = "0.1.11"
 ```
 
 以下片段使用公开 API：
@@ -65,6 +65,24 @@ fun main() {
 原生能力按平台报告，不用自绘界面冒充系统菜单、窗框或对话框。renderer 的 lease、GPU 工作和借用句柄在窗口实际销毁前收尾。macOS／Windows／Linux GNU 提供桌面主循环；iOS／HMOS 由各自场景宿主接入，调用方法见平台声明与示例。
 
 Linux GNU 可通过 SCOOP_WINDOW_BACKEND 选择 Wayland 或 X11。Wayland 的全局定位、原生拖放或窗口状态应按实际能力使用，不推测任务栏位置。
+
+## HarmonyOS 桌面窗口
+
+UIAbility 创建并持有系统窗口。使用 `scoop-hmos` 桌面模板时，在 `ApplicationEvent.SceneConnected(window)` 接收这个窗口。不要在 `Resumed` 里再创建窗口。宿主可在转发连接事件之前调用 `active.setHarmonyHostServices` 与 `active.setHarmonyFrame`，后续用 `HarmonyApplication.update` 传入 `HarmonyViewState.frame`。宿主接口在 `scoop.window.hmos` 包中。
+
+- 连接后可用 `window.setTitle`、`active.setControlFlow` 和 `active.proxy().post`。等待、连续轮询和一次性单调时钟截止时间共用 UIAbility 的事件循环。
+- 在系统 `windowWillClose` 中暂缓关闭并调用 `window.requestClose()`，应用收到 `WindowEvent.CloseRequested`。宿主也可以通过 `HarmonyApplication.requestExit()` 提交 `ApplicationEvent.ExitRequested`。保留未保存文档时可继续编辑，确认退出再调用 `ActiveApplication.requestExit()`。实际关闭后由 UIAbility 断开场景，释放窗口和输入连接。
+- `window.frameCapabilities.extendedContent` 为真时，用 `window.setFrame(WindowFrame.System(WindowContentMode.Extended))` 让内容延伸到标题栏。系统继续管理三键、边框、圆角和阴影。`systemTitlebarGestures` 为真时，标题区域的拖动和双击由系统处理。窗口不支持完全接管三键的 `WindowFrame.Client`。
+- 在 `WindowEvent.FrameChanged` 和 `GeometryChanged` 后重读 `window.frameMetrics`。系统以 vp 提供三键整体矩形，库转换为内容逻辑坐标并放在 `systemButtonArea`。从逻辑内容宽度减去该矩形的 `origin.x` 即可取得右侧占用宽度。矩形尚未就绪或标题栏独立显示时为 `None`。不为单个按钮猜测位置。
+- `window.requestMaximized` 与 `window.requestFullscreen` 只提交请求，收到事件后读取 `isMaximized` 与 `isFullscreen`。退出放映时，宿主仅还原本次请求改变的窗口状态。没有桌面能力的宿主返回 `RequestStatus.Unsupported`。
+
+### ArkUI 输入
+
+把 `onMouse` 的原始 action、button 和局部 vp 坐标传给 `app.dispatchMouse(window, HarmonyMouseInput(...))`。轴事件用 action 6，横纵轴值取反后以 vp 传入。可传入 Ctrl、Shift、Alt 和 Meta 的位掩码。按下和抬起共享点击次数，取消、隐藏、失焦或解绑会清理按键与拖动状态。
+
+触摸默认保留 `WindowEvent.Contact`。仅处理桌面指针的画布可显式调用 `app.setTouchAsMouse(window, true)`，单指接触将改走左键指针通道。手写笔仍按触点交付。桌面鼠标事件和系统投射出的触摸事件不会触发两次点击。
+
+在 `onKeyPreIme` 中仅拦截 Ctrl 加字母或数字的快捷键，转发后消费该事件。其余按键在 `onKeyEvent` 中交给 `app.dispatchKey`。缺失 Unicode 时窗口会补全数字和快捷键字符。活动输入连接未组词时，普通可打印键通过 `TextInputEvent.Edit` 提交一次。请只从文本编辑批次插入文字，键盘事件可用于快捷键与导航。
 
 ## Linux 自绘窗框与异形窗口
 
