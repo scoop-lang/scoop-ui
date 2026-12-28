@@ -4,11 +4,13 @@
 #include <errno.h>
 #include <string.h>
 
-@interface SWFileDialog : NSObject
+@interface SWFileDialog : NSObject <NSOpenSavePanelDelegate>
 @property(nonatomic, strong) SWApplication *application;
 @property(nonatomic, strong) SWWindow *owner;
 @property(nonatomic, strong) NSSavePanel *panel;
 @property(nonatomic, strong) NSMutableArray<UTType *> *types;
+@property(nonatomic, strong) NSMutableArray<NSString *> *extensions;
+@property(nonatomic, copy) NSString *suggestedName;
 @property(nonatomic, strong) NSMutableArray<NSData *> *paths;
 @property(nonatomic, strong) NSData *domain;
 @property(nonatomic) int kind, outcome;
@@ -16,6 +18,79 @@
 @property(nonatomic) BOOL started, cancelled, running, failed;
 @end
 @implementation SWFileDialog
+- (NSString *)choiceTitle:(NSUInteger)index {
+  NSString *ext = self.extensions[index];
+  NSString *title = self.types[index].localizedDescription;
+  if (!title.length || self.types[index].dynamic)
+    title = ext.uppercaseString;
+  NSString *suffix = [NSString stringWithFormat:@"(.%@)", ext];
+  if ([title.lowercaseString hasSuffix:suffix.lowercaseString])
+    return title;
+  return [NSString stringWithFormat:@"%@ %@", title, suffix];
+}
+
+// Change the visible name before the panel performs its overwrite check.
+// Only replace a suffix offered by the picker, preserving names like a.b.v2.
+- (void)selectExtension:(NSUInteger)index {
+  if (index >= self.extensions.count)
+    return;
+  NSString *name = self.panel.nameFieldStringValue;
+  if (!name.length)
+    return;
+  NSString *suffix = name.pathExtension;
+  for (NSString *ext in self.extensions) {
+    if ([suffix caseInsensitiveCompare:ext] == NSOrderedSame) {
+      if ([ext isEqualToString:self.extensions[index]])
+        return;
+      name = name.stringByDeletingPathExtension;
+      break;
+    }
+  }
+  self.panel.nameFieldStringValue =
+      [name stringByAppendingPathExtension:self.extensions[index]];
+}
+
+- (NSString *)panel:(id)sender displayNameForType:(UTType *)type {
+  NSUInteger index = [self.types indexOfObject:type];
+  return index == NSNotFound ? nil : [self choiceTitle:index];
+}
+
+- (void)panel:(id)sender didSelectType:(UTType *)type {
+  if (type)
+    [self selectExtension:[self.types indexOfObject:type]];
+}
+
+- (void)chooseFormat:(NSPopUpButton *)sender {
+  NSUInteger index = (NSUInteger)sender.indexOfSelectedItem;
+  if (index < self.types.count) {
+    self.panel.allowedContentTypes = @[ self.types[index] ];
+    [self selectExtension:index];
+  }
+}
+
+- (void)prepareSaveFormats {
+  if (self.kind != 2 || self.types.count < 2)
+    return;
+  self.panel.canSelectHiddenExtension = NO;
+  self.panel.extensionHidden = NO;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+  if (@available(macOS 15.0, *)) {
+    self.panel.delegate = self;
+    self.panel.currentContentType = self.types.firstObject;
+    self.panel.showsContentTypes = YES;
+    return;
+  }
+#endif
+  // Older AppKit releases have no built-in content type picker.
+  NSPopUpButton *picker = [[NSPopUpButton alloc]
+      initWithFrame:NSMakeRect(0, 0, 300, 28) pullsDown:NO];
+  for (NSUInteger i = 0; i < self.types.count; ++i)
+    [picker addItemWithTitle:[self choiceTitle:i]];
+  picker.target = self;
+  picker.action = @selector(chooseFormat:);
+  self.panel.allowedContentTypes = @[ self.types.firstObject ];
+  self.panel.accessoryView = picker;
+}
 @end
 
 static void fail(SWFileDialog *session, int64_t code, NSString *domain) {
@@ -64,6 +139,7 @@ SWResult scoop_window_file_create(void *application, void *owner,
     session.owner = (__bridge SWWindow *)owner;
     session.kind = kind;
     session.types = [NSMutableArray new];
+    session.extensions = [NSMutableArray new];
     session.panel =
         kind == 2 ? [NSSavePanel savePanel] : [NSOpenPanel openPanel];
     if (!session.panel)
@@ -98,6 +174,7 @@ int64_t scoop_window_file_option(void *pointer, int32_t field,
         if (!type)
           return -1;
         [session.types addObject:type];
+        [session.extensions addObject:text];
         session.panel.allowedContentTypes = session.types;
         session.panel.allowsOtherFileTypes = NO;
       }
@@ -117,7 +194,7 @@ int64_t scoop_window_file_option(void *pointer, int32_t field,
                                       length:(NSUInteger)length];
       if (!name)
         return -1;
-      session.panel.nameFieldStringValue = name;
+      session.suggestedName = name;
     } else
       return -4;
     return 0;
@@ -132,6 +209,11 @@ void scoop_window_file_start(void *pointer) {
     return;
   session.started = YES;
   @try {
+    [session prepareSaveFormats];
+    // AppKit otherwise treats a dynamic type's suffix as part of the stem
+    // and appends it twice when the panel opens.
+    if (session.suggestedName)
+      session.panel.nameFieldStringValue = session.suggestedName;
     if (session.owner) {
       if (session.owner.window.attachedSheet) {
         fail(session, -5, nil);
