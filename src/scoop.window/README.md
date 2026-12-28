@@ -37,7 +37,7 @@ Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个
 
 ```toml
 [dependencies]
-"scoop:scoop.window" = "0.1.12"
+"scoop:scoop.window" = "0.1.13"
 ```
 
 以下片段使用公开 API：
@@ -63,6 +63,12 @@ fun main() {
 ## 使用约定
 
 一个进程创建一次 Application，在主线程、活动 Job 之外启动并运行一次。Resumed 中创建桌面窗口，CloseRequested 由业务决定关窗或退出；默认关闭最后一个窗口仍继续运行，可选择 LastWindowPolicy.Exit。
+
+macOS 收到 Dock 或 Finder 的重新打开请求时，会发送 `ApplicationEvent.ReopenRequested(hasVisibleWindows)`，并保留 AppKit 对已有窗口的默认处理。应用可在最后一个窗口关闭后用此事件创建起始窗口。窗口全部最小化时，可见窗口数也可能为零，因此应核对自己仍持有的窗口。普通焦点切换不会触发此事件。
+
+从 0.1.13 起，Finder 与 Dock 打开文件时按顺序为每个本地路径发送 `ApplicationEvent.OpenFileRequested(path)`。在 macOS 引入 `scoop.window.platform.macos`，打开或保存成功后用 `active.noteRecentDocument(path)` 更新系统记录。`active.recentDocumentPaths()` 和 `active.clearRecentDocuments()` 读取和清空本应用的最近列表。
+
+Windows 引入 `scoop.window.platform.windows` 后，可用 `active.addRecentJumpListLink(arguments, title, description)` 向任务栏提交指向当前程序的最近项目。应用应按 Windows 命令行规则引用参数，在应用选项和快捷方式中保持相同的 AppUserModelID。操作系统负责显示和管理记录。
 
 窗口操作在 owner 线程执行，其他线程通过 ApplicationProxy.post 提交工作。输入保留原生事件的时间、位置、缩放、修饰键与相位；触控板手势与直接 Touch／Pen 是不同输入来源。
 

@@ -1,4 +1,5 @@
 #import "window.h"
+#include <string.h>
 
 @implementation SWEvent
 - (SWEventData)data {
@@ -79,6 +80,28 @@ static void deadline(CFRunLoopTimerRef timer, void *context) {
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:
     (NSApplication *)sender {
   return NO;
+}
+- (void)application:(NSApplication *)sender openURLs:(NSArray<NSURL *> *)urls {
+  for (NSURL *url in urls) {
+    if (!url.isFileURL)
+      continue;
+    const char *path = url.fileSystemRepresentation;
+    if (!path || !*path)
+      continue;
+    SWEvent *event = [SWEvent new];
+    event.header = (SWEventHeader){.kind = 106};
+    event.text = [NSData dataWithBytes:path length:strlen(path)];
+    [self enqueue:event];
+  }
+}
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender
+                    hasVisibleWindows:(BOOL)visible {
+  SWEvent *event = [SWEvent new];
+  event.header = (SWEventHeader){.kind = 105};
+  event.data = (SWEventData){.flags = visible ? 1 : 0};
+  [self enqueue:event];
+  // Keep AppKit's default handling for existing and miniaturized windows.
+  return YES;
 }
 - (void)applicationDidChangeScreenParameters:(NSNotification *)notification {
   SWEvent *event = [SWEvent new];
