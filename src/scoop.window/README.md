@@ -27,13 +27,17 @@ Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个
 
 用 `observeTaps` 接收点按、双击和长按，`observeRelativeMotion` 接收窗口内指针移动量，`observePenHover` 接收笔悬停，`observeInputDevices` 接收设备快照变化。所有订阅都可独立关闭。
 
+## 桌面保存格式
+
+从 0.1.12 起，macOS、Windows 和 Linux 保存对话框会按 `SaveFileOptions.types` 中的扩展名顺序提供格式选择。把当前格式排在首位。切换格式时，系统对话框会更新文件名后缀。打开文件时仍按组合条件筛选。
+
 ## 依赖与入门
 
 在应用的 `Cone.toml` 中声明直接使用的库：
 
 ```toml
 [dependencies]
-"scoop:scoop.window" = "0.1.11"
+"scoop:scoop.window" = "0.1.12"
 ```
 
 以下片段使用公开 API：

@@ -168,16 +168,49 @@ static HRESULT collect_paths(SWFileDialog *session) {
   return hr;
 }
 
+// Open dialogs retain the single combined filter. For Save As the shell
+// updates the filename on type changes when each filter names a single
+// extension and SetDefaultExtension is set before Show.
+static HRESULT set_types(SWFileDialog *session) {
+  COMDLG_FILTERSPEC first = {session->filter, session->filter};
+  if (session->kind != 2)
+    return IFileDialog_SetFileTypes(session->dialog, 1, &first);
+
+  UINT count = 1;
+  for (WCHAR *it = session->filter; *it; ++it)
+    if (*it == L';')
+      ++count;
+  COMDLG_FILTERSPEC *formats = calloc(count, sizeof(*formats));
+  if (!formats)
+    return E_OUTOFMEMORY;
+  WCHAR *pattern = session->filter;
+  for (UINT i = 0; i < count; ++i) {
+    WCHAR *end = wcschr(pattern, L';');
+    if (end)
+      *end = L'\0';
+    formats[i] = (COMDLG_FILTERSPEC){pattern, pattern};
+    if (end)
+      pattern = end + 1;
+  }
+  HRESULT hr = IFileDialog_SetFileTypes(session->dialog, count, formats);
+  free(formats);
+  if (SUCCEEDED(hr) && count > 1) {
+    FILEOPENDIALOGOPTIONS options;
+    hr = IFileDialog_GetOptions(session->dialog, &options);
+    if (SUCCEEDED(hr))
+      hr = IFileDialog_SetOptions(session->dialog, options | FOS_STRICTFILETYPES);
+    if (SUCCEEDED(hr))
+      hr = IFileDialog_SetFileTypeIndex(session->dialog, 1);
+  }
+  if (SUCCEEDED(hr))
+    hr = IFileDialog_SetDefaultExtension(session->dialog, session->extension);
+  return hr;
+}
+
 void scoop_window_file_start(SWFileDialog *session) {
   if (session->outcome)
     return;
-  HRESULT hr = S_OK;
-  if (session->filter) {
-    COMDLG_FILTERSPEC filter = {session->filter, session->filter};
-    hr = IFileDialog_SetFileTypes(session->dialog, 1, &filter);
-    if (SUCCEEDED(hr) && session->kind == 2)
-      hr = IFileDialog_SetDefaultExtension(session->dialog, session->extension);
-  }
+  HRESULT hr = session->filter ? set_types(session) : S_OK;
   if (SUCCEEDED(hr)) {
     session->started = true;
     hr = IFileDialog_Show(session->dialog, session->owner
