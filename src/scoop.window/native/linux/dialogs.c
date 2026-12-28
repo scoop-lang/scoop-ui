@@ -201,7 +201,7 @@ static void save_with_formats(SWFileDialog *session, GtkWindow *parent) {
     const char *ext = session->extensions->pdata[i];
     GtkFileFilter *filter = gtk_file_filter_new();
     if (g_object_is_floating(filter))
-      g_object_ref_sink(filter);
+      filter = g_object_ref_sink(filter);
     char *pattern = g_strconcat("*.", ext, NULL);
     gtk_file_filter_set_name(filter, pattern);
     g_free(pattern);
