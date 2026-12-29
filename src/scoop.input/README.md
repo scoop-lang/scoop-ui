@@ -4,7 +4,7 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.input" = "0.1.1"
+"scoop:scoop.input" = "0.2.0"
 ```
 
 窗口应用直接依赖 [scoop.window](https://github.com/scoop-lang/scoop-ui/tree/main/src/scoop.window) 0.1.11 即可。原有的 `import scoop.window.*`、具名导入、枚举分支和构造参数仍然有效。两个包使用同一套类型。窗口拥有系统回调、键盘布局、输入法上下文、捕获与生命周期。输入库负责平台键码映射、快捷键匹配、坐标与事件、能力描述和识别算法。

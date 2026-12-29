@@ -75,9 +75,9 @@ await app.done
 
 ```toml
 [dependencies]
-"scoop:scoop.graphics" = "0.1.6"
-"scoop:scoop.window" = "0.1.10"
-"scoop:scoop.surface" = "0.1.11"
+"scoop:scoop.graphics" = "0.2.0"
+"scoop:scoop.window" = "0.2.0"
+"scoop:scoop.surface" = "0.2.0"
 ```
 
 以下片段使用公开 API：
@@ -127,7 +127,7 @@ Grid 等只需要 `ViewProbe`、`FrameProbe` 和输入辅助的测试声明 `sur
 "scoop.tests:surface-native" = { path = "../scoop-ui/src/scoop.surface/test-native" }
 ```
 
-像素测试可在 `[test-dependencies]` 中声明 `"scoop.tests:surface-pixels" = "0.1.2"`。发布包携带与 graphics 配套的 Skia 头文件。从本目录的源码构建时，使用已准备 sysroot 的目标 `include/skia`。
+像素测试可在 `[test-dependencies]` 中声明 `"scoop.tests:surface-pixels" = "0.2.0"`。发布包携带与 graphics 配套的 Skia 头文件。从本目录的源码构建时，使用已准备 sysroot 的目标 `include/skia`。
 
 ## 示例与参考
 

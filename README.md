@@ -52,8 +52,8 @@ PR 和 `main` 的 CI 在 Linux x86-64、macOS ARM64 和 Windows x64 检查当前
 每个 Cone 独立发版。先修改并合入对应 `Cone.toml` 的版本，再推送格式为 `<group>/<name>/v<version>` 的标签。下面以 `scoop.icons.lucide 0.1.2` 为例。
 
 ```sh
-git tag scoop/scoop.icons.lucide/v0.1.2
-git push origin refs/tags/scoop/scoop.icons.lucide/v0.1.2
+git tag scoop/scoop.icons.lucide/v0.2.0
+git push origin refs/tags/scoop/scoop.icons.lucide/v0.2.0
 ```
 
 标签触发的 Release 会查询同一提交在 `main` 上由 push 触发的 CI。已有成功记录时直接复用，未找到或查询失败时运行完整 CI。同一提交发布多个包时，可以等 `main` 的 CI 通过后再分别推送标签。

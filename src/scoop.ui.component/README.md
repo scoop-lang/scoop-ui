@@ -18,12 +18,12 @@ version = "0.1.0"
 kind = "executable"
 
 [dependencies]
-"scoop:scoop.graphics.text" = "0.1.1"
-"scoop:scoop.window" = "0.1.7"
-"scoop:scoop.ui" = "0.1.1"
-"scoop:scoop.ui.style" = "0.1.1"
-"scoop:scoop.ui.style.shadcn" = "0.1.1"
-"scoop:scoop.ui.component" = "0.1.1"
+"scoop:scoop.graphics.text" = "0.2.0"
+"scoop:scoop.window" = "0.2.0"
+"scoop:scoop.ui" = "0.2.0"
+"scoop:scoop.ui.style" = "0.2.0"
+"scoop:scoop.ui.style.shadcn" = "0.2.0"
+"scoop:scoop.ui.component" = "0.2.0"
 ```
 
 在 `src/main.scoop` 中创建计数器组件。

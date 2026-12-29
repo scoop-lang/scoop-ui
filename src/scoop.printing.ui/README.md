@@ -6,8 +6,8 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.printing" = "0.1.1"
-"scoop:scoop.printing.ui" = "0.1.1"
+"scoop:scoop.printing" = "0.2.0"
+"scoop:scoop.printing.ui" = "0.2.0"
 ```
 
 macOS、Windows 和 Linux 支持原生打印面板和自定义直打。Linux 编译时需要 GTK 4.18 及以上和 CUPS 开发包。Android 使用 Activity 的 PrintManager，iOS 使用 UIKit，Web 由浏览器接管，鸿蒙系统面板需宿主注册打印桥。各平台的实际测试范围见[验证记录](../../docs/printing/VALIDATION.md)。
