@@ -35,7 +35,9 @@ fun runApplication(handler: ApplicationHandler) {
 
 ## 使用约定
 
-业务回调中通过 currentApplicationScope 启动任务，真正挂起后的恢复回到所属 executor。后台线程仍通过 ApplicationProxy.post 进入 owner，仅捕获 scope 不会补充调用线程缺少的 Context。
+业务回调中通过 `currentApplicationScope()` 获取作用域并启动任务，挂起后任务会回到所属执行器。关闭通知没有业务作用域，此时调用该函数会抛出 `MissingContextException`。后台线程仍通过 `ApplicationProxy.post` 进入窗口线程，仅捕获作用域不会补充调用线程缺少的绑定。
+
+同一个 `ApplicationHandler.onEvent` 还会收到关闭通知，因此不能要求所有调用都提供事件循环。需要异步 I/O 时，在业务分支用 `askOrNone<Context<EventLoop>>()` 检查当前事件循环，并用 `handle(Context(loop))` 将已取得的循环绑定到启动任务的代码块。完整写法见 [定时器示例](examples/timer.scoop)。
 
 iOS 主线程使用 attachUIKitScene，并在场景断开时关闭连接。HMOS 使用 NAPI 主线程的 uv_loop_t，异步接入窗口及 XComponent 生命周期；宿主在完成回调前保留实际原生对象并继续运行事件循环。
 

@@ -6,9 +6,17 @@
 
 ## 依赖与入门
 
-以下示例创建一个原生窗口，向同一个 UI 根提供主题与字体，并用 State 驱动按钮计数。在应用 Cone.toml 中声明直接使用的库：
+以下示例创建一个原生窗口，向同一个 UI 根提供主题与字体，并用 State 驱动按钮计数。将以下配置写入 `Cone.toml`。
 
 ```toml
+schema = 1
+
+[cone]
+group = "demo"
+name = "component-counter"
+version = "0.1.0"
+kind = "executable"
+
 [dependencies]
 "scoop:scoop.graphics.text" = "0.1.1"
 "scoop:scoop.window" = "0.1.7"
@@ -18,7 +26,11 @@
 "scoop:scoop.ui.component" = "0.1.1"
 ```
 
+在 `src/main.scoop` 中创建计数器组件。
+
 ```scoop
+package demo
+
 import scoop.graphics.text.FontCollection
 import scoop.ui.*
 import scoop.ui.component.*
@@ -35,7 +47,7 @@ fun main() {
     FontCollection()
         .use { fonts ->
             val source = ThemeSource(shadcnTheme())
-            context(source) {
+            handle(Context(source)) {
                 UiHost { host, active, event ->
                     when (event) {
                         case Resumed -> {

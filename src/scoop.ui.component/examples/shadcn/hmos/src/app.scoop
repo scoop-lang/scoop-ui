@@ -1,6 +1,8 @@
 package scoop.examples.hmos.gallery
 
-import scoop.asyncio.currentEventLoop
+import scoop.asyncio.EventLoop
+import scoop.getOrThrow
+import scoop.runCatching
 import scoop.window.asyncio.currentApplicationScope
 import scoop.examples.ui.shadcn.GalleryScene
 import scoop.graphics.text.FontCollection
@@ -13,7 +15,7 @@ import scoop.window.hmos.*
 private struct HostApi(
     val loop: Ptr<Unit>,
     val environment: Ptr<Unit>,
-    val reportError: FunPtr<(Ptr<UInt8>, Long) -> Unit>
+    val reportError: FunPtr<(Ptr<UInt8>, Long) -> Unit !{}>
 )
 
 @CLayout
@@ -68,6 +70,22 @@ private class SceneRoot(private val owner: SceneState, scope: ComponentScope) : 
     )
 }
 
+private fun reportSceneError(host: HostApi, error: Throwable) {
+    val primary = if (error is ResourceUseException) error.primaryFailure else error
+    val message = if (primary is Exception)
+        primary.message ?: "Scoop scene failed"
+    else
+        "Scoop scene failed"
+    @Unsafe {
+        message
+            .withUtf8Bytes { bytes, length ->
+                @Unsafe {
+                    host.reportError(bytes, length)
+                }
+            }
+    }
+}
+
 private class SceneState(private val host: HostApi) {
     val model = GalleryScene()
     val layoutDirection = state(LayoutDirection.Ltr)
@@ -77,22 +95,6 @@ private class SceneState(private val host: HostApi) {
     private var window: Window? = None
     private var application: HarmonyApplication? = None
     private var closing = false
-
-    fun report(error: Throwable) {
-        val primary = if (error is ResourceUseException) error.primaryFailure else error
-        val message = if (primary is Exception)
-            primary.message ?: "Scoop scene failed"
-        else
-            "Scoop scene failed"
-        @Unsafe {
-            message
-                .withUtf8Bytes { bytes, length ->
-                    @Unsafe {
-                        host.reportError(bytes, length)
-                    }
-                }
-        }
-    }
 
     @Unsafe
     private fun bindCurrent() {
@@ -113,7 +115,7 @@ private class SceneState(private val host: HostApi) {
         closing = false
         val fonts = FontCollection()
         try {
-            context(model.theme) {
+            handle(Context(model.theme)) {
                 val content = UiHost(onRootError = { _, error -> throw error }) {
                     content,
                     _,
@@ -123,7 +125,13 @@ private class SceneState(private val host: HostApi) {
                         case SceneConnected(val target) -> {
                             model
                                 .bindTasks(currentApplicationScope()) { duration ->
-                                    currentEventLoop().sleep(duration)
+                                    val loop = askOrNone<Context<EventLoop>>() ?:
+                                        throw MissingContextException(
+                                            Some("no active application event loop")
+                                        )
+                                    handle(Context(loop)) {
+                                        loop.sleep(duration)
+                                    }
                                 }
                             window = Some(target)
                             model
@@ -165,7 +173,7 @@ private class SceneState(private val host: HostApi) {
                         when (failure) {
                             case Some(val error) -> {
                                 binding = None;
-                                report(error)
+                                reportSceneError(host, error)
                             }
 
                             case None ->
@@ -299,17 +307,18 @@ private class SceneState(private val host: HostApi) {
 }
 
 @Unsafe
-fun appInit(hostApi: Ptr<Unit>, outAppApi: Ptr<Unit>) {
-    val scene = SceneState(hostApi.cast<HostApi>().load())
+fun appInit(hostApi: Ptr<Unit>, outAppApi: Ptr<Unit>) !{} {
+    val host = hostApi.cast<HostApi>().load()
+    val scene = runCatching { SceneState(host) }
     val callback = foreignCallback<(Int, Ptr<Unit>?, Ptr<Unit>) -> Int>(
         { operation: Int, input: Ptr<Unit>? ->
             try {
                 @Unsafe {
-                    scene.invoke(operation, input)
+                    scene.getOrThrow().invoke(operation, input)
                 }
                 1
             } catch (error: Throwable) {
-                scene.report(error)
+                reportSceneError(host, error)
                 0
             }
         }, 2L, ForeignCallbackMode.Reusable
