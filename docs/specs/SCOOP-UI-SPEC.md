@@ -150,7 +150,7 @@ Store 是应用定义的普通 class，按业务组织一组 State 或可观察�
 
 ### 3.3 Context 与挂载时绑定
 
-应用可用语言已有的 [Task-local Context](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-SPEC.md#83-task-local-context) 提供 Store，通过计算属性或普通辅助函数声明依赖。Component／Element 使用普通基类构造并接收 ComponentScope；不在 override 上增加与基类不同的 Context requirement。以下示例同时使用共享与组件自有 State：
+应用可用语言已有的 [静态效应与任务绑定](https://github.com/scoop-lang/scoop/blob/main/docs/specs/SCOOP-SPEC.md#83-静态效应与任务绑定) 提供 Store，通过计算属性或普通辅助函数声明依赖。Component／Element 使用普通基类构造并接收 ComponentScope；不在 override 上增加与基类不同的 Context requirement。以下示例同时使用共享与组件自有 State：
 
 ```kotlin
 import scoop.ui.*
@@ -160,7 +160,7 @@ class AppStore {
     val count: State<Int> = state(0)
 }
 
-context(store: AppStore)
+using(store: Context<AppStore>)
 val currentAppStore: AppStore
 get() = store
 
@@ -180,15 +180,16 @@ class SharedCounter(scope: ComponentScope): Component(scope) {
 
 fun main() {
     val store = AppStore()
-    context(store) {
-        runUiApplication(title = "Shared state", create = ::SharedCounter)
-    }
+    runUiApplication(
+        title = "Shared state",
+        create = { scope -> handle(Context(store)) { SharedCounter(scope) } }
+    )
 }
 ```
 
-此处 Context 在实际创建 SharedCounter 时提供 Store，随后组件直接持有 State。Context 按精确静态类型查找；同类型的多种业务角色使用普通 nominal wrapper，缺失按既有 MissingContextException 处理。Context 绑定快照保留 Store 的引用，不复制其中的状态，也不赋予跨线程读写权限。
+`create` 的回调契约是 `!{Throw<Throwable>}`。上例捕获 `store`，在实际创建 SharedCounter 时用 `handle` 提供 `Context<AppStore>`，因此回调不向调用方要求这项绑定。随后组件直接持有 State。Context 按精确静态类型查找。同类型的多种业务角色使用普通 nominal wrapper。缺少必需绑定的执行入口会被静态检查拒绝，可选查询使用 `contextOrNone<T>()`。Context 绑定快照保留 Store 的引用，不复制其中的状态，也不赋予跨线程读写权限。
 
-应用级绑定覆盖 Application.run／runWithAsyncio 或单窗口便利入口；窗口业务回调沿窗口规范恢复运行时的 Context。普通闭包、函数引用、View 描述与 UiHost.attach 不因创建或调用于某个临时 Context scope 而自动捕获它。仅在 scope 中返回一个延迟 View，不保证稍后挂载时仍能取得 Store；延迟入口应显式捕获所需对象并在执行时安装 Context，或使用覆盖实际执行过程的外层绑定。
+应用级绑定可以覆盖 Application.run／runWithAsyncio 或单窗口便利入口，窗口业务回调沿窗口规范恢复运行时的 Context。延迟回调还必须满足其声明的效应上界。普通闭包、函数引用、View 描述与 UiHost.attach 不因创建或调用于某个临时 Context scope 而自动捕获它。仅在 scope 中返回一个延迟 View，不保证稍后挂载时仍能取得 Store；延迟入口应显式捕获所需对象并在执行时安装 Context。回调契约允许所需的绑定时，也可以使用覆盖实际执行过程的外层绑定。
 
 不同窗口需要不同依赖时，应用在相应窗口的实际业务／挂载入口安装绑定，或显式传递模型；不把 Context 的调用作用域当成挂载子树的环境继承。重新绑定 Context 不通知 State 订阅者，也不替换已保存的 delegate。首期只提供这种挂载时绑定，不新增 UiLocal、Provider 描述、节点环境快照或自动切换整棵子树 Store 的协议。
 

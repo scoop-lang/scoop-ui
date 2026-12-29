@@ -247,7 +247,7 @@ W3 可以在 Raster 上先开发。输入路径始终是 DOM → window → Surf
 | `src/scoop.ui.component/examples/shadcn/web` | 新增独立 executable Cone 与静态页，按 [iOS 清单](../../../src/scoop.ui.component/examples/shadcn/ios/Cone.toml) 的相对路径 `../src` 依赖 `scoop.examples:ui-gallery`。列出入口实际导入的 core、std、platform、ui、style、window 等直接依赖 |
 | 桌面、iOS 与 HarmonyOS 入口 | 继续使用各自的窗口与原生异步运行方式。在各自的宿主层提供下节两个操作，按直接导入补齐依赖 |
 
-每次挂载创建一个 GalleryScene，在 `context(gallery.theme)` 范围建立 [UiHost](../../../src/scoop.ui/src/host/host.scoop) 并调用 `mountWindow`。在 `SceneConnected` 先准备窗口任务，再 `host.attach(window, …)` 创建 `gallery.root(scope)`，将返回的 UiWindow 交给 `gallery.bind`，让材质页操作真实窗口偏好。退出时 `gallery.bind(None)`，释放任务与 UI 根。检查连接失败时的部分初始化清理。采用 [Web 默认字体注册](../../../src/scoop.ui/platform/wasm/application.scoop)，避免传入没有字体的自建集合。
+每次挂载创建一个 GalleryScene，在 `handle(Context(gallery.theme))` 范围建立 [UiHost](../../../src/scoop.ui/src/host/host.scoop) 并调用 `mountWindow`。在 `SceneConnected` 先准备窗口任务，再 `host.attach(window, …)` 创建 `gallery.root(scope)`，将返回的 UiWindow 交给 `gallery.bind`，让材质页操作真实窗口偏好。退出时 `gallery.bind(None)`，释放任务与 UI 根。检查连接失败时的部分初始化清理。采用 [Web 默认字体注册](../../../src/scoop.ui/platform/wasm/application.scoop)，避免传入没有字体的自建集合。
 
 页面负责加载、画布 CSS、可见的错误提示、实际后端标识、关闭和手动重试。导航、搜索、主题和演示操作沿用 Scoop 控件。宽度小于 720 个逻辑像素时显示单栏目录或详情，达到 720 时使用双栏。检查 375、719、720 和宽屏布局，跨阈值时保留搜索、选择、编辑与必要的返回路径。
 
