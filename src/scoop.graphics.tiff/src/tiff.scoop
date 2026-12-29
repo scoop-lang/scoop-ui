@@ -1,0 +1,99 @@
+package scoop.graphics.tiff
+
+import scoop.graphics.*
+
+private fun checkPicture(valid: Boolean) {
+    if (!valid) throw GraphicsException("Unsupported or damaged TIFF image")
+}
+
+private fun checkRaster(width: Long, height: Long) {
+    checkPicture(width in 1L..32768L && height in 1L..32768L && width * height <= 16777216L)
+}
+
+private class TiffBytes(val data: Array<Byte>, private val big: Boolean = false) {
+    val size: Long get() = data.size
+    fun byte(at: Long): Long = data[at].toLong() and 255L
+    fun short(at: Long): Long {
+        checkPicture(at >= 0L && at <= size - 2L)
+        return if (big) byte(at) * 256L + byte(at + 1L) else byte(at + 1L) * 256L + byte(at)
+    }
+    fun word(at: Long): Long = if (big)
+        short(at) * 65536L + short(at + 2L)
+    else
+        short(at + 2L) * 65536L + short(at)
+}
+
+// Baseline TIFF, chunky uncompressed RGB, in either byte order. Offsets in
+// the directory are absolute and individual strips need not be contiguous.
+/** Returns whether the bytes start with a classic TIFF signature in either byte order. */
+public fun isTiff(data: Array<Byte>): Boolean {
+    if (data.size < 4L || data[0L] != data[1L]) return false
+    val marker = data[0L].toInt()
+    return (marker == 73 || marker == 77) && TiffBytes(data, marker == 77).short(2L) == 42L
+}
+
+/**
+ * Decodes the first image of a classic TIFF with uncompressed 8-bit RGB strips.
+ * The caller owns the returned image.
+ *
+ * @throws GraphicsException For corrupt, unsupported or excessively large images.
+ */
+public fun decodeTiff(data: Array<Byte>): Image {
+    checkPicture(isTiff(data))
+    val source = TiffBytes(data, data[0L].toInt() == 77)
+    val start = source.word(4L)
+    val entries = source.short(start)
+    checkPicture(entries <= 4096L && start + 2L + 12L * entries <= source.size)
+    fun field(tag: Long): Long {
+        for (i in 0L..<entries) {
+            val at = start + 2L + 12L * i
+            if (source.short(at) == tag) return at
+        }
+        return -1L
+    }
+    fun value(at: Long, index: Long = 0L): Long {
+        checkPicture(at >= 0L)
+        val encoding = source.short(at + 2L)
+        checkPicture(encoding == 3L || encoding == 4L)
+        val stride = if (encoding == 3L) 2L else 4L
+        val count = source.word(at + 4L)
+        checkPicture(index < count)
+        val base = if (stride * count <= 4L) at + 8L else source.word(at + 8L)
+        val offset = base + index * stride
+        return if (stride == 2L) source.short(offset) else source.word(offset)
+    }
+    val width = value(field(256L))
+    val height = value(field(257L))
+    checkRaster(width, height)
+    val bits = field(258L)
+    for (i in 0L..<3L)
+        checkPicture(value(bits, i) == 8L)
+    checkPicture(value(field(259L)) == 1L && value(field(262L)) == 2L && value(field(277L)) == 3L)
+    for (key in [274L, 284L]) {
+        val at = field(key)
+        if (at >= 0L) checkPicture(value(at) == 1L)
+    }
+    val rows = if (field(278L) < 0L) height else value(field(278L))
+    checkPicture(rows > 0L)
+    val offsets = field(273L)
+    val lengths = field(279L)
+    val strips = Array<Long>((height + rows - 1L) / rows) { i ->
+        val base = value(offsets, i)
+        val count = value(lengths, i)
+        val left = height - i * rows
+        checkPicture(
+            count >= 3L * width * (if (rows < left) rows else left) && base + count <= source.size
+        )
+        base
+    }
+    val pixels = Array<Byte>(width * height * 4L) { i ->
+        val channel = i % 4L
+        val pixel = i / 4L
+        val row = pixel / width
+        if (channel == 3L)
+            255.toByte()
+        else
+            source.data[strips[row / rows] + ((row % rows) * width + pixel % width) * 3L + channel]
+    }
+    return Image.fromRgba(width.toInt(), height.toInt(), pixels)
+}

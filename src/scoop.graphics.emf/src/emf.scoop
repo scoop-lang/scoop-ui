@@ -1,0 +1,448 @@
+package scoop.graphics.emf
+
+import scoop.collections.*
+import scoop.graphics.*
+
+internal fun requireEmf(valid: Boolean) {
+    if (!valid) throw GraphicsException("Unsupported or damaged Windows metafile")
+}
+
+private fun checkSize(w: Long, h: Long) {
+    requireEmf(w in 1L..32768L && h in 1L..32768L && w * h <= 16777216L)
+}
+
+internal class EmfBytes(val data: Array<Byte>) {
+    val size: Long get() = data.size
+    fun byte(at: Long): Long = data[at].toLong() and 255L
+    fun short(at: Long): Long {
+        requireEmf(at >= 0L && at <= size - 2L)
+        return byte(at) + 256L * byte(at + 1L)
+    }
+    fun coord(at: Long): Double {
+        val v = short(at)
+        return (if (v > 32767L) v - 65536L else v).toDouble()
+    }
+    fun word(at: Long): Long = short(at) + 65536L * short(at + 2L)
+    fun signed(at: Long): Long {
+        val v = word(at)
+        return if (v > 2147483647L) v - 4294967296L else v
+    }
+    fun color(at: Long): Color = Color(
+        byte(at).toDouble() / 255.0,
+        byte(at + 1L).toDouble() / 255.0, byte(at + 2L).toDouble() / 255.0
+    )
+    fun length(at: Long): Long {
+        val n = word(at + 4L)
+        requireEmf(n >= 8L && n % 4L == 0L && n <= size - at)
+        return n
+    }
+}
+
+/** Checks for an ENHMETAHEADER and its EMF signature without decoding records. */
+public fun isEmf(data: Array<Byte>): Boolean {
+    if (data.size < 88L) return false
+    val source = EmfBytes(data)
+    return source.word(0L) == 1L && source.word(40L) == 0x464D4520L
+}
+
+/**
+ * Returns an owned image for an embedded RGB DIB or a simple GDI diagram.
+ * Diagrams use two pixels per logical unit. The supplied text painter receives
+ * the canvas, Unicode text, baseline origin, font size and ink color.
+ * EMF+ comments and unsupported decorative records are ignored.
+ *
+ * @throws GraphicsException For malformed data, unsupported bitmap formats,
+ * diagrams without visible primitives or images exceeding 16 megapixels.
+ */
+public fun decodeEmf(
+    data: Array<Byte>,
+    drawText: (Canvas, String, Point, Double, Color) -> Unit
+): Image {
+    requireEmf(isEmf(data))
+    val input = EmfBytes(data)
+    val start = input.length(0L)
+    requireEmf(start >= 88L && input.word(48L) == input.size)
+    val records = input.word(52L)
+    requireEmf(records in 3L..65536L)
+    if (records == 3L && input.word(start) == 81L) {
+        val bytes = input.length(start)
+        val end = start + bytes
+        requireEmf(input.word(end) == 14L && end + input.length(end) == input.size)
+        return bitmap(input, start, bytes)
+    }
+    val x = input.signed(8L)
+    val y = input.signed(12L)
+    val width = (input.signed(16L) - x + 1L) * 2L
+    val height = (input.signed(20L) - y + 1L) * 2L
+    checkSize(width, height)
+    return RasterSurface(width.toInt(), height.toInt())
+        .use { surface ->
+            surface
+                .draw { canvas ->
+                    canvas.clear(Color.White)
+                    canvas.scale(2.0, 2.0)
+                    canvas.translate(-x.toDouble(), -y.toDouble())
+                    val diagram = Diagram(input, canvas, drawText)
+                    var at = start
+                    for (i in 1L..<records) {
+                        val length = input.length(at)
+                        val kind = input.word(at)
+                        requireEmf((kind == 14L) == (i == records - 1L))
+                        diagram.record(kind, at, length)
+                        at += length
+                    }
+                    requireEmf(at == input.size && diagram.painted)
+                }
+            surface.snapshot()
+        }
+}
+
+// EMR_STRETCHDIBITS with one uncompressed 24/32-bit BI_RGB bitmap.
+// Rows are DWORD aligned. Positive biHeight denotes bottom-up scanlines.
+private fun bitmap(src: EmfBytes, at: Long, length: Long): Image {
+    requireEmf(length >= 80L && src.word(at + 68L) == 0x00cc0020L)
+    val info = src.word(at + 48L)
+    val header = src.word(at + 52L)
+    val bits = src.word(at + 56L)
+    val bytes = src.word(at + 60L)
+    requireEmf(info >= 80L && header >= 40L && info + header <= bits && bits + bytes <= length)
+    return dib(src, at + info, header, at + bits, bytes)
+}
+
+internal fun dib(src: EmfBytes, base: Long, header: Long, bits: Long, bytes: Long): Image {
+    requireEmf(
+        src.word(base) in 40L..header && src.short(base + 12L) == 1L && src.word(base + 16L) == 0L
+    )
+    val width = src.signed(base + 4L)
+    val rows = src.signed(base + 8L)
+    val height = if (rows < 0L) -rows else rows
+    checkSize(width, height)
+    val depth = src.short(base + 14L)
+    requireEmf(depth == 24L || depth == 32L)
+    val step = depth / 8L
+    val stride = (width * step + 3L) / 4L * 4L
+    requireEmf(bytes >= stride * height)
+    val pixels = Array<Byte>(width * height * 4L) { i ->
+        val channel = i % 4L
+        val pixel = i / 4L
+        val line = pixel / width
+        val row = if (rows < 0L) line else height - 1L - line
+        if (channel == 3L)
+            255.toByte()
+        else
+            src.data[bits + stride * row + (pixel % width) * step + 2L - channel]
+    }
+    return Image.fromRgba(width.toInt(), height.toInt(), pixels)
+}
+
+private struct Pen(val color: Color, val width: Double)
+
+private struct State(
+    val scale: Double = 1.0,
+    val fill: Color? = Some(Color.White),
+    val stroke: Pen? = Some(Pen(Color.Black, 1.0)),
+    val size: Double = 12.0,
+    val ink: Color = Color.Black,
+    val copyPen: Boolean = true,
+    val align: Long = 0L
+)
+
+private class Diagram(
+    private val data: EmfBytes,
+    private val canvas: Canvas,
+    private val drawText: (Canvas, String, Point, Double, Color) -> Unit
+) {
+    private var state = State()
+    private val saved = ArrayList<State>()
+    private val brushes = HashMap<Long, Color>()
+    private val pens = HashMap<Long, Pen>()
+    private val fonts = HashMap<Long, Double>()
+    var painted = false
+    private var points = 0L
+    private var windowWidth = 1.0
+    private var windowHeight = 1.0
+    private var bitmaps = 0L
+    private var pathStart = -1L
+    private var pathEnd = -1L
+
+    private fun select(index: Long) {
+        state = when (index) {
+            case 0x80000000L -> state.{fill: Some(Color.White)}
+            case 0x80000004L -> state.{fill: Some(Color.Black)}
+            case 0x80000005L -> state.{fill: None}
+            case 0x80000006L -> state.{stroke: Some(Pen(Color.White, 1.0))}
+            case 0x80000007L -> state.{stroke: Some(Pen(Color.Black, 1.0))}
+            case 0x80000008L -> state.{stroke: None}
+            else ->
+                if (brushes[index] != None)
+                    state.{fill: brushes[index]}
+                else if (pens[index] != None)
+                    state.{stroke: pens[index]}
+                else
+                    state.{size: fonts[index] ?: state.size}
+        }
+    }
+
+    private fun polygon(at: Long, n: Long, closed: Boolean) {
+        val scale = state.scale
+        fun point(i: Long): Point = Point(
+            data.coord(at + 4L * i) * scale,
+            data.coord(at + 4L * i + 2L) * scale
+        )
+        val shape = path {
+            moveTo(point(0L))
+            for (i in 1L..<n)
+                lineTo(point(i))
+            if (closed) closeContour()
+        }
+        shape.use { outline -> paint(outline, closed, true) }
+    }
+
+    private fun paint(shape: Path, fill: Boolean, stroke: Boolean) {
+        if (fill && state.fill != None) {
+            canvas.drawPath(shape, Paint(state.fill!!))
+            painted = true
+        }
+        if (stroke) {
+            val pen = state.stroke ?: return
+            canvas.drawPath(shape, Paint(pen.color, PaintingStyle.Stroke, pen.width * state.scale))
+            painted = true
+        }
+    }
+
+    // Defer path construction until a paint record consumes it. Clip paths
+    // and unsupported raster operations never become visible artwork.
+    private fun finishPath(kind: Long) {
+        val start = pathStart
+        pathStart = -1L
+        if (start < 0L || pathEnd <= start || !state.copyPen) return
+        val scale = state.scale
+        PathBuilder()
+            .use { builder ->
+                var at = start
+                var visible = false
+                var supported = true
+
+                while (at < pathEnd) {
+                    val op = data.word(at)
+                    val len = data.length(at)
+                    if (op == 27L || op == 54L) {
+                        requireEmf(len >= 16L)
+                        val p = Point(
+                            data.signed(at + 8L).toDouble() * scale,
+                            data.signed(at + 12L).toDouble() * scale
+                        )
+                        if (op == 27L)
+                            builder.moveTo(p)
+                        else {
+                            builder.lineTo(p)
+                            visible = true
+                        }
+                    } else if (op == 88L || op == 89L) {
+                        requireEmf(len >= 28L)
+                        val count = data.word(at + 24L)
+                        points += count
+                        requireEmf(count > 0L && points <= 1048576L && 28L + 4L * count <= len)
+                        requireEmf(op != 88L || count % 3L == 0L)
+                        val offset = at
+                        fun point(i: Long): Point = Point(
+                            data.coord(offset + 28L + 4L * i) * scale,
+                            data.coord(offset + 30L + 4L * i) * scale
+                        )
+                        var i = 0L
+                        while (i < count) {
+                            if (op == 88L) {
+                                builder.cubicTo(point(i), point(i + 1L), point(i + 2L))
+                                i += 3L
+                            } else {
+                                builder.lineTo(point(i))
+                                i += 1L
+                            }
+                        }
+                        visible = true
+                    } else if (op == 61L)
+                        builder.closeContour()
+                    else if (op != 19L) supported = false
+                    at += len
+                }
+                if (visible && supported)
+                    builder.build().use { outline -> paint(outline, kind != 64L, kind != 62L) }
+                else
+                    Unit
+            }
+    }
+
+    private fun label(at: Long, len: Long) {
+        requireEmf(len >= 76L)
+        val n = data.word(at + 44L)
+        val start = data.word(at + 48L)
+        requireEmf(n <= 4096L && start + 2L * n <= len)
+        if (n == 0L || (data.word(at + 52L) and 16L) != 0L) return
+        requireEmf(start >= 76L)
+        val out = StringBuilder()
+        var i = 0L
+        while (i < n) {
+            val unit = data.short(at + start + 2L * i)
+            i += 1L
+            if (unit in 55296L..56319L && i < n) {
+                val low = data.short(at + start + 2L * i)
+                requireEmf(low in 56320L..57343L)
+                out.append((65536L + (unit - 55296L) * 1024L + low - 56320L).toInt().toChar())
+                i += 1L
+            } else {
+                requireEmf(unit !in 55296L..57343L)
+                out.append(unit.toInt().toChar())
+            }
+        }
+        val size = state.size * state.scale
+        requireEmf(size > 0.0 && size <= 1024.0)
+        val x = data.signed(at + 36L).toDouble() * state.scale
+        val y = data.signed(at + 40L).toDouble() * state.scale
+        val baseline = if ((state.align and 24L) == 0L) y + size else y
+        drawText(canvas, out.toString(), Point(x, baseline), size, state.ink)
+        painted = true
+    }
+
+    fun record(kind: Long, at: Long, len: Long) {
+        fun id(): Long {
+            requireEmf(len >= 12L)
+            return data.word(at + 8L)
+        }
+        if (kind == 86L || kind == 87L) {
+            requireEmf(len >= 28L)
+            val n = data.word(at + 24L)
+            points += n
+            requireEmf(n >= 2L && points <= 1048576L && 28L + 4L * n <= len)
+            polygon(at + 28L, n, kind == 86L)
+            return
+        }
+        when (kind) {
+            case 9L -> {
+                requireEmf(len >= 16L)
+                windowWidth = data.signed(at + 8L).toDouble()
+                windowHeight = data.signed(at + 12L).toDouble()
+                requireEmf(windowWidth > 0.0 && windowHeight > 0.0)
+            }
+
+            case 11L -> {
+                requireEmf(len >= 16L)
+                val sx = data.signed(at + 8L).toDouble() / windowWidth
+                val sy = data.signed(at + 12L).toDouble() / windowHeight
+                requireEmf(sx > 0.0 && sy > 0.0 && sx <= 4096.0 && sy <= 4096.0)
+                canvas.scale(sx, sy)
+            }
+
+            case 20L -> state = state.{copyPen: id() == 13L}
+
+            case 22L -> state = state.{align: id()}
+
+            case 24L -> {
+                requireEmf(len >= 12L)
+                state = state.{ink: data.color(at + 8L)}
+            }
+
+            case 33L -> {
+                requireEmf(saved.size < 256L)
+                saved.add(state)
+            }
+
+            case 34L -> {
+                requireEmf(id() == 4294967295L && saved.size > 0L)
+                state = saved.removeAt(saved.size - 1L)
+            }
+
+            case 36L -> {
+                requireEmf(len >= 36L)
+                val mode = data.word(at + 32L)
+                if (mode == 1L)
+                    state = state.{scale: 1.0}
+                else {
+                    requireEmf(
+                        (mode == 2L || mode == 3L) &&
+                            data.word(at + 8L) ==
+                            data.word(at + 20L) &&
+                            data.word(at + 12L) ==
+                            0L &&
+                            data.word(at + 16L) ==
+                            0L &&
+                            data.word(at + 24L) ==
+                            0L &&
+                            data.word(at + 28L) ==
+                            0L
+                    )
+                    val scale = state.scale * Float.fromBits(id().toInt()).toDouble()
+                    requireEmf(scale > 0.0 && scale <= 4096.0)
+                    state = state.{scale: scale}
+                }
+            }
+
+            case 37L -> select(id())
+
+            case 39L -> {
+                requireEmf(len >= 24L)
+                if (data.word(at + 12L) == 0L) brushes[id()] = data.color(at + 16L)
+            }
+
+            case 40L -> {
+                brushes.remove(id())
+                pens.remove(id())
+                fonts.remove(id())
+            }
+
+            case 59L -> {
+                pathStart = at + len
+                pathEnd = -1L
+            }
+
+            case 60L -> pathEnd = at
+            case 62L -> finishPath(kind)
+            case 63L -> finishPath(kind)
+            case 64L -> finishPath(kind)
+            case 67L -> pathStart = -1L
+            case 68L -> pathStart = -1L
+
+            case 81L -> {
+                bitmaps += 1L
+                requireEmf(bitmaps <= 64L)
+                bitmap(data, at, len)
+                    .use { image ->
+                        requireEmf(
+                            data.signed(at + 32L) ==
+                                0L &&
+                                data.signed(at + 36L) ==
+                                0L &&
+                                data.signed(at + 40L) ==
+                                image.width.toLong() &&
+                                data.signed(at + 44L) ==
+                                image.height.toLong()
+                        )
+                        val scale = state.scale
+                        val x = data.signed(at + 24L).toDouble() * scale
+                        val y = data.signed(at + 28L).toDouble() * scale
+                        val w = data.signed(at + 72L).toDouble() * scale
+                        val h = data.signed(at + 76L).toDouble() * scale
+                        requireEmf(w > 0.0 && h > 0.0)
+                        canvas.drawImage(image, Rect(x, y, w, h))
+                        painted = true
+                    }
+            }
+
+            case 82L -> {
+                requireEmf(len >= 16L)
+                val height = data.signed(at + 12L)
+                if (height != 0L) fonts[id()] = (if (height < 0L) -height else height).toDouble()
+            }
+
+            case 84L -> label(at, len)
+
+            case 95L -> {
+                requireEmf(len >= 52L)
+                val width = data.word(at + 32L)
+                requireEmf(width <= 32768L)
+                pens[id()] = Pen(data.color(at + 40L), width.toDouble())
+            }
+
+            else -> Unit
+        }
+    }
+}

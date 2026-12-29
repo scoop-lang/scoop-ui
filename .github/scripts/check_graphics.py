@@ -93,6 +93,8 @@ def main():
             )
         run("test", "src/scoop.graphics", "--filter", "PortableDrawingTest")
         run("test", "src/scoop.graphics", "--filter", "ImageDecodingTest")
+        run("test", "src/scoop.graphics.emf")
+        run("test", "src/scoop.graphics.tiff")
         run("test", "src/scoop.graphics.text", "--filter", "LineOutputTest")
         output = temp / "text-output.pdf"
         output.unlink(missing_ok=True)
