@@ -1,0 +1,237 @@
+package scoop.graphics.emf
+
+import scoop.charset.Charset
+import scoop.graphics.*
+
+/** Identifies a standard (non-placeable) Windows metafile header. */
+public fun isWmf(data: Array<Byte>): Boolean {
+    if (data.size < 18L) return false
+    val src = EmfBytes(data)
+    return src.short(0L) in 1L..2L && src.short(2L) == 9L && src.word(6L) * 2L == data.size
+}
+
+// GDI Symbol character codes used for large mathematical operators.
+private fun symbol(code: Int): String = when (code) {
+    case 180 -> "×"
+    case 229 -> "∑"
+    case 230 -> "⎛"
+    case 231 -> "⎜"
+    case 232 -> "⎝"
+    case 233 -> "⎡"
+    case 234 -> "⎢"
+    case 235 -> "⎣"
+    case 246 -> "⎞"
+    case 247 -> "⎟"
+    case 248 -> "⎠"
+    case 249 -> "⎤"
+    case 250 -> "⎥"
+    case 251 -> "⎦"
+    else -> code.toChar().toString()
+}
+
+private struct WmfFont(val height: Double, val charset: Long, val angle: Double = 0.0)
+
+private struct WmfObject(val kind: Long, val font: WmfFont? = None, val paint: Paint? = None)
+
+private fun EmfBytes.create(kind: Long, at: Long, n: Long, scale: Double): WmfObject {
+    if (kind == 0x02fbL) {
+        requireEmf(n >= 20L)
+        val height = coord(at)
+        val angle = coord(at + 4L) * (-3.141592653589793 / 1800.0)
+        return WmfObject(
+            kind,
+            Some(WmfFont(if (height < 0.0) -height else height, byte(at + 13L), angle))
+        )
+    }
+    if (kind == 0x02faL) {
+        requireEmf(n >= 16L)
+        val size = short(at + 2L).toDouble() * scale
+        if ((short(at) and 15L) == 5L) return WmfObject(kind)
+        return WmfObject(
+            kind,
+            paint = Some(Paint(color(at + 6L), PaintingStyle.Stroke, if (size < 1.0) 1.0 else size))
+        )
+    }
+    if (kind == 0x02fcL) {
+        requireEmf(n >= 14L)
+        if (short(at) == 0L) return WmfObject(kind, paint = Some(Paint(color(at + 2L))))
+    }
+    // Palettes occupy handle slots even on true-colour destinations.
+    return WmfObject(kind)
+}
+
+private fun EmfBytes.polygon(
+    c: Canvas,
+    at: Long,
+    n: Long,
+    scale: Double,
+    close: Boolean,
+    brush: Paint?,
+    pen: Paint?
+): Long {
+    requireEmf(n >= 8L)
+    val count = short(at)
+    requireEmf(count >= 2L && 8L + count * 4L <= n)
+    fun point(index: Long): Point = Point(
+        coord(at + 2L + index * 4L) * scale,
+        coord(at + 4L + index * 4L) * scale
+    )
+    val shape = path {
+        moveTo(point(0L))
+        for (i in 1L..<count)
+            lineTo(point(i))
+        if (close) closeContour()
+    }
+    shape
+        .use { outline ->
+            if (close && brush?.color != None) c.drawPath(outline, brush!!)
+            if (pen?.color != None) c.drawPath(outline, pen!!)
+            Unit
+        }
+    return count
+}
+
+/**
+ * Decodes a standard WMF with a single DIBSTRETCHBLT or GDI vector and text records.
+ * Draws text at the supplied baseline using the caller's font renderer.
+ * The caller owns the returned image.
+ *
+ * @throws GraphicsException For malformed records, missing extents or empty artwork.
+ */
+public fun decodeWmf(
+    data: Array<Byte>,
+    drawText: (Canvas, String, Point, Double, Color) -> Unit
+): Image {
+    requireEmf(isWmf(data))
+    val src = EmfBytes(data)
+    var width = 0.0
+    var height = 0.0
+    var pos = 18L
+    var records = 0L
+    var bitmap = -1L
+    while (pos < data.size) {
+        val n = src.word(pos) * 2L
+        records += 1L
+        requireEmf(records <= 65536L && n >= 6L && pos + n <= data.size)
+        val kind = src.short(pos + 4L)
+        requireEmf((kind == 0L) == (pos + n == data.size))
+        if (kind == 0x020cL) {
+            requireEmf(n >= 10L)
+            width = src.coord(pos + 8L)
+            height = src.coord(pos + 6L)
+        } else if (kind == 0x0b41L) {
+            requireEmf(bitmap < 0L && n >= 66L && src.word(pos + 6L) == 0x00cc0020L)
+            bitmap = pos
+        }
+        pos += n
+    }
+    if (bitmap >= 0L) {
+        val start = bitmap + 26L
+        requireEmf(src.word(start) == 40L)
+        return dib(src, start, 40L, start + 40L, src.word(bitmap) * 2L - 66L)
+    }
+    requireEmf(width > 0.0 && height > 0.0)
+    val scale = if (width > height) 1536.0 / width else 1536.0 / height
+    val w = (width * scale + 0.5).toInt()
+    val h = (height * scale + 0.5).toInt()
+    requireEmf(w > 0 && h > 0)
+    val count = src.short(10L)
+    requireEmf(count in 1L..1024L)
+    val objects = MutableArray<WmfObject?>(count) { _ -> None }
+    return RasterSurface(w, h)
+        .use { surface ->
+            surface
+                .draw { c ->
+                    c.clear(Color.White)
+                    var pos = 18L
+                    var font = WmfFont(12.0, 0L)
+                    var ink = Color.Black
+                    var pen: Paint? = Some(Paint(Color.Black, PaintingStyle.Stroke, 1.0))
+                    var brush: Paint? = Some(Paint(Color.White))
+                    var points = 0L
+                    var painted = false
+                    while (pos < data.size) {
+                        val n = src.word(pos) * 2L
+                        val kind = src.short(pos + 4L)
+                        val at = pos + 6L
+                        if (kind == 0x02fbL || kind == 0x02faL || kind == 0x02fcL || kind == 0x00f7L
+                        ) {
+                            var index = 0L
+                            while (index < count && objects[index]?.kind != None)
+                                index += 1L
+                            requireEmf(index < count)
+                            objects[index] = Some(src.create(kind, at, n, scale))
+                        } else if (kind == 0x012dL || kind == 0x01f0L) {
+                            requireEmf(n >= 8L)
+                            val index = src.short(at)
+                            if (index < count) {
+                                if (kind == 0x01f0L)
+                                    objects[index] = None
+                                else {
+                                    val obj = objects[index]
+                                    if (obj?.kind == Some(0x02fbL)) font = obj!!.font!!
+                                    if (obj?.kind == Some(0x02faL)) pen = obj!!.paint
+                                    if (obj?.kind == Some(0x02fcL)) brush = obj!!.paint
+                                }
+                            }
+                        } else if (kind == 0x0324L || kind == 0x0325L) {
+                            val closed = kind == 0x0324L
+                            points += src.polygon(c, at, n, scale, closed, brush, pen)
+                            requireEmf(points <= 1048576L)
+                            if (pen?.color != None || (closed && brush?.color != None))
+                                painted = true
+                        } else if (kind == 0x041bL) {
+                            requireEmf(n >= 14L)
+                            val x = src.coord(at + 6L) * scale
+                            val y = src.coord(at + 4L) * scale
+                            val box = Rect(
+                                x,
+                                y,
+                                src.coord(at + 2L) * scale - x,
+                                src.coord(at) * scale - y
+                            )
+                            if (box.width > 0.0 && box.height > 0.0) {
+                                if (brush?.color != None) c.drawRect(box, brush!!)
+                                if (pen?.color != None) c.drawRect(box, pen!!)
+                                if (brush?.color != None || pen?.color != None) painted = true
+                            }
+                        } else if (kind == 0x0209L) {
+                            requireEmf(n >= 10L)
+                            ink = src.color(at)
+                        } else if (kind == 0x0a32L) {
+                            requireEmf(n >= 14L)
+                            val length = src.short(at + 4L)
+                            val offset = at +
+                                8L +
+                                (if ((src.short(at + 6L) and 6L) == 0L) 0L else 8L)
+                            requireEmf(length <= 4096L && offset + length <= pos + n)
+                            val bytes = Array<Byte>(length) { i -> data[offset + i] }
+                            val text = if (font.charset == 2L) {
+                                val line = StringBuilder()
+                                for (b in bytes)
+                                    line.append(symbol(b.toInt() and 255))
+                                line.toString()
+                            } else if (font.charset == 134L)
+                                Charset.Gbk.decodeLossy(bytes)
+                            else
+                                Charset.Windows1252.decodeLossy(bytes)
+                            val size = font.height * scale
+                            requireEmf(size > 0.0 && size <= 1024.0)
+                            val point = Point(src.coord(at + 2L) * scale, src.coord(at) * scale)
+                            c.save()
+                            try {
+                                c.translate(point.x, point.y)
+                                c.rotate(font.angle)
+                                drawText(c, text, Point(0.0, 0.0), size, ink)
+                            } finally {
+                                c.restore()
+                            }
+                            painted = true
+                        }
+                        pos += n
+                    }
+                    requireEmf(painted)
+                }
+            surface.snapshot()
+        }
+}
