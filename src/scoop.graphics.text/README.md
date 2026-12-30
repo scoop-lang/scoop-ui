@@ -20,8 +20,8 @@ Android API 30 及以上通过 Skia 的 NDK 字体管理器查找系统字体，
 
 ```toml
 [dependencies]
-"scoop:scoop.graphics" = "0.1.7"
-"scoop:scoop.graphics.text" = "0.1.7"
+"scoop:scoop.graphics" = "0.2.0"
+"scoop:scoop.graphics.text" = "0.2.0"
 ```
 
 以下片段使用公开 API：

@@ -20,7 +20,7 @@ Android API 30 及以上的 ARM64 目标使用 Skia 的 CPU 绘制或 EGL 与 Op
 
 ```toml
 [dependencies]
-"scoop:scoop.graphics" = "0.1.9"
+"scoop:scoop.graphics" = "0.2.0"
 ```
 
 以下片段使用公开 API：

@@ -12,11 +12,11 @@ Android ARM64 的源码编辑、预览和富文本控件使用移动端输入、
 
 ```toml
 [dependencies]
-"scoop:scoop.markdown" = "0.1.0"
-"scoop:scoop.ui.markdown" = "0.1.1"
-"scoop:scoop.ui" = "0.1.1"
-"scoop:scoop.ui.component" = "0.1.1"
-"scoop:scoop.ui.style" = "0.1.1"
+"scoop:scoop.markdown" = "0.2.0"
+"scoop:scoop.ui.markdown" = "0.2.0"
+"scoop:scoop.ui" = "0.2.0"
+"scoop:scoop.ui.component" = "0.2.0"
+"scoop:scoop.ui.style" = "0.2.0"
 ```
 
 视图的必需模型放在前面，可选配置使用与内置组件相同的 receiver DSL。下面的代码放在组件的 `render()` 中；`view`、`parser`、`search`、`navigation` 和 `folding` 是在组件生命周期内保持稳定的模型：
@@ -77,7 +77,7 @@ View 关闭自己的原生输入、段落资源、订阅和图像 lease；它不
 
 ## 主题、状态和交互
 
-未指定样式的 View 从普通 `ThemeSource` 和 UI 偏好解析样式，支持明暗主题、文本缩放和对比度偏好。单独的源码／预览／富文本视图在未绑定主题时使用默认样式；组合控件和辅助工具沿用内置组件的主题上下文。应用应在实际 run／mount 入口绑定同一个稳定 ThemeSource。
+未指定样式的 View 从普通 `ThemeSource` 和 UI 偏好解析样式，支持明暗主题、文本缩放和对比度偏好。单独的源码／预览／富文本视图在未绑定主题时使用默认样式；组合控件和辅助工具沿用内置组件的主题上下文。应用应在运行和挂载入口用 `handle(Context(theme)) { application.run(host) }` 绑定同一个稳定的 `ThemeSource`。
 
 预览和富文本可在 `options { maximumContentWidth = Some(860.0) }` 中限制正文列宽。正文在较宽的视口内居中，滚动条与输入区域继续覆盖整个组件，左右留白也能滚动；None 使用全部可用宽度。padding 和折叠 gutter 仍保留，未折行的超宽块可以横向滚动。自绘 measurement 的 `contentBounds` 提供当次正文列的滚动内容坐标。
 
@@ -86,6 +86,8 @@ View 关闭自己的原生输入、段落资源、订阅和图像 lease；它不
 `enabled=false` 禁用组件输入和命令路由。组合编辑器的全局开关与各窗格的开关共同生效；`readOnly=true` 保留选择、复制与滚动并阻止用户修改。只读 View 不锁定调用方拥有的文档，应用仍可以进行程序修改。
 
 `onChanged` 在挂载期间对每个已发布文档差量通知一次，包括程序编辑和 Reset；选择、模式、纯布局更新和无变化编辑不产生该通知。组合编辑器不会因为两侧同时显示同一文稿而重复通知。
+
+`onChanged` 和 `onOpenLink` 会保留到后续事件中执行，允许的效应为 `!{Throw<Throwable>}`。需要使用其他绑定时，可在构造视图时读取并捕获所需值，或在回调体内用 `handle` 提供绑定。
 
 原生交互选项沿用内置文本组件的类型：
 

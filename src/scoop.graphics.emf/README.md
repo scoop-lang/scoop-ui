@@ -2,7 +2,7 @@
 
 `isEmf(bytes)` 检查 EMF 文件头。`decodeEmf` 解码单条 STRETCHDIBITS 记录中的 24 位和 32 位 BI_RGB 位图，也可以绘制简单 GDI 流程图。位图使用源像素，矢量图按边界框每单位两个像素绘制，返回值由调用方释放。
 
-在 Cone.toml 中添加 `"scoop:scoop.graphics.emf" = "0.1.0"`。应用传入绘制文字的函数，可复用已有的字体和文本布局。
+在 Cone.toml 中添加 `"scoop:scoop.graphics.emf" = "0.2.0"`。应用传入绘制文字的函数，可复用已有的字体和文本布局。
 
 ```scoop
 import scoop.graphics.*

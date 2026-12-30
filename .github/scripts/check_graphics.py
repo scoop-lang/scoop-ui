@@ -1,5 +1,6 @@
 """Exercise the checkout against its own Skia, even before its Cones are published."""
 
+import json
 import os
 import shlex
 import shutil
@@ -20,14 +21,18 @@ def main():
     sdk = temp / "drawing-sdk"
     shutil.copytree(root, sdk, dirs_exist_ok=True)
     native = sdk / "lib" / target
-    # Copy the same GTK include layout that the release recipe stages on Linux.
+    # Match the GTK and tray include directories used by the release recipes.
     if target.endswith("-linux-gnu"):
         flags = subprocess.check_output(
-            ["pkg-config", "--cflags-only-I", "gtk4", "libadwaita-1"], text=True
+            ["pkg-config", "--cflags-only-I", "gtk4", "libadwaita-1", "dbusmenu-glib-0.4"],
+            text=True,
         )
         for flag in shlex.split(flags):
             if flag.startswith("-I"):
-                shutil.copytree(flag[2:], native / "include/gtk", dirs_exist_ok=True)
+                headers = Path(flag[2:])
+                tray = (headers / "libdbusmenu-glib/menuitem.h").is_file()
+                destination = native / "include" / ("tray" if tray else "gtk")
+                shutil.copytree(headers, destination, dirs_exist_ok=True)
 
     subprocess.run(
         [
@@ -43,25 +48,45 @@ def main():
         check=True,
     )
     manifest = Path("Cone.toml")
-    original = manifest.read_bytes()
 
     def run(*args):
         subprocess.run([driver, *args, "--release", "--sysroot", sdk], check=True)
 
     android = target == "aarch64-linux-android"
-    names = ("graphics", "graphics.text", "input", "window", "surface", "ui", "ui.component")
-    if android:
-        members = tomllib.loads(original.decode())["workspace"]["members"]
-        names = tuple(Path(member).name.removeprefix("scoop.") for member in members)
+    members = tomllib.loads(manifest.read_text("utf-8"))["workspace"]["members"]
+    paths = [Path(member) for member in members]
+    sys.path.insert(0, str(Path(".base/scripts/registry").resolve()))
+    from prepare_ci import stage_printing
 
-    # Test the checked-out bindings against their pinned native SDK.
+    staging = temp / "printing"
+    stage_printing(target, staging, Path.cwd())
+    # A sparse checkout has a workspace manifest but only a subset of its members.
+    for source in (
+        Path(".base/src/scoop.printing"),
+        Path(".pdf/src/scoop.pdf.ui"),
+        Path(".pdf/src/scoop.pdf.writer"),
+    ):
+        shutil.copytree(source, staging / source.name)
+    paths.extend(staging.iterdir())
+    # Standalone projects resolve dependencies from their own manifests.
+    manifests = [manifest]
+    if android:
+        manifests.extend(
+            [
+                Path("examples/android/Cone.toml"),
+                Path("src/scoop.ui.component/examples/shadcn/android/Cone.toml"),
+            ]
+        )
+    elif target.endswith("-linux-gnu"):
+        manifests.append(Path("src/scoop.window/examples/chrome/Cone.toml"))
+    originals = {path: path.read_bytes() for path in manifests}
     try:
-        with manifest.open("a") as workspace:
-            workspace.write("\n[overrides]\n")
-            for name in names:
-                workspace.write(
-                    f'"scoop:scoop.{name}" = {{ path = "src/scoop.{name}" }}\n'
-                )
+        for path in manifests:
+            with path.open("a", encoding="utf-8") as workspace:
+                workspace.write("\n[overrides]\n")
+                for folder in paths:
+                    location = json.dumps(folder.resolve().as_posix())
+                    workspace.write(f'"scoop:{folder.name}" = {{ path = {location} }}\n')
         if android:
             run("check", "src/scoop.ui.markdown", "--target", target)
             for package in ("graphics", "input", "window", "printing.ui", "ui.terminal"):
@@ -77,15 +102,26 @@ def main():
                 )
             return
         run("check", "--workspace")
+        run("test", "src/scoop.icons.lucide")
+        run("test", "src/scoop.ui.terminal")
         run("test", "src/scoop.input")
         run("test", "src/scoop.window", "--test-cone", "clicks")
         if target.endswith("-linux-gnu"):
             run("test", "src/scoop.window/examples/chrome")
             subprocess.run(
                 [
-                    "dbus-run-session", "--", "xvfb-run", "-a", driver,
-                    "test", "src/scoop.window", "--filter", "LinuxInputSessionTest",
-                    "--release", "--sysroot", sdk,
+                    "dbus-run-session",
+                    "--",
+                    "xvfb-run",
+                    "-a",
+                    driver,
+                    "test",
+                    "src/scoop.window",
+                    "--filter",
+                    "LinuxInputSessionTest",
+                    "--release",
+                    "--sysroot",
+                    sdk,
                 ],
                 env=dict(os.environ, GDK_BACKEND="x11", SCOOP_WINDOW_BACKEND="x11"),
                 check=True,
@@ -175,7 +211,8 @@ def main():
         else:
             run("test", "src/scoop.printing.ui", "--test-cone", "preview")
     finally:
-        manifest.write_bytes(original)
+        for path, original in originals.items():
+            path.write_bytes(original)
 
 
 if __name__ == "__main__":

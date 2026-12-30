@@ -142,9 +142,9 @@ component、element 和 lazyElement 均为延迟工厂入口。变化输入使�
 
 业务 Store 是普通 class，可按会话、文档等组合子模型。固定字段由普通属性表达，初始化和业务方法集中在所属模型中；不为此建立字符串 key 字典、StateStore 基类、action/reducer 层或私有字段反射。多个组件委托同一 State，无须复制值、创建镜像状态或逐项 use。间接读取模型 getter 继续由当前 render 收集依赖。
 
-Store 的访问优先复用语言 Context。普通计算属性或辅助函数声明 `context(store: AppStore)`，组件初始化时通过它取得外部 State，之后直接访问保存的 delegate。完整示例及自有／共享状态的生命周期见[框架规范第 3 节](../specs/SCOOP-UI-SPEC.md#3-state变化通知与依赖)。
+Store 的访问优先复用语言 Context。普通计算属性或辅助函数声明 `using(store: Context<AppStore>)`，组件初始化时通过它取得外部 State，之后直接访问保存的 delegate。完整示例及自有／共享状态的生命周期见[框架规范第 3 节](../specs/SCOOP-UI-SPEC.md#3-state变化通知与依赖)。
 
-Context 绑定覆盖实际运行／挂载入口；整个 Application.run／runWithAsyncio 可以在应用 Store 的绑定中运行。仅在临时 scope 中生成 View 不会捕获 Context，函数引用和普通工厂也不会因此保存绑定。不同窗口的专用依赖由应用在实际入口显式安装或传递，不给每个节点保存通用 Context 快照。
+Context 绑定覆盖实际运行／挂载入口。整个 Application.run／runWithAsyncio 可以在应用 Store 的绑定中运行。接收回调的参数仅允许抛出异常时，应直接捕获 Store 或在回调中用 `handle(Context(store))` 提供它。仅在临时 scope 中生成 View 不会捕获 Context，函数引用和普通工厂也不会因此保存绑定。不同窗口的专用依赖由应用在实际入口显式安装或传递，不给每个节点保存通用 Context 快照。
 
 State 委托只在初始化时绑定一次，Context 后续重绑定不会使其换绑，也不会产生响应式失效。需要更换依赖时使用当前 Props 或新的挂载身份。首期保留 View 的三个基础形状，不增加 UiLocal、Provider 或挂载树环境继承；Context 提供依赖，State 提供通知，挂载树继续管理组件和资源。
 
@@ -304,7 +304,7 @@ class DownloadModel {
     val error: State<Option<Throwable>> = state<Option<Throwable>>(None)
 }
 
-context(model: DownloadModel)
+using(model: Context<DownloadModel>)
 fun startDownload(client: HttpClient, request: HttpRequest, destination: Path): Job =
     currentApplicationScope().launch {
         model.progress.value = None

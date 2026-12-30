@@ -17,8 +17,8 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.icons.lucide" = "0.1.1"
-"scoop:scoop.ui.component" = "0.1.1"
+"scoop:scoop.icons.lucide" = "0.2.0"
+"scoop:scoop.ui.component" = "0.2.0"
 ```
 
 以下片段使用公开 API：
