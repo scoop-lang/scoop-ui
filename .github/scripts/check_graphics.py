@@ -56,14 +56,14 @@ def main():
 
     staging = temp / "printing"
     stage_printing(target, staging, Path.cwd())
+    # A sparse checkout has a workspace manifest but only a subset of its members.
+    for source in (
+        Path(".base/src/scoop.printing"),
+        Path(".pdf/src/scoop.pdf.ui"),
+        Path(".pdf/src/scoop.pdf.writer"),
+    ):
+        shutil.copytree(source, staging / source.name)
     paths.extend(staging.iterdir())
-    paths.extend(
-        [
-            Path(".base/src/scoop.printing"),
-            Path(".pdf/src/scoop.pdf.ui"),
-            Path(".pdf/src/scoop.pdf.writer"),
-        ]
-    )
     # Standalone projects resolve dependencies from their own manifests.
     manifests = [manifest]
     if android:
