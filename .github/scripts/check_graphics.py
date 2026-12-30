@@ -21,14 +21,18 @@ def main():
     sdk = temp / "drawing-sdk"
     shutil.copytree(root, sdk, dirs_exist_ok=True)
     native = sdk / "lib" / target
-    # Copy the same GTK include layout that the release recipe stages on Linux.
+    # Match the GTK and tray include directories used by the release recipes.
     if target.endswith("-linux-gnu"):
         flags = subprocess.check_output(
-            ["pkg-config", "--cflags-only-I", "gtk4", "libadwaita-1"], text=True
+            ["pkg-config", "--cflags-only-I", "gtk4", "libadwaita-1", "dbusmenu-glib-0.4"],
+            text=True,
         )
         for flag in shlex.split(flags):
             if flag.startswith("-I"):
-                shutil.copytree(flag[2:], native / "include/gtk", dirs_exist_ok=True)
+                headers = Path(flag[2:])
+                tray = (headers / "libdbusmenu-glib/menuitem.h").is_file()
+                destination = native / "include" / ("tray" if tray else "gtk")
+                shutil.copytree(headers, destination, dirs_exist_ok=True)
 
     subprocess.run(
         [
