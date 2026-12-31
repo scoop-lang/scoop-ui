@@ -1,0 +1,230 @@
+package scoop.ui.component
+
+import scoop.text.trim
+import scoop.ui.*
+import scoop.window.accessibility.*
+
+/** Application-owned field with a stable server key and callbacks for validation and reset. */
+public class FormField public constructor(
+    /** Unique name used by the server and by formField. */
+    public val name: String,
+    /** Validate the current value. None indicates a valid field. */
+    public val validate: () -> String? !{Throw<Throwable>} = { None },
+    /** Restore the original field value. */
+    public val reset: () -> Unit !{Throw<Throwable>} = {},
+    /** Focus target for the first invalid field, if mounted. */
+    public val focus: FocusHandle? = None
+)
+
+/** A single validation issue associated with a registered field. */
+public struct FormError(
+    /** Registered field name. */
+    val name: String,
+    /** Message displayed to the user. */
+    val message: String
+)
+
+/** Coordinates local and server validation without taking ownership of field values. */
+public class FormState public constructor(
+    private val fields: Array<FormField>,
+    private val onSubmit: (FormState) -> Unit !{Throw<Throwable>} = { _ -> Unit }
+) {
+    private val local = state<Array<FormError>>([])
+    private val server = state<Array<FormError>>([])
+    private val pending = state(false)
+    private var submitting = false
+
+    init {
+        for (index in 0L..<fields.size) {
+            val name = fields[index].name
+            requireComponent(name.trim().byteLength > 0L, "empty form field name")
+            for (previous in 0L..<index)
+                requireComponent(fields[previous].name != name, "duplicate form field name")
+        }
+    }
+    /** Set this while waiting for an asynchronous submission to finish. */
+    public var busy: Boolean
+        get() = pending.value
+        set(value) {
+            pending.value = value
+        }
+
+    private fun requireField(name: String) {
+        for (item in fields)
+            if (item.name == name) return
+        throw IllegalArgumentException(Some(f"unknown form field ${name}"))
+    }
+    private fun excluding(errors: Array<FormError>, name: String): Array<FormError> {
+        val remaining = ArrayList<FormError>()
+        for (issue in errors)
+            if (issue.name != name) remaining.add(issue)
+        return remaining.toArray()
+    }
+    /** Returns the most relevant current error, with local validation taking precedence. */
+    public fun error(name: String): String? {
+        requireField(name)
+        for (issue in local.value)
+            if (issue.name == name) return Some(issue.message)
+        for (issue in server.value)
+            if (issue.name == name) return Some(issue.message)
+        return None
+    }
+    /** The active errors in field order, at most one per field. */
+    public val errors: Array<FormError>
+        get() {
+            val issues = ArrayList<FormError>()
+            for (item in fields)
+                when (error(item.name)) {
+                    case Some(val text) -> issues.add(FormError(item.name, text))
+                    case None -> Unit
+                }
+            return issues.toArray()
+        }
+
+    /** Clears only the edited field's local and server errors. */
+    public fun edited(name: String) {
+        requireField(name)
+        local.value = excluding(local.value, name)
+        server.value = excluding(server.value, name)
+    }
+    private fun focusFirstError() {
+        for (item in fields)
+            if (error(item.name) != None && (item.focus?.requestFocus() ?: false)) return
+    }
+
+    /** Replaces all server errors. Unedited fields retain these errors across submit attempts. */
+    public fun setErrors(issues: Array<FormError>, focusFirst: Boolean = true) {
+        for (issue in issues)
+            requireField(issue.name)
+        server.value = issues
+        if (focusFirst) focusFirstError()
+    }
+
+    /** Rechecks all fields and optionally focuses the first invalid target. */
+    public fun validate(focusFirst: Boolean = true): Boolean {
+        val issues = ArrayList<FormError>()
+        for (item in fields)
+            when (item.validate()) {
+                case Some(val text) -> issues.add(FormError(item.name, text))
+                case None -> Unit
+            }
+        local.value = issues.toArray()
+        if (local.value.size == 0L && server.value.size == 0L) return true
+        if (focusFirst) focusFirstError()
+        return false
+    }
+
+    /** Submits once after validation. Also suitable for an editor's Enter action. */
+    public fun submit(): Boolean {
+        if (busy || submitting) return false
+        submitting = true
+        try {
+            if (!validate()) return false
+            onSubmit(this)
+            return server.value.size == 0L && local.value.size == 0L
+        } finally {
+            submitting = false
+        }
+    }
+
+    /** Invokes field reset handlers in order and clears outstanding errors. */
+    public fun reset(): Boolean {
+        if (busy || submitting) return false
+        for (item in fields)
+            item.reset()
+        local.value = []
+        server.value = []
+        return true
+    }
+}
+
+/** Displays a form field with its local or server error, retaining FieldBuilder label support. */
+public fun formField(
+    model: FormState,
+    name: String,
+    control: View,
+    configure: FieldBuilder.() -> Unit = {}
+): View = field(control) {
+    this.configure()
+    when (model.error(name)) {
+        case Some(val message) -> {
+            this.invalid = true
+            this.error(message)
+        }
+
+        case None -> Unit
+    }
+}
+
+/** Form with optional standard submit/reset controls. Pass None for custom actions. */
+public fun form(
+    model: FormState,
+    content: View,
+    submitLabel: String? = Some("Submit"),
+    resetLabel: String? = Some("Reset"),
+    name: String = "",
+    key: ViewKey = ViewKey.Position
+): View = component(
+    FormData(model, content, submitLabel, resetLabel, name),
+    { current, mount -> FormView(current, mount) },
+    key
+)
+
+private class FormData(
+    val model: FormState,
+    val content: View,
+    val submit: String?,
+    val reset: String?,
+    val name: String
+)
+
+private class FormView(private val props: Props<FormData>, scope: ComponentScope) :
+    Component(scope) {
+    public override fun render(): View {
+        val value = props.value
+        val model = value.model
+        val body = column {
+            this.spacing = 12.0
+            this.add(value.content)
+            if (value.submit != None || value.reset != None)
+                this
+                    .row {
+                        this.spacing = 8.0
+                        when (value.submit) {
+                            case Some(val caption) ->
+                                this
+                                    .button(
+                                        caption,
+                                        {
+                                            model.submit();
+                                            Unit
+                                        }
+                                    ) { this.enabled = !model.busy }
+                            case None -> Unit
+                        }
+                        when (value.reset) {
+                            case Some(val caption) ->
+                                this
+                                    .button(
+                                        caption,
+                                        {
+                                            model.reset();
+                                            Unit
+                                        }
+                                    ) {
+                                        this.variant = ButtonVariant.Outline
+                                        this.enabled = !model.busy
+                                    }
+                            case None -> Unit
+                        }
+                    }
+        }
+        return semanticContent(
+            body, SemanticRole.Group,
+            SemanticProperties(
+                name = if (value.name.byteLength > 0L) Some(value.name) else None,
+                invalid = model.errors.size > 0L
+            ), mergeLabels = false
+        )
+    }
+}

@@ -1,0 +1,340 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.icons.lucide.check as selectedIcon
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.window.*
+import scoop.window.accessibility.*
+
+/** Options common to checkbox, card and tag groups. */
+public class MultiChoiceBuilder<T : Equals<T>> internal constructor() {
+    /** Keyboard and layout direction. Horizontal groups wrap at the available width. */
+    public var axis: FlexAxis = FlexAxis.Horizontal
+    /** Distance between neighboring items in logical units. */
+    public var spacing: Double = 8.0
+    /** Whether the group accepts input. Disabled items retain selection. */
+    public var enabled: Boolean = true
+    /** Require at least one selection in the current list. */
+    public var required: Boolean = false
+    /** Localized validation text for an empty required group. */
+    public var requiredMessage: String = "Choose at least one option."
+    /** Application validation error, with priority over the required message. */
+    public var error: String? = None
+    /** Optional heading, also used as the group name. */
+    public var label: String = ""
+    /** Called after the binding accepts a changed selection. */
+    public var onChange: (Array<T>) -> Unit !{Throw<Throwable>} = { _ -> Unit }
+    /** A removable tag calls this action before clearing its selection. Remove the item from the source and return true to accept. */
+    public var onRemove: ((T) -> Boolean !{Throw<Throwable>})? = None
+    /** Accessible name for the tag removal action. */
+    public var removeLabel: (String) -> String !{Throw<Throwable>} = { name -> f"Remove ${name}" }
+    /** Custom card or tag body, including the desired selection indicator. */
+    public var content: ((Choice<T>, Boolean) -> View !{Throw<Throwable>})? = None
+    /** Accessible name and relationships for the group. */
+    public var semantics: ComponentSemantics = ComponentSemantics()
+    /** Stable layout identity. */
+    public var key: ViewKey = ViewKey.Position
+}
+
+internal enum MultiChoiceKind {
+    Checkboxes, Buttons, Tags
+}
+
+internal class MultiChoiceInput<T : Equals<T>>(
+    val selected: Binding<Array<T>>,
+    val choices: Array<Choice<T>>,
+    val kind: MultiChoiceKind,
+    options: MultiChoiceBuilder<T>
+) {
+    val axis = options.axis
+    val spacing = options.spacing
+    val enabled = options.enabled
+    val required = options.required
+    val requiredMessage = options.requiredMessage
+    val error = options.error
+    val label = options.label
+    val onChange = options.onChange
+    val onRemove = options.onRemove
+    val removeLabel = options.removeLabel
+    val content = options.content
+    val semantics = options.semantics
+    val selection = ToggleGroupSelection.Multiple(selected)
+    init {
+        validateChoices(choices)
+        nonnegative(spacing, "invalid choice spacing")
+        requireComponent(
+            kind == MultiChoiceKind.Tags || !panelPresent(onRemove),
+            "only tags support removal"
+        )
+        requireComponent(
+            kind != MultiChoiceKind.Checkboxes || !panelPresent(content),
+            "use checkboxButtonGroup for custom option content"
+        )
+    }
+
+    fun issue(): String? {
+        if (!enabled) return None
+        if (!required || error != None) return error
+        for (choice in choices)
+            if (choiceSelected(selection, choice.value)) return None
+        return Some(requiredMessage)
+    }
+
+    fun set(choice: Choice<T>, checked: Boolean) {
+        if (!enabled || !choice.enabled || choiceSelected(selection, choice.value) == checked)
+            return
+        setChoice(selection, choice.value, checked)
+        if (choiceSelected(selection, choice.value) == checked) onChange(selected.value)
+    }
+
+    fun remove(index: Long): Boolean {
+        if (!enabled || index < 0L || index >= choices.size) return false
+        val item = choices[index]
+        val action = onRemove ?: return false
+        if (!item.enabled || !action(item.value)) return false
+        set(item, false)
+        return true
+    }
+}
+
+/** Checkboxes driven by a single typed array binding, preserving unknown values on edits. */
+public fun <T : Equals<T>> checkboxGroup(
+    selected: Binding<Array<T>>,
+    choices: Array<Choice<T>>,
+    configure: MultiChoiceBuilder<T>.() -> Unit = {}
+): View = multiChoice(selected, choices, MultiChoiceKind.Checkboxes, configure)
+
+/** Multi-select button cards with a check indicator or a caller-provided body. */
+public fun <T : Equals<T>> checkboxButtonGroup(
+    selected: Binding<Array<T>>,
+    choices: Array<Choice<T>>,
+    configure: MultiChoiceBuilder<T>.() -> Unit = {}
+): View = multiChoice(selected, choices, MultiChoiceKind.Buttons, configure)
+
+/** Selectable tags. The optional onRemove callback enables a close action and Delete/Backspace. */
+public fun <T : Equals<T>> tagGroup(
+    selected: Binding<Array<T>>,
+    choices: Array<Choice<T>>,
+    configure: MultiChoiceBuilder<T>.() -> Unit = {}
+): View = multiChoice(selected, choices, MultiChoiceKind.Tags, configure)
+
+private fun <T : Equals<T>> multiChoice(
+    selected: Binding<Array<T>>,
+    choices: Array<Choice<T>>,
+    kind: MultiChoiceKind,
+    configure: MultiChoiceBuilder<T>.() -> Unit
+): View {
+    val options = MultiChoiceBuilder<T>()
+    if (kind == MultiChoiceKind.Checkboxes) options.axis = FlexAxis.Vertical
+    options.configure()
+    return component(
+        MultiChoiceInput(selected, choices, kind, options),
+        { current, mount -> MultiChoice(current, mount) }, options.key
+    )
+}
+
+private class MultiChoice<T : Equals<T>>(
+    private val props: Props<MultiChoiceInput<T>>,
+    scope: ComponentScope
+) : Component(scope) {
+    private val handles = ChoiceHandles()
+    private var focus: Array<FocusHandle> = []
+
+    private fun remove(index: Long) {
+        val input = props.value
+        val handles = focus
+        if (!input.remove(index) || !scope.isMounted) return
+        // The current turn still has the old focus targets. Prefer the next surviving key.
+        for (next in index + 1L..<handles.size)
+            if (input.choices[next].enabled && handles[next].requestFocus(FocusOrigin.Keyboard))
+                return
+        var previous = index
+        while (previous > 0L) {
+            previous -= 1L
+            if (input.choices[previous].enabled &&
+                handles[previous].requestFocus(FocusOrigin.Keyboard)
+            )
+                return
+        }
+    }
+
+    private fun entry(index: Long, invalid: Boolean): View {
+        val input = props.value
+        val item = input.choices[index]
+        val active = input.enabled && item.enabled
+        val handle = focus[index]
+        val value = binding<Boolean>(
+            { choiceSelected(input.selection, item.value) },
+            { checked -> input.set(item, checked) }
+        )
+        if (input.kind == MultiChoiceKind.Checkboxes) {
+            val target = FieldTarget()
+            return row {
+                this.key = item.key
+                this.alignment = CrossAlignment.Center
+                this
+                    .checkbox(value) {
+                        this.enabled = active
+                        this.invalid = invalid
+                        this.labelTarget = Some(target)
+                        this.focus = FocusOptions(Some(handle))
+                        this.semantics = ComponentSemantics(name = Some(item.label))
+                    }
+                this.fieldLabel(item.label, target)
+            }
+        }
+        val selected = value.value
+        val owner = this
+        val tag = input.kind == MultiChoiceKind.Tags
+        val body = when (input.content) {
+            case Some(val custom) -> custom(item, selected)
+            case None ->
+                row {
+                    this.alignment = CrossAlignment.Center
+                    this.spacing = 6.0
+                    if (selected) this.icon(selectedIcon) { this.size = 14.0 }
+                    this.label(item.label)
+                }
+        }
+        return row {
+            this.key = item.key
+            this.alignment = CrossAlignment.Center
+            this
+                .toggle(body, value) {
+                    this.enabled = active
+                    this.invalid = invalid
+                    this.variant = ToggleVariant.Outline
+                    this.size = if (tag) ToggleSize.Sm else ToggleSize.Lg
+                    this.focus = FocusOptions(Some(handle))
+                    this.semantics = ComponentSemantics(name = Some(item.label))
+                }
+            if (tag && panelPresent(input.onRemove))
+                this
+                    .add(
+                        closeButton({ owner.remove(index) }) {
+                            this.enabled = active
+                            this.size = ButtonSize.IconXs
+                            this.focus = FocusOptions(tabStop = false)
+                            this.semantics = ComponentSemantics(
+                                name = Some(input.removeLabel(item.label))
+                            )
+                        }
+                    )
+        }
+    }
+
+    public override fun render(): View {
+        val input = props.value
+        val count = input.choices.size
+        val keys = Array<ViewKey>(count) { index -> input.choices[index].key }
+        focus = handles.resolve(keys, Array<FocusOptions>(count) { _ -> FocusOptions() })
+        val issue = input.issue()
+        val items = Array<View>(count) { index -> entry(index, issue != None) }
+        val body = wrap {
+            this.axis = input.axis
+            this.spacing = input.spacing
+            this.lineSpacing = input.spacing
+            this.alignment = CrossAlignment.Center
+            for (item in items)
+                this.add(item)
+        }
+        val route = MultiChoiceRoute(
+            focus,
+            input.axis,
+            input.kind != MultiChoiceKind.Checkboxes,
+            input.enabled && panelPresent(input.onRemove),
+            { index -> remove(index) }
+        )
+        val controls = element(route, { current, mount -> MultiChoiceKeys(current, mount) }, [body])
+        val content = column {
+            this.spacing = 6.0
+            if (input.label.byteLength > 0L) this.fieldTitle(input.label)
+            this.add(panelSlot(controls, 1L))
+            when (issue) {
+                case Some(val error) -> this.fieldError(error)
+                case None -> Unit
+            }
+        }
+        val semantics = input
+            .semantics
+            .copy {
+                if (this.name == None && input.label.byteLength > 0L) this.name = Some(input.label)
+            }
+        return semanticContent(
+            content, SemanticRole.Group,
+            semantics
+                .properties(
+                    enabled = input.enabled,
+                    invalid = issue != None,
+                    required = input.required,
+                    error = issue
+                ),
+            relations = semantics.relations, mergeLabels = false, reference = semantics.reference
+        )
+    }
+}
+
+private class MultiChoiceRoute(
+    val handles: Array<FocusHandle>,
+    axis: FlexAxis,
+    roving: Boolean,
+    val removable: Boolean,
+    val remove: (Long) -> Unit !{Throw<Throwable>}
+) {
+    val navigation = NavigationOptions(
+        Array<NavigationItem>(handles.size) { index -> NavigationItem(handles[index]) },
+        if (axis == FlexAxis.Horizontal) NavigationLayout.Horizontal else NavigationLayout.Vertical,
+        loop = true, roving = roving
+    )
+}
+
+private class MultiChoiceKeys(private val props: Props<MultiChoiceRoute>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private var navigation: KeyNavigation? = None
+    public override fun onMount() {
+        navigation = Some(scope.keyNavigation(props.value.navigation))
+        scope.input.captureHandler = { context, event ->
+            if (props.value.removable && !context.defaultPrevented) {
+                when (event) {
+                    case Keyboard(val key) -> {
+                        if (menuKeyAllowed(key, false) &&
+                            !key.modifiers.shift &&
+                            (
+                                key.logicalKey ==
+                                    LogicalKey.Named(NamedKey.Delete) ||
+                                    key.logicalKey ==
+                                    LogicalKey.Named(NamedKey.Backspace)
+                            )
+                        ) {
+                            val route = props.value
+                            for (index in 0L..<route.handles.size)
+                                if (route.handles[index].hasFocus) {
+                                    context.consume()
+                                    route.remove(index)
+                                    break
+                                }
+                        }
+                    }
+
+                    else -> Unit
+                }
+            }
+        }
+    }
+    public override fun update(): UiInvalidation {
+        navigation!!.options = props.value.navigation
+        return UiInvalidation.Scene
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        context.children()
+    }
+}
