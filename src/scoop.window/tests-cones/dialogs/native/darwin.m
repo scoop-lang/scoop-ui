@@ -4,6 +4,8 @@
 int32_t scoop_test_file_dialog(NSWindow *owner, int32_t action, int32_t kind) {
   if (action == 4)
     return 0;
+  if (action == 5)
+    return owner.ignoresMouseEvents;
   if (action == 3)
     return owner.canBecomeKeyWindow;
   int count = 0;
@@ -26,8 +28,10 @@ int32_t scoop_test_file_dialog(NSWindow *owner, int32_t action, int32_t kind) {
       [panel cancel:nil];
       return 1;
     }
-    if (action == 2)
-      return owner ? panel.sheetParent == owner : NSApp.modalWindow == panel;
+    if (action == 2) {
+      // An attached sheet must leave its disabled owner in the mouse hit test.
+      return owner ? !owner.ignoresMouseEvents : NSApp.modalWindow == panel;
+    }
   }
   return count;
 }

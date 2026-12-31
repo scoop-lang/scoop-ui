@@ -65,12 +65,13 @@ void scoop_window_input_blocked(void *pointer, int32_t blocked) {
     return;
   owner.inputBlocked = blocked != 0;
   if (blocked) {
+    // sendEvent: blocks input. Making the window ignore mouse events would
+    // send clicks on the disabled owner to the application behind it.
     owner.savedIgnoreMouse = owner.window.ignoresMouseEvents;
     [owner.view cancelPointer:SWPointerModal];
     [owner.view resetInput];
     if (owner.view.imeAllowed)
       [owner.view.inputContext deactivate];
-    owner.window.ignoresMouseEvents = YES;
   } else {
     owner.window.ignoresMouseEvents = owner.savedIgnoreMouse;
     if (owner.window.keyWindow && owner.view.imeAllowed)
