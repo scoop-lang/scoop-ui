@@ -68,6 +68,31 @@ EM_JS(int, buffer_matches, (int width, int height), {
   return !!w.webgl && !w.glLost && !w.webgl.isContextLost() &&
     w.webgl.drawingBufferWidth === width && w.webgl.drawingBufferHeight === height;
 });
+// Skia owns the allocation and all subsequent immutable snapshots. Do not
+// change its sampler state or leave a pixel unpack buffer bound during upload.
+EM_JS(int, upload_element, (int id, int texture, int width, int height), {
+  const w = Module["scoopWindow"];
+  const gl = w.webgl, source = w.elementImage?.(id, width, height);
+  if (!source || !gl || w.glLost || gl.isContextLost()) return 0;
+  const previous = gl.getParameter(gl.TEXTURE_BINDING_2D);
+  const buffer = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
+  const settings = [gl.UNPACK_ROW_LENGTH, gl.UNPACK_SKIP_PIXELS, gl.UNPACK_SKIP_ROWS,
+                    gl.UNPACK_FLIP_Y_WEBGL, gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL];
+  const saved = settings.map(key => gl.getParameter(key));
+  try {
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+    settings.forEach((key, i) => gl.pixelStorei(key, +(i === 4)));
+    gl.bindTexture(gl.TEXTURE_2D, GL.textures[texture]);
+    gl.texElementSubImage2D(gl.TEXTURE_2D, 0, 0, 0, source);
+    return gl.getError() === gl.NO_ERROR;
+  } catch (_) {
+    return 0;
+  } finally {
+    gl.bindTexture(gl.TEXTURE_2D, previous);
+    settings.forEach((key, i) => gl.pixelStorei(key, saved[i]));
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, buffer);
+  }
+});
 // clang-format on
 
 namespace {
@@ -105,6 +130,43 @@ struct WebTarget final : SGTarget {
 } // namespace
 
 extern "C" {
+SGImage *scoop_graphics_webgpu_element(SGCanvas *, int, int, int);
+
+int32_t scoop_graphics_web_rectangular(SGGeometry *geometry) {
+  return geometry->rectangle && geometry->matrix.rectStaysRect() &&
+         (!geometry->clips || geometry->clips->rectangular);
+}
+
+SGImage *scoop_graphics_web_element(SGCanvas *canvas, int id, int width,
+                                    int height) {
+  try {
+    if (width <= 0 || height <= 0 || !canvas->context)
+      return nullptr;
+    auto *context = canvas->context.ganesh.get();
+    if (!context)
+      return scoop_graphics_webgpu_element(canvas, id, width, height);
+    if (context->abandoned())
+      return nullptr;
+    auto surface = SkSurfaces::RenderTarget(context, skgpu::Budgeted::kYes,
+                                            sg_info(width, height), 0,
+                                            kTopLeft_GrSurfaceOrigin, nullptr);
+    if (!surface)
+      return nullptr;
+    auto texture = SkSurfaces::GetBackendTexture(
+        surface.get(), SkSurface::BackendHandleAccess::kDiscardWrite);
+    GrGLTextureInfo info;
+    if (!GrBackendTextures::GetGLTextureInfo(texture, &info) ||
+        info.fTarget != GL_TEXTURE_2D ||
+        !upload_element(id, info.fID, width, height))
+      return nullptr;
+    auto image = surface->makeImageSnapshot();
+    return image ? new SGImage(std::move(image), canvas->context, canvas->gl)
+                 : nullptr;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
 int32_t scoop_graphics_webgl_register() { return register_canvas(); }
 
 WebContext *scoop_graphics_webgl_context(int handle) {

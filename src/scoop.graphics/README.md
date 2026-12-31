@@ -78,6 +78,8 @@ macOS／iOS 使用 Metal，Windows 使用 D3D12，Linux GNU（x86-64、ARM64）�
 
 ## 浏览器 GPU
 
+Wasm GC 的 `scoop.graphics.native` 提供 `Canvas.webElementImage(id, width, height)`。它把窗口当前登记的 HTML 快照导入本设备，返回调用方持有的不可变 `Image`。像素大小来自浏览器。Raster、无快照或不兼容时返回 `None`。替换、卸载和丢失设备时关闭旧图像，绘制前用 `Canvas.isCompatible` 检查。
+
 WebGL 2 使用 Ganesh。启用 WebGPU 的 Wasm 应用可以通过 `scoop.graphics.native.webgpu.WebGPUContext.create()` 配置当前画布。每个实例有独立的设备和图像缓存。目标的 `draw` 借用清空后的离屏画布，`present` 在尺寸仍然匹配时异步提交。关闭目标后再关闭上下文。WebGPU 目标不提供同步像素读回或原生句柄。
 
 使用 SurfaceHost 的应用直接选择 [WebGPU 渲染器](https://github.com/scoop-lang/scoop-ui/blob/main/src/scoop.surface/README.md)，无需自行创建设备。

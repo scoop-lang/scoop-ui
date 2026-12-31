@@ -16,7 +16,7 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
   const listen = (node, name, fn, capture=false) =>
     node.addEventListener(name, fn, {signal: abort.signal, capture});
   w.inside = node => !!node && (node === canvas || node === w.editor ||
-    w.semantics?.contains(node) || w.menu?.contains(node));
+    w.semantics?.contains(node) || w.menu?.contains(node) || !!w.elements?.owns(node));
   const attrs = ["tabindex", "aria-label"].map(k => [k, canvas.getAttribute(k)]);
   const oldTouch = canvas.style.touchAction, oldCursor = canvas.style.cursor;
   let raf, timer, ratio, disposed = false, pending = false;
@@ -104,6 +104,7 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
     cancelAnimationFrame(raf);
     observerSize.disconnect();
     ratio?.removeEventListener("change", watchScale);
+    w.elements?.close();
     w.editor?.remove();
     w.semantics?.remove();
     w.live?.remove();
@@ -201,6 +202,9 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
   listen(canvas,"focus",w.focusChange);
   listen(canvas,"blur",e => { if (!w.inside(e.relatedTarget)) w.focusChange(); });
   const pointer = (kind,e) => {
+    // Drawable children keep trusted pointer and editing events. Transparent
+    // input shields, and captured sequences started on the canvas, stay here.
+    if (!active.has(e.pointerId) && w.elements?.route(kind, e)) return;
     const r = w.rect(), x = e.clientX-r.left, y = e.clientY-r.top;
     const source = e.pointerType==="touch" ? 1 : e.pointerType==="pen" ? 2 : 0;
     const id = e.pointerId;
@@ -212,7 +216,7 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
     }
     if (kind === 10) {
       e.preventDefault();
-      if (!w.inside(document.activeElement)) canvas.focus({preventScroll:true});
+      if (w.elements?.owns(document.activeElement) || !w.inside(document.activeElement)) canvas.focus({preventScroll:true});
       if (down) cancel(id,false);
       const time = e.timeStamp;
       const consecutive = !source && lastClick && lastClick.button === e.button &&
@@ -243,12 +247,13 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
     if (e.cancelable && !e.ctrlKey && !e.metaKey && !w.busy && w.deliver) pointer(16,e);
   });
   w.key = e => {
+    if (w.elements?.owns(e.target) && e.key !== "Escape") return;
     if (e.isComposing || w.input?.composing) return;
     if (w.dragging && e.type === "keydown" && e.key === "Escape") {
       e.preventDefault(); send(17); return;
     }
     if (w.menu && e.key==="Escape") { e.preventDefault(); send(30,[0]); return; }
-    if (e.type==="keydown" && w.editor) {
+    if (e.type==="keydown" && w.editor && !w.elements?.owns(e.target)) {
       if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End",
            "Backspace","Delete","Enter"].includes(e.key) ||
           ((e.ctrlKey || e.metaKey) && ["a","z","y"].includes(e.key.toLowerCase())))
@@ -257,6 +262,7 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
     send(e.type === "keydown" ? 20 : 21,[flags(e),e.location,+e.repeat],[e.key,e.code],e);
   };
   listen(canvas,"keydown",w.key);
+  w.routePointer = pointer;
   listen(canvas,"keyup",w.key);
   w.ready=true;
   queueMicrotask(() => send(0));
@@ -299,6 +305,12 @@ EM_JS(double, window_field, (int key), {
   }
 });
 double scoop_window_web_field(int key) { return window_field(key); }
+
+EM_JS(void, element_accepted, (), {
+  const reply = Module["scoopWindow"].keyEvent;
+  if (reply) reply.accepted = true;
+});
+void scoop_window_web_element_accepted(void) { element_accepted(); }
 
 EM_JS(int, window_string, (int key, uint8_t *dst), {
   const bytes = new TextEncoder().encode(Module["scoopWindow"].strings[key] || "");

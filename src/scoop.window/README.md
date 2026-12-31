@@ -4,6 +4,8 @@
 
 Android API 30 及以上支持 ARM64。把 [ScoopView](native/android/java/ScoopView.java) 及同目录配套 Java 源码纳入应用，使用 [JNI 桥](../scoop.ui.component/examples/shadcn/android/native/bridge.c) 传递窗口事件。主线程上的 `AndroidApplication` 连接一个逻辑窗口，分开处理 Activity、Surface 与焦点变化。触摸、手写笔、鼠标、输入法、纯文本剪贴板与无障碍使用 Android 系统接口。见 [Android Gallery](../scoop.ui.component/examples/shadcn/android/README.md)。
 
+Wasm GC 的 `Window.observeWebElement` 按窗口与挂载句柄投递画布子树消息。关闭订阅后，旧消息失效。原生 HTML 输入保留焦点、组合输入和剪贴板处理。遮挡区域仍走原有画布输入路径。
+
 Web 目标用 `mountWindow(title, handler)` 绑定当前实例的画布。每个实例一个场景，初始化后由浏览器投递输入、截止时间和重绘。页面通过挂载结果的 close() 和 done 管理关闭。桌面多窗口和系统菜单只在相应平台提供。
 
 从 0.1.5 起，Web 窗口通过 `Window.observeWebGLContext` 通知 WebGL 2 上下文丢失与恢复。使用 Surface 时由渲染器管理这项订阅。WebGPU 的设备丢失通过应用的 `done` 报告。

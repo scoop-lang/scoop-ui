@@ -54,6 +54,21 @@ EM_JS(WGPUTexture, current_texture, (WGPUDevice device, int width, int height), 
       w.canvas.height !== height) return 0;
   return WebGPU.importJsTexture(w.gpuContext.getCurrentTexture(), device);
 });
+EM_JS(WGPUTexture, element_texture, (WGPUDevice device, int id, int width, int height), {
+  const w = Module["scoopWindow"], gpu = w.gpuDevice;
+  const source = w.elementImage?.(id, width, height);
+  if (!gpu || w.gpuError || !source) return 0;
+  try {
+    const size = {width, height};
+    const texture = gpu.createTexture({size, format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+             GPUTextureUsage.RENDER_ATTACHMENT});
+    gpu.queue.drawElementImageToTexture({source}, {texture, size, premultipliedAlpha:true});
+    return WebGPU.importJsTexture(texture, device);
+  } catch (_) {
+    return 0;
+  }
+});
 // No Scoop callbacks are needed to retire the SDK's GPU state. Chain any
 // older context on this same instance before the loader destroys the device.
 EM_JS(void, defer_retirement, (void *context, uintptr_t callback), {
@@ -201,6 +216,25 @@ struct Target final : SGTarget {
 } // namespace
 
 extern "C" {
+SGImage *scoop_graphics_webgpu_element(SGCanvas *canvas, int id, int width,
+                                       int height) {
+  auto device = canvas->context.graphite;
+  if (!device || !device->active)
+    return nullptr;
+  auto texture = wgpu::Texture::Acquire(
+      element_texture(device->device.Get(), id, width, height));
+  if (!texture)
+    return nullptr;
+  auto backend = gr::BackendTextures::MakeDawn(texture.Get());
+  // Skia retains the texture even after the Scoop owner releases its Image.
+  auto image = SkImages::WrapTexture(
+      device->recorder.get(), backend, kPremul_SkAlphaType,
+      SkColorSpace::MakeSRGB(), skgpu::Origin::kTopLeft,
+      [](void *value) { delete static_cast<wgpu::Texture *>(value); },
+      new wgpu::Texture(std::move(texture)));
+  return image ? new SGImage(std::move(image), canvas->context) : nullptr;
+}
+
 SGObject *scoop_graphics_webgpu_context() {
   try {
     auto owner = std::make_unique<Device>();
@@ -233,6 +267,9 @@ int32_t scoop_graphics_webgpu_present(SGTarget *target) {
 // The default sysroot has no Dawn dependency. A strict request fails before
 // main because this build does not announce WebGPU support to the loader.
 extern "C" {
+SGImage *scoop_graphics_webgpu_element(SGCanvas *, int, int, int) {
+  return nullptr;
+}
 SGObject *scoop_graphics_webgpu_context() { return nullptr; }
 SGTarget *scoop_graphics_webgpu_target(SGObject *, int, int) { return nullptr; }
 int32_t scoop_graphics_webgpu_present(SGTarget *) { return 0; }
