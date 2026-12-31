@@ -19,6 +19,7 @@ out="$(mktemp -d)"
 scoop build . --target wasm32-unknown-wasmgc --release \
   --web-resource fonts/Gallery-DejaVuSans.ttf \
   --web-resource fonts/Gallery-NotoSansCJKsc-Regular.otf \
+  --web-resource fonts/Gallery-Noto-COLRv1.ttf \
   -o "$out/gallery.web"
 cp index.html "$out/"
 mkdir "$out/licenses"
@@ -38,9 +39,10 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory "$out"
 
 ## 字体
 
-浏览器启动时加载两份未经裁剪的上游字体，未压缩合计约 17.2 MB。DejaVu Sans 负责西文等字符，Noto Sans CJK SC 使用简体中文默认字形，保留完整的中日韩字符覆盖。更新 Noto 时选用上游 [Language-specific OTFs](https://github.com/notofonts/noto-cjk/blob/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/README.md#language-specific-otfs)，以便输入“𠮷”等扩展汉字和韩文。`scoop.graphics.text` 0.1.6 起支持同一 `sans-serif` 别名下的字形回退。两份字体都未收录的字符仍可能缺字，支持的 emoji 为单色。
+浏览器启动时加载三份未经裁剪的上游字体，未压缩合计约 22.2 MB。DejaVu Sans 负责西文等字符，Noto Sans CJK SC 使用简体中文默认字形，保留完整的中日韩字符覆盖。更新 Noto 时选用上游 [Language-specific OTFs](https://github.com/notofonts/noto-cjk/blob/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/README.md#language-specific-otfs)，以便输入“𠮷”等扩展汉字和韩文。`scoop.graphics.text` 0.1.6 起支持同一 `sans-serif` 别名下的字形回退。表情选择器和回应按钮优先使用 `emoji` 字体族，避免表情字体改变正文空格和数字的宽度。
 
 - [DejaVu Sans](https://raw.githubusercontent.com/matplotlib/matplotlib/3455bfaeaf50e26c1dc6a1fa2c62017352f222a5/lib/matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf) 由 Bitstream、Tavmjong Bah 和 DejaVu 贡献者提供。见 [许可及版权声明](fonts/DejaVu-LICENSE.txt)。
 - [Noto Sans CJK SC Regular](https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf) © 2014–2021 Adobe，使用 [SIL OFL 1.1](fonts/Noto-LICENSE.txt)。
+- [Noto COLRv1](https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.051/fonts/Noto-COLRv1.ttf) 来自 [Noto Emoji v2.051](https://github.com/googlefonts/noto-emoji/tree/v2.051/fonts)，使用 [SIL OFL 1.1](fonts/Emoji-LICENSE.txt)。
 
-如需还原字体，下载上述文件，在文件名前加 `Gallery-` 并放入 `fonts/`。在该目录运行 `shasum -a 256 -c SHA256SUMS` 可核对原始文件。分发页面时保留这两份许可及所用图形依赖的许可。
+如需还原字体，下载上述文件，在文件名前加 `Gallery-` 并放入 `fonts/`。在该目录运行 `shasum -a 256 -c SHA256SUMS` 可核对原始文件。分发页面时保留三份字体许可及所用图形依赖的许可。
