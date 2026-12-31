@@ -153,6 +153,7 @@ EM_JS(void, web_publish, (int64_t focus), {
     w.focused = focus;
     w.syncLabel?.();
     if (selected && w.inside(document.activeElement) && document.activeElement !== w.editor &&
+        !w.elements?.owns(document.activeElement) &&
         selected !== document.activeElement && selected.tabIndex >= 0)
         selected.focus({preventScroll:true});
 });

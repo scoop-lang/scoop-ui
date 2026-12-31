@@ -1,0 +1,123 @@
+package scoop.surface
+
+import scoop.graphics.*
+import scoop.graphics.native.*
+import scoop.window.*
+
+/** Independent, window-logical copy of one accepted input region. */
+public struct WebInputRegion(
+    /** Owner of this input region. */
+    val area: InputArea,
+    /** Back-to-front position among all input placements. */
+    val order: Long,
+    /** Local (0, 0) in the window. */
+    val origin: Point,
+    /** Local (1, 0) in the window. */
+    val unitX: Point,
+    /** Local (0, 1) in the window. */
+    val unitY: Point,
+    /** Axis-aligned visible bounds including the window viewport. */
+    val bounds: Rect,
+    /** Covered logical bands for complex shapes. None means an exact rectangle. */
+    val bands: Array<Rect>?
+)
+
+/**
+ * Subscribes to successful input scene replacements. The callback runs even
+ * when this area is omitted, so retained views can withdraw browser geometry.
+ * Close the subscription on unmount.
+ */
+public fun InputArea.observeWebScene(callback: () -> Unit !{Throw<Throwable>}): Closeable {
+    checkOpen()
+    val observer = WebSceneObserver(this, callback)
+    val observers = owner.sceneObservers ?: ArrayList<SceneObserver>()
+    observers.add(observer)
+    owner.sceneObservers = Some(observers)
+    return observer
+}
+
+private class WebSceneObserver(
+    private val area: InputArea,
+    private val callback: () -> Unit !{Throw<Throwable>}
+) : SceneObserver, Closeable {
+    private var closed = false
+    public override fun accepted() {
+        if (!closed && !area.isClosed) callback()
+    }
+    public override fun close() {
+        area.owner.checkThread()
+        closed = true
+        val observers = area.owner.sceneObservers ?: return
+        for (index in 0L..<observers.size)
+            if (observers[index] === this) {
+                observers.removeAt(index)
+                if (observers.size == 0L) area.owner.sceneObservers = None
+                return
+            }
+    }
+}
+
+/**
+ * Copies the current area's visible region and the overlapping hit targets
+ * above it. The input router remains authoritative at subpixel edges. An
+ * empty array means the area is absent, clipped or outside the input domain.
+ */
+public fun InputArea.webInputRegions(scale: Double): Array<WebInputRegion> {
+    owner.checkThread()
+    if (closed || ignoreSelf || owner.path(scope).size == 0L) return []
+    val scene = owner.scene
+    val index = scene.indexOf(this) ?: return []
+    val visible = scene.placements[index].geometry.visibleBounds ?: return []
+    val result = ArrayList<WebInputRegion>()
+    for (i in index..<scene.placements.size) {
+        val placement = scene.placements[i]
+        val target = placement.area
+        if (target.closed || target.ignoreSelf) continue
+        val geometry = placement.geometry
+        val rect = geometry.visibleBounds ?: continue
+        if (rect.x >=
+            visible.x +
+            visible.width ||
+            rect.y >=
+            visible.y +
+            visible.height ||
+            rect.x +
+            rect.width <=
+            visible.x ||
+            rect.y +
+            rect.height <=
+            visible.y ||
+            owner.path(target.scope).size ==
+            0L
+        )
+            continue
+        result
+            .add(
+                WebInputRegion(
+                    target, i, geometry.toWindow(Point(0.0, 0.0)),
+                    geometry.toWindow(Point(1.0, 0.0)), geometry.toWindow(Point(0.0, 1.0)), rect,
+                    if (geometry.hasRectangularCoverage())
+                        None
+                    else
+                        Some(geometry.rasterizeRegion(scale))
+                )
+            )
+    }
+    return result.toArray()
+}
+
+/** Validates a trusted DOM press and runs the active input boundary's dismissal hook once. */
+public fun InputArea.acceptWebPress(state: PointerState, button: Int): Boolean {
+    owner.checkThread()
+    val position = state.logicalPosition
+    val point = Point(position.x, position.y)
+    if (closed || !hitTest(point)) return false
+    val value = when (button) {
+        0 -> MouseButton.Left
+        1 -> MouseButton.Middle
+        2 -> MouseButton.Right
+        else -> MouseButton.Other(button.toUInt())
+    }
+    val source = InputPressSource.Mouse(InputPointer(state, state.time), value, 1)
+    return !owner.inputRoot.beforePress(InputPress(scope, source)) && hitTest(point)
+}

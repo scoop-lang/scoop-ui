@@ -48,7 +48,8 @@ EM_JS(void, setup_clipboard, (), {
     w.listen(w.canvas,"contextmenu", e => { if (w.menu) e.preventDefault(); });
     for (const [type,code] of [["cut",4],["copy",5],["paste",6]]) {
         w.listen(document, type, e => {
-            if (!w.inside(document.activeElement) || !(w.commands & (1 << (code-4)))) return;
+            if (w.elements?.owns(document.activeElement) ||
+                !w.inside(document.activeElement) || !(w.commands & (1 << (code-4)))) return;
             if (!e.clipboardData) return;
             e.preventDefault();
             w.clipboard = e.clipboardData;
