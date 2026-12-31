@@ -1315,7 +1315,7 @@ scrollToMessage(key, alignment)、scrollToStart、scrollToEnd、restore(VirtualR
 
 reading、visibleKeys、currentAnchor、atStart／atEnd 来自完整可见场景的 Accepted 结果；可见 key 排除 overscan 和末端留白，currentAnchor 由该位置对应的来源索引查询。隐藏的初始定位帧和 Discarded 不作为已读事实。持久化只保存 ViewKey／项内偏移等普通数据，不序列化 View、挂载实例或段落。调用方可独立观察 ScrollState 意图；作用域管理订阅、默认字体、焦点及帧完成资源。
 
-MessageScrollerBuilder 提供 itemExtent（默认 Variable(160)）、spacing（默认 24）、overscan、width／height（默认高度 480）、scrollbar、enabled、focus、theme、controls 和 placeholder；所有长度随正文密度解析。正文按 source 按需构造，controls 位于独立的视口覆盖层，可使用 messageScrollButton 的 Start／End 动作或自定义 View。无可跳转内容时默认按钮不加入输入或 Tab；未呈现、禁用或零尺寸视口的整个正文作用域不接受焦点和输入，恢复可用尺寸后按原模型继续。文字选择、编辑器、链接及弹层继续使用原有组件。验收先用真实窗口覆盖短／长回合、流式增高、历史 prepend、阅读／选择中断、明确跳转／恢复、初始与空来源、变宽／变高、RTL、零尺寸、卸载和静止停帧，再扩展会话展示家族。
+MessageScrollerBuilder 提供 itemExtent（默认 Variable(160)）、spacing（默认 24）、overscan、width／height（默认高度 480）、scrollbar、enabled、focus、theme、controls 和 placeholder；所有长度随正文密度解析。正文按 source 按需构造，controls 位于独立的视口覆盖层，可使用 messageScrollButton 的 Start／End 动作或自定义 View。顶层函数和子项构建器均接受 `messageScrollButton(state, label, direction)`，其中 `label` 为按钮可见文字，默认方向为 End。省略 `label` 时继续按方向使用原有英文文案。自定义文案不改变跳转方向和可见条件。无可跳转内容时默认按钮不加入输入或 Tab；未呈现、禁用或零尺寸视口的整个正文作用域不接受焦点和输入，恢复可用尺寸后按原模型继续。文字选择、编辑器、链接及弹层继续使用原有组件。验收先用真实窗口覆盖短／长回合、流式增高、历史 prepend、阅读／选择中断、明确跳转／恢复、初始与空来源、变宽／变高、RTL、零尺寸、卸载和静止停帧，再扩展会话展示家族。
 
 ## 48. Bubble、Message 与 Marker
 

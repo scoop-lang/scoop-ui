@@ -357,7 +357,7 @@ active 可接 `Binding<ChartSelection?>`，省略时由组件持有。鼠标和�
 
 `TranscriptSource : ItemSource` 增加 `anchorAtOrBefore(index)`；`TranscriptList(Array<TranscriptItem>)` 建立稳定 key 与回合索引，content 为按需构造 View 的函数。`transcript { item(key, scrollAnchor) { ... } }` 收集同一类型的数据。`messageScroller(source, MessageScrollState) { ... }` 使用已有 VirtualList，spacing、itemExtent、宽高、overscan、scrollbar、focus、enabled、theme、placeholder 与 controls 均可配置。
 
-MessageScrollState 的 options 使用 MessageScrollOptions，默认值与 [模型设计](MODELS.md)一致。应用通过 beginTurn、hold、scrollToMessage、scrollToStart、scrollToEnd、restore 和 reset 表达意图；reading、visibleKeys、currentAnchor、atStart／atEnd 为已呈现事实。messageScrollButton 提供 Start／End 的常用跳转，或由应用传入自定义 controls。VirtualList.endPadding 使用 Fixed(length) 或 FillViewport，后者在测量中补足当前阅读／Start 定位到视口末端的空间；scrollToItem 的 margin／previousItemPeek 服务实际定位，完整行为见组件规范第 6.3、47 节。
+MessageScrollState 的 options 使用 MessageScrollOptions，默认值与 [模型设计](MODELS.md)一致。应用通过 beginTurn、hold、scrollToMessage、scrollToStart、scrollToEnd、restore 和 reset 表达意图；reading、visibleKeys、currentAnchor、atStart／atEnd 为已呈现事实。messageScrollButton 提供 Start／End 的常用跳转，或由应用传入自定义 controls。用 `messageScrollButton(state, "回到最新")` 或 `messageScrollButton(state, "回到开头", MessageScrollDirection.Start)` 指定本地化文字。VirtualList.endPadding 使用 Fixed(length) 或 FillViewport，后者在测量中补足当前阅读／Start 定位到视口末端的空间；scrollToItem 的 margin／previousItemPeek 服务实际定位，完整行为见组件规范第 6.3、47 节。
 
 ## P8b：会话展示组件
 
