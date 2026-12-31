@@ -23,7 +23,7 @@ kind = "executable"
 "scoop:scoop.ui" = "0.2.0"
 "scoop:scoop.ui.style" = "0.2.0"
 "scoop:scoop.ui.style.shadcn" = "0.2.0"
-"scoop:scoop.ui.component" = "0.2.0"
+"scoop:scoop.ui.component" = "0.2.1"
 ```
 
 在 `src/main.scoop` 中创建计数器组件。
@@ -569,6 +569,17 @@ reversed 改变数值增大的方向，多个 thumb 与范围规则保持一致�
 #### Message Scroller
 
 入口：`messageScroller`。保留阅读锚点的消息视口，支持历史插入、流式更新、延迟图片和保存／恢复位置；末端跟随由策略控制。
+
+从 0.2.1 起可以给跳转按钮指定本地化文字。按钮沿用视口的显示条件，到达目标后自动隐藏。省略文字时使用原有英文文案。
+
+```scoop
+messageScroller(source, reading) {
+    controls = Some(row {
+        messageScrollButton(reading, "回到开头", MessageScrollDirection.Start)
+        messageScrollButton(reading, "回到最新")
+    })
+}
+```
 
 ![Message Scroller 的实际外观](docs/images/message-scroller.png)
 
