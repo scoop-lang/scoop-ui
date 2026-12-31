@@ -1,0 +1,351 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.math.*
+import scoop.platform.time.MonotonicInstant
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.window.*
+import scoop.window.accessibility.*
+
+private class HoloInput(
+    val enabled: Boolean,
+    val tilt: Double,
+    val texture: ((PaintContext, Point) -> Unit !{Throw<Throwable>})?
+)
+
+internal fun holoTransform(size: Size, point: Point, tilt: Double): Transform {
+    val cx = size.width / 2.0
+    val cy = size.height / 2.0
+    if (cx == 0.0 || cy == 0.0 || tilt == 0.0) return Transform()
+    val x = upperBound(lowerBound((point.x - cx) / cx, -1.0), 1.0)
+    val y = upperBound(lowerBound((point.y - cy) / cy, -1.0), 1.0)
+    val a = 1.0 - abs(x) * tilt
+    val b = -x * tilt * 0.5
+    val c = -y * tilt * 0.5
+    val d = 1.0 - abs(y) * tilt
+    return Transform(a, b, c, d, cx - a * cx - c * cy, cy - b * cx - d * cy)
+}
+
+private class HoloInk(private val props: Props<HoloInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val themes = ThemeAccess(scope)
+    private var location: Point? = None
+    private val area = scope.createArea { context, event -> pointer(context, event) }
+    init {
+        scope.routeChildren(area)
+    }
+    private fun pointer(context: RoutedEventContext, event: InputEvent) {
+        if (!scope.isMounted || !props.value.enabled) return
+        when (event) {
+            case Pointer(InputPointerEvent.Moved(_)) -> location = context.localPosition
+            case Pointer(InputPointerEvent.Entered(_)) -> location = context.localPosition
+            case Pointer(InputPointerEvent.Left(_)) -> location = None
+            case Pointer(InputPointerEvent.Cancelled(_, _)) -> location = None
+            case Contact(InputContactEvent.Began(_)) -> location = context.localPosition
+            case Contact(InputContactEvent.Moved(_)) -> location = context.localPosition
+            case Contact(InputContactEvent.Ended(_)) -> location = None
+            case Contact(InputContactEvent.Cancelled(_, _, _)) -> location = None
+            else -> return
+        }
+        scope.requestFrame()
+    }
+    public override fun onMount() {
+        themes.mount(None)
+    }
+    public override fun update(): UiInvalidation {
+        if (!props.value.enabled) location = None
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        val bounds = Rect(0.0, 0.0, context.size.width, context.size.height)
+        context.place(area, bounds)
+        val theme = themes.read(None)
+        val point = location
+        if (!props.value.enabled ||
+            !panelPresent(point) ||
+            theme.tokens.motion.preference ==
+            MotionPreference.Reduced ||
+            bounds.width ==
+            0.0 ||
+            bounds.height ==
+            0.0
+        ) {
+            context.children()
+            return
+        }
+        val cursor = point!!
+        context.concat(holoTransform(context.size, cursor, props.value.tilt))
+        context.children()
+        context.clipRect(bounds)
+        val spread = lowerBound(bounds.width * 0.35, 36.0)
+        val colors = theme.tokens.palette.chart
+        val glare = Gradient
+            .linear(
+                Point(cursor.x - spread, cursor.y - spread * 0.4), Point(
+                    cursor.x + spread,
+                    cursor.y + spread * 0.4
+                ),
+                [
+                    GradientStop(0.0, Color.Transparent),
+                    GradientStop(0.28, colors.one.withAlpha(0.18)),
+                    GradientStop(0.5, Color.White.withAlpha(0.36)),
+                    GradientStop(0.72, colors.two.withAlpha(0.2)),
+                    GradientStop(1.0, Color.Transparent)
+                ]
+            )
+        context
+            .draw { paint ->
+                paint.canvas.drawRect(bounds, Paint(gradient = Some(glare)))
+                when (props.value.texture) {
+                    case Some(val draw) -> draw(paint, cursor)
+
+                    case None -> {
+                        val line = Paint(Color.White.withAlpha(0.10), strokeWidth = 1.0)
+                        var x = cursor.x % 12.0 - bounds.height
+                        while (x < bounds.width) {
+                            paint
+                                .canvas
+                                .drawLine(
+                                    Point(x, 0.0),
+                                    Point(x + bounds.height, bounds.height),
+                                    line
+                                )
+                            x += 12.0
+                        }
+                    }
+                }
+            }
+    }
+}
+
+/** Pointer-sensitive affine tilt and glare. A custom texture receives the current local point. */
+public fun holoCard(
+    content: View,
+    enabled: Boolean = true,
+    tilt: Double = 0.06,
+    texture: ((PaintContext, Point) -> Unit !{Throw<Throwable>})? = None,
+    key: ViewKey = ViewKey.Position
+): View {
+    requireComponent(tilt >= 0.0 && tilt <= 0.25, "holographic card tilt outside 0..0.25")
+    return element(
+        HoloInput(enabled, tilt, texture),
+        { props, scope -> HoloInk(props, scope) },
+        [content],
+        key
+    )
+}
+
+private class FeedbackInput(
+    val action: () -> Unit !{Throw<Throwable>},
+    val hold: Duration,
+    val enabled: Boolean,
+    val semantics: ComponentSemantics
+)
+
+/** Release consumes at most one confirmation. An early release cancels it. */
+internal class FeedbackHold {
+    private var deadline: MonotonicInstant? = None
+    val active: Boolean get() = deadline != None
+    fun begin(now: MonotonicInstant, duration: Duration) {
+        deadline = Some(now + duration)
+    }
+    fun cancel() {
+        deadline = None
+    }
+    fun release(now: MonotonicInstant): Boolean {
+        val due = deadline ?: return false
+        cancel()
+        return now >= due
+    }
+}
+
+private class FeedbackInk(private val props: Props<FeedbackInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val themes = ThemeAccess(scope)
+    private val progress = scope.animation(0.0)
+    private val ripple = scope.animation(1.0)
+    private val confirmation = FeedbackHold()
+    private var semanticPress = false
+    private val timeout = scope.createDeadline { cancel() }
+    private var duration = props.value.hold
+    private var origin: Point? = None
+    private fun options() = PressOptions(
+        props.value.enabled,
+        acceptsEnter = props.value.hold == Duration.ZERO
+    )
+    private val control = PressControl(scope, options(), FocusOptions(), { release() })
+    private val semantics = createComponentSemantics(scope, SemanticRole.Button)
+    init {
+        semantics?.bindFocus(Some(control.focus))
+        when (semantics) {
+            case Some(val handle) -> handle.mergeLabels = true
+            case None -> {}
+        }
+        scope.routeSemanticsChildren(semantics)
+        scope
+            .resource {
+                control.area.scope.addEventHandler { context, event -> locate(context, event) }
+            }
+        scope.resource { control.area.scope.addEventFinished { _ -> syncPress() } }
+    }
+    private fun locate(context: RoutedEventContext, event: InputEvent) {
+        if (!scope.isMounted) return
+        when (event) {
+            case Pointer(InputPointerEvent.Button(_, MouseButton.Left, ElementState.Pressed, _)) ->
+                origin = context.localPosition
+            case Contact(InputContactEvent.Began(_)) -> origin = context.localPosition
+            case Keyboard(_) -> origin = None
+            case FocusChanged(false) -> cancel()
+            else -> {}
+        }
+    }
+    private fun begin() {
+        confirmation.begin(MonotonicTimeSource.now(), duration)
+        ripple.snapTo(0.0)
+        ripple.animateTo(1.0, AnimationSpec.Tween(Duration.milliseconds(380L)))
+        if (duration > Duration.ZERO) {
+            progress.snapTo(0.0)
+            progress.animateTo(1.0, AnimationSpec.Tween(duration))
+        }
+    }
+    private fun cancel() {
+        confirmation.cancel()
+        semanticPress = false
+        timeout.cancel()
+        progress.snapTo(0.0)
+    }
+    private fun syncPress() {
+        if (!scope.isMounted || !props.value.enabled) return
+        if (control.press.interaction.pressed) {
+            if (semanticPress) cancel()
+            if (!confirmation.active) begin()
+        } else if (!semanticPress && confirmation.active) cancel()
+    }
+    private fun release() {
+        if (!props.value.enabled) return
+        val confirmed = confirmation.release(MonotonicTimeSource.now())
+        cancel()
+        if (confirmed || duration == Duration.ZERO) props.value.action()
+    }
+    private fun invoke(): SemanticActionResult {
+        if (!props.value.enabled || control.press.interaction.pressed)
+            return SemanticActionResult.Rejected
+        if (duration == Duration.ZERO || semanticPress)
+            release()
+        else {
+            origin = None
+            semanticPress = true
+            begin()
+            timeout.schedule(MonotonicTimeSource.now() + duration + Duration.milliseconds(5000L))
+        }
+        return SemanticActionResult.Completed
+    }
+    public override fun onMount() {
+        themes.mount(None)
+    }
+    public override fun update(): UiInvalidation {
+        val input = props.value
+        if (duration != input.hold || !input.enabled) cancel()
+        duration = input.hold
+        control.area.scope.enabled = input.enabled
+        control.press.update(options()) { release() }
+        semantics?.bindReference(input.semantics.reference)
+        semantics
+            ?.update(
+                input.semantics.properties(enabled = input.enabled),
+                SemanticActions(invoke = Some { invoke() }),
+                input.semantics.relations
+            )
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        val bounds = Rect(0.0, 0.0, context.size.width, context.size.height)
+        context.clipRect(bounds)
+        context.place(control.area, bounds)
+        when (semantics) {
+            case Some(val handle) -> context.semantics(handle, bounds)
+            case None -> {}
+        }
+        context.children()
+        val theme = themes.read(None)
+        val color = theme.tokens.palette.primary.background
+        val center = origin ?: Point(bounds.width / 2.0, bounds.height / 2.0)
+        val phase = ripple.value
+        val amount = progress.value
+        val interaction = control.press.interaction
+        context
+            .draw { paint ->
+                if (!props.value.enabled)
+                    paint
+                        .canvas
+                        .drawRect(
+                            bounds,
+                            Paint(theme.tokens.palette.muted.background.withAlpha(0.5))
+                        )
+                else {
+                    if (interaction.pressed)
+                        paint.canvas.drawRect(bounds, Paint(color.withAlpha(0.14)))
+                    if (interaction.focusVisible)
+                        paint.canvas.drawRect(bounds, Paint(color, PaintingStyle.Stroke, 3.0))
+                    if (phase < 1.0 && theme.tokens.motion.preference != MotionPreference.Reduced) {
+                        val radius = hypot(bounds.width, bounds.height) * phase
+                        paint
+                            .canvas
+                            .drawCircle(
+                                center,
+                                radius,
+                                Paint(color.withAlpha(0.26 * (1.0 - phase)))
+                            )
+                    }
+                    if (amount > 0.0)
+                        paint
+                            .canvas
+                            .drawRect(
+                                Rect(
+                                    0.0,
+                                    lowerBound(bounds.height - 4.0, 0.0),
+                                    bounds.width * amount,
+                                    4.0
+                                ),
+                                Paint(color)
+                            )
+                }
+            }
+    }
+}
+
+/** Wrap non-interactive content. With a positive hold, confirm by releasing after the bar fills. */
+public fun pressableFeedback(
+    content: View,
+    onPress: () -> Unit !{Throw<Throwable>},
+    hold: Duration = Duration.ZERO,
+    enabled: Boolean = true,
+    semantics: ComponentSemantics = ComponentSemantics(),
+    key: ViewKey = ViewKey.Position
+): View {
+    requireComponent(hold >= Duration.ZERO, "negative confirmation duration")
+    return element(
+        FeedbackInput(onPress, hold, enabled, semantics),
+        { props, scope -> FeedbackInk(props, scope) },
+        [content],
+        key
+    )
+}

@@ -1,0 +1,233 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.window.*
+
+/** Contains mounted targets only. Hit-testing uses the last accepted scene, including clips. */
+internal class MoveGroup<T> {
+    private val slots = ArrayList<MoveRegion<T>>()
+    private var highlighted: MoveRegion<T>? = None
+    private var owner: MoveRegion<T>? = None
+    fun add(slot: MoveRegion<T>) {
+        slots.add(slot)
+    }
+    fun remove(slot: MoveRegion<T>) {
+        for (i in 0L..<slots.size)
+            if (slots[i] === slot) {
+                slots.removeAt(i)
+                break
+            }
+        if (owns(slot)) clear()
+        when (highlighted) {
+            case Some(val previous) -> if (previous === slot) highlighted = None
+            case None -> {}
+        }
+    }
+    fun owns(slot: MoveRegion<T>): Boolean = when (owner) {
+        case Some(val current) -> current === slot
+        case None -> false
+    }
+    fun begin(slot: MoveRegion<T>) {
+        clear()
+        owner = Some(slot)
+    }
+    fun hover(point: Point?): MoveRegion<T>? {
+        val target = when (point) {
+            case Some(val location) -> find(location)
+            case None -> None
+        }
+        when (highlighted) {
+            case Some(val previous) -> previous.highlight(false)
+            case None -> {}
+        }
+        highlighted = target
+        target?.highlight(true)
+        return target
+    }
+    private fun find(point: Point): MoveRegion<T>? {
+        // Nested targets register their parent first. Prefer the more specific child.
+        for (i in slots.size - 1L downTo 0L) {
+            val slot = slots[i]
+            if (slot.accepts(point)) return Some(slot)
+        }
+        return None
+    }
+    fun clear() {
+        highlighted?.highlight(false)
+        owner = None
+        highlighted = None
+    }
+}
+
+internal class MoveInput<T>(
+    val group: MoveGroup<T>,
+    val value: T,
+    val source: Boolean,
+    val target: Boolean,
+    val drop: (T, T, Boolean) -> Unit !{Throw<Throwable>},
+    val step: (T, Int, Int) -> Unit !{Throw<Throwable>},
+    val verticalOnly: Boolean
+)
+
+internal class MoveRegion<T>(private val props: Props<MoveInput<T>>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val themes = ThemeAccess(scope)
+    private var group = props.value.group
+    private var selected = false
+    private val area = scope
+        .createArea(focusable = props.value.source) { context, _ ->
+            if (context.phase == RoutedPhase.Notification && scope.isMounted) scope.requestFrame()
+        }
+    private val focus = scope.focusTarget(area, FocusOptions())
+    private fun options(axis: DragAxis) = DragOptions(
+        axis,
+        enabled = props.value.source && (!props.value.verticalOnly || axis == DragAxis.Vertical)
+    )
+    private val horizontal = scope
+        .drag(area, options(DragAxis.Horizontal)) { event -> gesture(event) }
+    private val vertical = scope.drag(area, options(DragAxis.Vertical)) { event -> gesture(event) }
+    init {
+        scope.routeChildren(area)
+        area.scope.defaultAction = { context, event ->
+            when (event) {
+                case Keyboard(val key) -> handle(context, key)
+                else -> {}
+            }
+        }
+    }
+    private fun handle(context: RoutedEventContext, key: KeyEvent) {
+        val input = props.value
+        if (!input.source ||
+            !key.modifiers.alt ||
+            key.state !=
+            ElementState.Pressed ||
+            key.synthetic ||
+            context.defaultPrevented
+        )
+            return
+        val right = if (scope.layoutDirection == LayoutDirection.Rtl) -1 else 1
+        val(x, y) = when (key.logicalKey) {
+            case Named(NamedKey.ArrowUp) -> (0, -1)
+            case Named(NamedKey.ArrowDown) -> (0, 1)
+            case Named(NamedKey.ArrowLeft) -> (-right, 0)
+            case Named(NamedKey.ArrowRight) -> (right, 0)
+
+            case Named(NamedKey.Escape) -> {
+                horizontal.cancel()
+                vertical.cancel()
+                context.consume()
+                return
+            }
+
+            else -> return
+        }
+        if (input.verticalOnly && x != 0) return
+        context.consume()
+        input.step(input.value, x, y)
+    }
+    fun accepts(point: Point): Boolean = scope.isMounted &&
+        props.value.target &&
+        area.hitTest(point)
+    fun highlight(value: Boolean) {
+        if (value == selected) return
+        selected = value
+        if (scope.isMounted) scope.requestFrame()
+    }
+    private fun locate(sample: DragSample): Point? {
+        val window = area.toWindow(Rect(sample.position.x, sample.position.y, 0.0, 0.0)) ?:
+            return None
+        return Some(Point(window.x, window.y))
+    }
+    private fun gesture(event: DragEvent) {
+        if (!scope.isMounted) return
+        when (event) {
+            case Started(val sample) -> {
+                focus.handle.requestFocus(FocusOrigin.Pointer)
+                group.begin(this)
+                group.hover(locate(sample))
+            }
+
+            case Moved(val sample) -> if (group.owns(this)) group.hover(locate(sample))
+
+            case Ended(val sample) -> {
+                if (!group.owns(this)) return
+                val point = locate(sample)
+                val hit = group.hover(point)
+                group.clear()
+                val dest = hit ?: return
+                val rect = dest.area.windowBounds ?: return
+                val input = props.value
+                if (input.source && dest.props.value.target && dest !== this)
+                    input
+                        .drop(
+                            input.value,
+                            dest.props.value.value,
+                            point!!.y >= rect.y + rect.height / 2.0
+                        )
+            }
+
+            case Cancelled(_, _) -> if (group.owns(this)) group.clear()
+        }
+    }
+    public override fun onMount() {
+        themes.mount(None)
+        group.add(this)
+    }
+    public override fun onUnmount() {
+        group.remove(this)
+    }
+    public override fun update(): UiInvalidation {
+        if (group !== props.value.group) {
+            val active = group.owns(this)
+            group.remove(this)
+            selected = false
+            group = props.value.group
+            group.add(this)
+            if (active) group.begin(this)
+        }
+        area.focusable = props.value.source
+        horizontal.update(options(DragAxis.Horizontal), { _ -> true }, { event -> gesture(event) })
+        vertical.update(options(DragAxis.Vertical), { _ -> true }, { event -> gesture(event) })
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        val bounds = Rect(0.0, 0.0, context.size.width, context.size.height)
+        context.place(area, bounds)
+        context.children()
+        if (selected || area.isFocusVisible) {
+            val color = themes.read(None).tokens.palette.primary.background
+            context
+                .draw { paint ->
+                    if (selected) paint.canvas.drawRect(bounds, Paint(color.withAlpha(0.16)))
+                    paint.canvas.drawRect(bounds, Paint(color, PaintingStyle.Stroke, 2.0))
+                }
+        }
+    }
+}
+
+internal fun <T> moveRegion(
+    group: MoveGroup<T>,
+    value: T,
+    key: ViewKey,
+    content: View,
+    source: Boolean = false,
+    target: Boolean = true,
+    verticalOnly: Boolean = false,
+    drop: (T, T, Boolean) -> Unit !{Throw<Throwable>} = { _, _, _ -> Unit },
+    step: (T, Int, Int) -> Unit !{Throw<Throwable>} = { _, _, _ -> Unit }
+): View = element(
+    MoveInput(group, value, source, target, drop, step, verticalOnly),
+    { props, mount -> MoveRegion(props, mount) },
+    [content],
+    key
+)

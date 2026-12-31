@@ -1,0 +1,309 @@
+package scoop.ui.component
+
+import scoop.collections.HashMap
+import scoop.collections.HashSet
+import scoop.collections.sortWith
+import scoop.comparisons.comparatorOf
+import scoop.datetime.LocalDate
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.ui.component.typography as agendaLabel
+import scoop.ui.component.card as eventCard
+import scoop.ui.component.column as eventColumn
+import scoop.ui.component.grid as eventGrid
+import scoop.ui.component.scrollArea as eventScroll
+
+public enum AgendaMode {
+    Day, Week, Month
+}
+
+/** Local calendar appointment, expressed in minutes after midnight without a time zone. */
+public class AgendaEvent public constructor(
+    public val id: String,
+    public val title: String,
+    public val date: LocalDate,
+    public val minute: Int,
+    public val duration: Int = 60
+) {
+    init {
+        requireComponent(
+            minute >= 0 && minute < 1440 && duration > 0 && duration <= 1440 - minute,
+            "invalid agenda interval"
+        )
+    }
+}
+
+/** Paging changes the anchor independently from the event list. Weeks start on Monday. */
+public class AgendaState public constructor(
+    initialDate: LocalDate,
+    initialEvents: Array<AgendaEvent> = [],
+    initialMode: AgendaMode = AgendaMode.Week
+) {
+    public val date: State<LocalDate> = state(initialDate)
+    public val mode: State<AgendaMode> = state(initialMode)
+    private val model = state(initialEvents)
+    public val events: Array<AgendaEvent> get() = model.value
+    init {
+        checkEvents(initialEvents)
+    }
+    private fun checkEvents(items: Array<AgendaEvent>) {
+        val ids = HashSet<String>()
+        for (event in items)
+            requireComponent(ids.add(event.id), "duplicate agenda id")
+    }
+    public fun replace(items: Array<AgendaEvent>) {
+        checkEvents(items)
+        model.value = items
+    }
+    public fun advance(pages: Int): Boolean {
+        val anchor = date.value
+        date.value = when (mode.value) {
+            case Day -> calendarShiftDay(anchor, pages.toLong())
+            case Week -> calendarShiftDay(anchor, pages.toLong() * 7L)
+            case Month -> calendarShiftMonth(anchor, pages.toLong())
+        } ?:
+            return false
+        return true
+    }
+    /** Includes surrounding days in month mode. Missing dates are beyond LocalDate's bounds. */
+    public fun visibleDates(): Array<LocalDate?> {
+        val anchor = date.value
+        val month = mode.value == AgendaMode.Month
+        if (mode.value == AgendaMode.Day) return [Some(anchor)]
+        val first = if (month) LocalDate(anchor.year, anchor.monthNumber, 1) else anchor
+        val offset = first.dayOfWeek.isoDayNumber.toLong() - 1L
+        return Array<LocalDate?>(if (month) 42L else 7L) { index ->
+            calendarShiftDay(first, index - offset)
+        }
+    }
+    /** Reject moves across midnight and stale ids. The event's original duration is retained. */
+    public fun move(id: String, to: LocalDate, minute: Int): Boolean {
+        val previous = events
+        val next = ArrayList<AgendaEvent>()
+        var changed = false
+        for (event in previous) {
+            if (event.id == id) {
+                if (minute <
+                    0 ||
+                    minute >
+                    1440 -
+                    event.duration ||
+                    (event.date == to && event.minute == minute)
+                )
+                    return false
+                next.add(AgendaEvent(id, event.title, to, minute, event.duration))
+                changed = true
+            } else
+                next.add(event)
+        }
+        if (changed) model.value = next.toArray()
+        return changed
+    }
+    /** Alt + arrows move by one day or hour, or by one calendar cell in month mode. */
+    public fun step(id: String, x: Int, y: Int): Boolean {
+        val month = mode.value == AgendaMode.Month
+        for (event in events)
+            if (event.id == id) {
+                val days = x.toLong() + (if (month) y.toLong() * 7L else 0L)
+                val target = calendarShiftDay(event.date, days) ?: return false
+                val at = event.minute.toLong() + (if (month) 0L else y.toLong() * 60L)
+                if (at < 0L || at >= 1440L) return false
+                return move(id, target, at.toInt())
+            }
+        return false
+    }
+}
+
+private class AgendaSlot(val date: LocalDate, val hour: Int, val event: AgendaEvent? = None)
+
+private fun agendaTime(minute: Int): String {
+    val hour = minute / 60
+    val part = minute % 60
+    return if (part < 10) f"${hour}:0${part}" else f"${hour}:${part}"
+}
+
+private fun agendaCell(
+    state: AgendaState,
+    slot: AgendaSlot,
+    group: MoveGroup<AgendaSlot>,
+    appointments: ArrayList<AgendaEvent>?,
+    readOnly: Boolean
+): View {
+    val day = slot.date
+    val month = slot.hour < 0
+    val cell = eventColumn {
+        this.spacing = 4.0
+        this.alignment = CrossAlignment.Stretch
+        if (month)
+            this
+                .button(
+                    f"${day.monthNumber}/${day.dayOfMonth}",
+                    {
+                        state.date.value = day;
+                        state.mode.value = AgendaMode.Day
+                    }
+                ) {
+                    this.size = ButtonSize.Sm
+                    this.variant = if (state.date.value == day)
+                        ButtonVariant.Default
+                    else
+                        ButtonVariant.Ghost
+                }
+        else
+            this.label(agendaTime(slot.hour * 60))
+        when (appointments) {
+            case None ->
+                this.frame(eventColumn {}) { this.height = Some(if (month) 32.0 else 12.0) }
+
+            case Some(val entries) -> {
+                entries
+                    .sortWith(comparatorOf<AgendaEvent> { a, b -> (a.minute - b.minute).toLong() })
+                for (event in entries) {
+                    val card = eventCard(
+                        eventColumn {
+                            this
+                                .label(
+                                    agendaTime(event.minute) +
+                                        " – " +
+                                        agendaTime(event.minute + event.duration)
+                                )
+                            this.label(event.title)
+                        }
+                    ) { this.size = CardSize.Sm }
+                    this
+                        .add(
+                            moveRegion(
+                                group, AgendaSlot(day, slot.hour, Some(event)), ViewKey
+                                    .Text(event.id), card,
+                                source = !readOnly, target = false, drop = { item, target, _ ->
+                                    val source = item.event!!
+                                    val time = if (target.hour < 0)
+                                        source.minute
+                                    else
+                                        target.hour * 60 + source.minute % 60
+                                    state.move(source.id, target.date, time)
+                                    Unit
+                                }, step = { item, x, y ->
+                                    state.step(item.event!!.id, x, y);
+                                    Unit
+                                }
+                            )
+                        )
+                }
+            }
+        }
+    }
+    return moveRegion(
+        group,
+        slot,
+        ViewKey.Number(day.toEpochDays() * 24L + slot.hour.toLong()),
+        cell,
+        target = !readOnly
+    )
+}
+
+/** A local date calendar with a horizontally scrollable week/month and height-bounded time slots. */
+public fun agenda(
+    state: AgendaState,
+    height: Double = 384.0,
+    dayWidth: Double = 144.0,
+    readOnly: Boolean = false,
+    key: ViewKey = ViewKey.Position
+): View {
+    val mode = state.mode.value
+    val month = mode == AgendaMode.Month
+    val days = state.visibleDates()
+    val group = MoveGroup<AgendaSlot>()
+    val slots = HashMap<Long, ArrayList<AgendaEvent>>()
+    for (event in state.events) {
+        val index = event.date.toEpochDays() *
+            24L +
+            (if (month) -1L else event.minute.toLong() / 60L)
+        val entries = slots[index] ?: ArrayList<AgendaEvent>()
+        entries.add(event)
+        slots.put(index, entries)
+    }
+    val body = eventGrid {
+        this.columns = Array<GridTrack>(if (mode == AgendaMode.Day) 1L else 7L) { _ ->
+            GridTrack.Fixed(dayWidth)
+        }
+        this.rows = Array<GridTrack>(if (month) 6L else 25L) { _ -> GridTrack.Auto }
+        this.columnGap = 8.0
+        this.rowGap = 8.0
+        for (i in 0L..<days.size) {
+            val day = days[i] ?: continue
+            if (!month)
+                this.item(agendaLabel(day.toString(), TypographyRole.Small)) { this.column = i }
+            val count = if (month) 1L else 24L
+            for (h in 0L..<count) {
+                val hour = if (month) -1L else h
+                val index = day.toEpochDays() * 24L + hour
+                this
+                    .item(
+                        agendaCell(
+                            state,
+                            AgendaSlot(day, hour.toInt()),
+                            group,
+                            slots[index],
+                            readOnly
+                        )
+                    ) {
+                        this.column = i % 7L
+                        this.row = if (month) i / 7L else h + 1L
+                    }
+            }
+        }
+    }
+    return eventColumn {
+        this.key = key
+        this.spacing = 8.0
+        this.alignment = CrossAlignment.Stretch
+        this
+            .row {
+                this.spacing = 6.0
+                this.alignment = CrossAlignment.Center
+                this
+                    .button(
+                        "‹",
+                        {
+                            state.advance(-1);
+                            Unit
+                        }
+                    ) { this.variant = ButtonVariant.Outline }
+                this.label(state.date.value.toString())
+                this
+                    .button(
+                        "›",
+                        {
+                            state.advance(1);
+                            Unit
+                        }
+                    ) { this.variant = ButtonVariant.Outline }
+            }
+        this
+            .row {
+                this.spacing = 6.0
+                for (choice in [AgendaMode.Day, AgendaMode.Week, AgendaMode.Month]) {
+                    val name = when (choice) {
+                        case Day -> "Day";
+                        case Week -> "Week";
+                        case Month -> "Month"
+                    }
+                    this
+                        .button(name, { state.mode.value = choice }) {
+                            this.variant = if (mode == choice)
+                                ButtonVariant.Default
+                            else
+                                ButtonVariant.Outline
+                        }
+                }
+            }
+        this
+            .add(
+                eventScroll(body) {
+                    this.axes = ScrollAxes.Both
+                    this.height = Some(height)
+                }
+            )
+    }
+}
