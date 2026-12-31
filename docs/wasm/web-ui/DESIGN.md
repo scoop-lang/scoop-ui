@@ -238,7 +238,7 @@ W3 可以在 Raster 上先开发。输入路径始终是 DOM → window → Surf
 
 ### 7.1 应用入口与依赖
 
-以 [Gallery 共享库](../../../src/scoop.ui.component/examples/shadcn/src/Cone.toml)和 [GalleryScene](../../../src/scoop.ui.component/examples/shadcn/src/gallery.scoop) 为唯一页面实现。当前[目录模型](../../../src/scoop.ui.component/examples/shadcn/src/model.scoop)包含 78 项，其中 74 项是控件或功能示例，另有 Settings、Workspace、Data 和 Conversation 四个应用。以仓库实际枚举和目录为准。后续新增入口应同时出现在 Web。
+以 [Gallery 共享库](../../../src/scoop.ui.component/examples/shadcn/src/Cone.toml)和 [GalleryScene](../../../src/scoop.ui.component/examples/shadcn/src/gallery.scoop) 为唯一页面实现。当前[目录模型](../../../src/scoop.ui.component/examples/shadcn/src/model.scoop)包含 99 项，其中 95 项是控件或功能示例，另有 Settings、Workspace、Data 和 Conversation 四个应用。以仓库实际枚举和目录为准。后续新增入口应同时出现在 Web。
 
 | 位置，均相对 scoop-ui | 拟议变更 |
 | --- | --- |

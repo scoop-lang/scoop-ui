@@ -1,0 +1,351 @@
+package scoop.ui.component
+
+import scoop.charset.unicodeCasefold
+import scoop.graphics.*
+import scoop.icons.lucide.upload as uploadGlyph
+import scoop.math.*
+import scoop.ui.style.*
+import scoop.platform.fs.Path as FilePath
+import scoop.text.*
+import scoop.ui.*
+import scoop.ui.component.button as fileButton
+import scoop.ui.component.column as fileColumn
+import scoop.window.*
+
+/** Metadata only. The caller retains the file or browser handle identified by id. */
+public class DropFile public constructor(
+    public val id: String,
+    public val name: String,
+    public val size: Long,
+    public val path: FilePath? = None,
+    public val mediaType: String = ""
+) {
+    init {
+        requireComponent(id != "" && name != "" && size >= 0L, "invalid file metadata")
+    }
+}
+
+public enum FileRejection {
+    Type, Size, Count, Duplicate, Unavailable
+}
+
+public struct RejectedFile(val name: String, val reason: FileRejection)
+
+/** Accept rules are dotted suffixes, exact media types or media wildcards. */
+public class DropZoneState public constructor(
+    public val accept: Array<String> = [],
+    public val maximumBytes: Long = Long.MAX_VALUE,
+    public val maximumFiles: Long = Long.MAX_VALUE
+) {
+    internal var picker: (() -> Unit !{Throw<Throwable>})? = None
+    internal fun chooser(options: DropZoneBuilder): (() -> Unit !{Throw<Throwable>})? =
+        when (options.onChoose) {
+            case Some(val choose) -> Some(choose)
+            case None ->
+                if (hasBrowserPicker())
+                    Some(
+                        {
+                            picker?.invoke();
+                            Unit
+                        }
+                    )
+                else
+                    None
+        }
+    private val items = state<Array<DropFile>>([])
+    private val failures = state<Array<RejectedFile>>([])
+    public val files: Array<DropFile> get() = items.value
+    public val rejected: Array<RejectedFile> get() = failures.value
+
+    init {
+        requireComponent(maximumFiles > 0L && maximumBytes >= 0L, "invalid file limits")
+        for (rule in accept)
+            requireComponent(rule.trim() != "", "empty file type")
+    }
+
+    private fun matches(file: DropFile): Boolean {
+        if (accept.size == 0L) return true
+        val name = unicodeCasefold(file.name)
+        val kind = unicodeCasefold(file.mediaType)
+        for (rule in accept) {
+            val pattern = unicodeCasefold(rule.trim())
+            if (pattern.startsWith(".") && name.endsWith(pattern)) return true
+            if (pattern ==
+                kind ||
+                (pattern.endsWith("/*") && kind.startsWith(pattern.removeSuffix("*")))
+            )
+                return true
+        }
+        return false
+    }
+
+    private fun append(candidates: Array<DropFile>, errors: ArrayList<RejectedFile>): Long {
+        val result = ArrayList<DropFile>()
+        for (existing in files)
+            result.add(existing)
+        val start = result.size
+        for (file in candidates) {
+            var duplicate = false
+            for (existing in result)
+                if (existing.id == file.id) duplicate = true
+            if (duplicate)
+                errors.add(RejectedFile(file.name, FileRejection.Duplicate))
+            else if (!matches(file))
+                errors.add(RejectedFile(file.name, FileRejection.Type))
+            else if (file.size > maximumBytes)
+                errors.add(RejectedFile(file.name, FileRejection.Size))
+            else if (result.size >= maximumFiles)
+                errors.add(RejectedFile(file.name, FileRejection.Count))
+            else
+                result.add(file)
+        }
+        if (result.size != start) items.value = result.toArray()
+        failures.value = errors.toArray()
+        return result.size - start
+    }
+
+    /** Returns the number of newly accepted files. A failed batch preserves prior selections. */
+    public fun add(candidates: Array<DropFile>): Long = append(
+        candidates,
+        ArrayList<RejectedFile>()
+    )
+
+    /** Native drops supply paths without a trustworthy MIME type. Use extensions or provide a resolver. */
+    public fun addPaths(
+        paths: Array<FilePath>,
+        mediaType: (FilePath) -> String !{Throw<Throwable>} = { _ -> "" }
+    ): Long {
+        val candidates = ArrayList<DropFile>()
+        val errors = ArrayList<RejectedFile>()
+        for (path in paths) {
+            val name = path.fileName?.display() ?: path.display()
+            when (dropFileAt(path, name, mediaType)) {
+                case Some(val file) -> candidates.add(file)
+                case None -> errors.add(RejectedFile(name, FileRejection.Unavailable))
+            }
+        }
+        return append(candidates.toArray(), errors)
+    }
+
+    public fun remove(id: String): Boolean {
+        val keep = ArrayList<DropFile>()
+        for (file in files)
+            if (file.id != id) keep.add(file)
+        if (keep.size == files.size) return false
+        items.value = keep.toArray()
+        return true
+    }
+
+    public fun clear() {
+        items.value = []
+        failures.value = []
+    }
+}
+
+public class DropZoneBuilder internal constructor() {
+    public var enabled: Boolean = true
+    public var label: String = "Drop files here"
+    public var description: String = ""
+    public var choose: String = "Choose files"
+    public var removeLabel: String = "Remove"
+    public var onChoose: (() -> Unit !{Throw<Throwable>})? = None
+    public var preview: ((DropFile) -> View !{Throw<Throwable>})? = None
+    public var mediaType: (FilePath) -> String !{Throw<Throwable>} = { _ -> "" }
+    public var errorText: (RejectedFile) -> String !{Throw<Throwable>} = { file ->
+        val reason = when (file.reason) {
+            case Type -> "unsupported type"
+            case Size -> "too large"
+            case Count -> "too many files"
+            case Duplicate -> "already selected"
+            case Unavailable -> "unavailable"
+        }
+        file.name + " · " + reason
+    }
+    public var key: ViewKey = ViewKey.Position
+}
+
+internal class ZoneInput(
+    val model: DropZoneState,
+    val enabled: Boolean,
+    val outline: Boolean,
+    val mediaType: (FilePath) -> String !{Throw<Throwable>}
+)
+
+private class ZoneTarget(private val props: Props<ZoneInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val area = scope.createArea()
+    private val browser = browserDrop(scope, area, props)
+    private val handlers = DropAreaHandlers(
+        { offer, _ ->
+            if (props.value.enabled && offer.effects.copy && offer.formats.files)
+                DropDecision.Accept(DragFormat.Files, DragEffect.Copy)
+            else
+                DropDecision.Reject
+        },
+        { request, _ ->
+            val input = props.value
+            when (request.content) {
+                case Files(val paths) ->
+                    input.enabled && input.model.addPaths(paths, input.mediaType) > 0L
+                else -> false
+            }
+        }
+    )
+    private val target = scope.dropTarget(area, handlers, props.value.enabled)
+    private val themes = ThemeAccess(scope)
+    private var active = props.value.enabled
+
+    public override fun onMount() {
+        themes.mount(None)
+        scope.routeChildren(area)
+    }
+    public override fun update(): UiInvalidation {
+        if (active != props.value.enabled) {
+            active = props.value.enabled
+            target.update(handlers, active)
+        }
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, value: Unit) {
+        val rect = Rect(0.0, 0.0, context.size.width, context.size.height)
+        context.place(area, rect)
+        context.children()
+        val hover = browser() || panelPresent(target.hover)
+        val palette = themes.read(None).tokens.palette
+        if (hover) {
+            val tint = palette.primary.background.withAlpha(0.12)
+            context.draw { paint -> paint.canvas.drawRoundRect(rect, 14.0, 14.0, Paint(tint)) }
+        }
+        if (props.value.outline && rect.width > 30.0 && rect.height > 30.0) {
+            val edge = if (hover)
+                palette.primary.background
+            else
+                palette.muted.foreground.withAlpha(0.46)
+            context
+                .draw { paint ->
+                    val ink = Paint(edge, strokeWidth = 1.0)
+                    val w = rect.width - 0.5
+                    val h = rect.height - 0.5
+                    var offset = 14.5
+                    while (offset < w - 14.0) {
+                        val end = min(w - 14.0, offset + 3.0)
+                        paint.canvas.drawLine(Point(offset, 0.5), Point(end, 0.5), ink)
+                        paint.canvas.drawLine(Point(offset, h), Point(end, h), ink)
+                        offset += 6.0
+                    }
+                    offset = 14.5
+                    while (offset < h - 14.0) {
+                        val end = min(h - 14.0, offset + 3.0)
+                        paint.canvas.drawLine(Point(0.5, offset), Point(0.5, end), ink)
+                        paint.canvas.drawLine(Point(w, offset), Point(w, end), ink)
+                        offset += 6.0
+                    }
+                    for (sx in [-1.0, 1.0])
+                        for (sy in [-1.0, 1.0]) {
+                            val x = if (sx < 0.0) 14.5 else w - 14.0
+                            val y = if (sy < 0.0) 14.5 else h - 14.0
+                            for (i in 0..<4) {
+                                val start = (i.toDouble() + 0.25) * 0.3926990817
+                                val end = start + 0.1963495408
+                                paint
+                                    .canvas
+                                    .drawLine(
+                                        Point(
+                                            x + sx * cos(start) * 14.0,
+                                            y + sy * sin(start) * 14.0
+                                        ),
+                                        Point(x + sx * cos(end) * 14.0, y + sy * sin(end) * 14.0),
+                                        ink
+                                    )
+                            }
+                        }
+                }
+        }
+    }
+}
+
+internal fun fileTarget(
+    model: DropZoneState,
+    enabled: Boolean,
+    body: View,
+    key: ViewKey,
+    mediaType: (FilePath) -> String !{Throw<Throwable>} = { _ -> "" },
+    outline: Boolean = false
+): View = element(
+    ZoneInput(model, enabled, outline, mediaType),
+    { props, mount -> ZoneTarget(props, mount) },
+    [body],
+    key = key
+)
+
+internal fun fileList(model: DropZoneState, options: DropZoneBuilder): View = fileColumn {
+    this.spacing = 6.0
+    for (file in model.files) {
+        val remove = fileButton(
+            options.removeLabel,
+            {
+                model.remove(file.id);
+                Unit
+            }
+        ) {
+            this.enabled = options.enabled
+            this.variant = ButtonVariant.Ghost
+            this.size = ButtonSize.Sm
+            this.semantics = ComponentSemantics(name = Some(options.removeLabel + " " + file.name))
+        }
+        this
+            .attachment(file.name) {
+                this.key = ViewKey.Text(file.id)
+                this.description(f"${file.size} B")
+                this.actions = Some(remove)
+                this.content = options.preview?.invoke(file)
+            }
+    }
+    for (issue in model.rejected)
+        this.fieldError(options.errorText(issue))
+}
+
+/** Drop and file chooser share the same validation, preview and removal state. */
+public fun dropZone(model: DropZoneState, configure: DropZoneBuilder.() -> Unit = {}): View {
+    val options = DropZoneBuilder()
+    options.configure()
+    val body = fileColumn {
+        this.spacing = 8.0
+        this.alignment = CrossAlignment.Center
+        this.padding = Insets.all(24.0)
+        this.icon(uploadGlyph) { this.size = 30.0 }
+        this.label(options.label)
+        if (options.description != "") this.typography(options.description, TypographyRole.Muted)
+        when (model.chooser(options)) {
+            case Some(val action) ->
+                this
+                    .button(options.choose, action) {
+                        this.variant = ButtonVariant.Outline
+                        this.enabled = options.enabled
+                    }
+            case None -> {}
+        }
+    }
+    return fileColumn {
+        this.key = options.key
+        this.spacing = 10.0
+        this
+            .add(
+                fileTarget(
+                    model, options.enabled, scoop
+                        .ui
+                        .component
+                        .frame(body) { this.width = Some(420.0) },
+                    ViewKey.Position, options.mediaType, true
+                )
+            )
+        if (model.files.size > 0L || model.rejected.size > 0L) this.add(fileList(model, options))
+    }
+}

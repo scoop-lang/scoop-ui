@@ -11,6 +11,8 @@
 | 交互 | [无障碍](specs/SCOOP-UI-ACCESSIBILITY-SPEC.md) · [拖放](specs/SCOOP-UI-DRAG-DROP-SPEC.md) | [输入与编辑](ui/interaction-polish/DESIGN.md) · [无障碍设计](ui/accessibility/DESIGN.md) |
 | Markdown | [编辑器](specs/SCOOP-UI-MARKDOWN-SPEC.md) | [API 导航](ui/markdown/README.md) · [编辑器设计](ui/markdown/DESIGN.md) · [性能测试](ui/markdown/PERFORMANCE.md) |
 
+[HeroUI 组件差异清单](ui/HEROUI-COMPONENTS.md)列出免费版和 Pro 与 Scoop 控件的对应关系。另见[表单与颜色](ui/EXTRA-FIELDS.md)、[数据与导航](ui/EXTRA-DATA.md)和[会话与语音](ui/EXTRA-CONVERSATION.md)。
+
 ## 图形与呈现
 
 - [Surface](specs/SCOOP-SURFACE-SPEC.md) 和[原生窗口区域](specs/SCOOP-SURFACE-FRAME-SPEC.md)规定绘制、帧调度和输入的边界。实现见 [Surface 架构](surface/DESIGN.md)。

@@ -1,0 +1,234 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.math.*
+import scoop.surface.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.style.*
+
+/**
+ * Reduce a PCM window to peak amplitudes, preserving impulses and the final partial bucket.
+ * Counts are samples, so mono and interleaved buffers can both be used. Non-finite samples are silent.
+ */
+public fun waveformPeaks(
+    samples: List<Float>,
+    bars: Int = 96,
+    offset: Long = 0L,
+    count: Long = samples.size - offset
+): Array<Double> {
+    requireComponent(
+        bars >
+            0 &&
+            offset >=
+            0L &&
+            offset <=
+            samples.size &&
+            count >=
+            0L &&
+            count <=
+            samples.size -
+            offset,
+        "invalid waveform window"
+    )
+    val length = if (count < bars.toLong()) count else bars.toLong()
+    return Array<Double>(length) { at ->
+        val start = offset + count * at / length
+        val end = offset + count * (at + 1L) / length
+        var peak = 0.0
+        for (i in start..<end) {
+            val value = abs(samples[i].toDouble())
+            if (value.isFinite() && value > peak) peak = min(value, 1.0)
+        }
+        peak
+    }
+}
+
+public enum VoiceActivity {
+    Idle, Listening, Processing, Speaking, Muted, Error
+}
+
+public class WaveformBuilder internal constructor() {
+    /** Normalized playhead. Omit for a non-interactive live display. */
+    public var position: Binding<Double>? = None
+    public var width: Double = 260.0
+    public var height: Double = 40.0
+    public var label: String = "Position"
+    public var enabled: Boolean = true
+    public var color: Color? = None
+    public var remainingColor: Color? = None
+    public var onSeek: (Double) -> Unit !{Throw<Throwable>} = {}
+    public var key: ViewKey = ViewKey.Position
+}
+
+private class WaveInput(
+    val peaks: Array<Double>,
+    val options: WaveformBuilder,
+    val activity: VoiceActivity?
+)
+
+private class WaveInk(private val props: Props<WaveInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val themes = ThemeAccess(scope)
+    private val animation = LoadingMotion(scope)
+    private var visible = false
+    private var moving = false
+    public override fun onMount() {
+        themes.mount(None)
+    }
+    public override fun update(): UiInvalidation {
+        val activity = props.value.activity
+        moving = (
+            activity ==
+                Some(VoiceActivity.Processing) ||
+                (
+                    props.value.peaks.size ==
+                        0L &&
+                        (
+                            activity ==
+                                Some(VoiceActivity.Listening) ||
+                                activity ==
+                                Some(VoiceActivity.Speaking)
+                        )
+                )
+        ) &&
+            themes.read(None).tokens.motion.preference ==
+            MotionPreference.Full
+        animation.update(moving, Duration.milliseconds(1400L))
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val options = props.value.options
+        val size = constraints.constrain(Size(options.width, options.height))
+        if (context.childCount > 0L) {
+            context
+                .measureChild(
+                    0L,
+                    Constraints(size.width, Some(size.width), size.height, Some(size.height))
+                )
+            context.placeChild(0L, Point(0.0, 0.0))
+        }
+        return LayoutResult(LayoutMetrics(size), Unit)
+    }
+    public override fun scene(context: SceneContext, value: Unit) {
+        val input = props.value
+        val options = input.options
+        val rect = Rect(0.0, 0.0, context.size.width, context.size.height)
+        val rtl = context.layoutDirection == LayoutDirection.Rtl
+        val position = options.position?.value ?: 1.0
+        val palette = themes.read(None).tokens.palette
+        val played = options.color ?:
+            when (input.activity) {
+                case Some(VoiceActivity.Error) -> palette.destructive.background
+                case Some(VoiceActivity.Muted) -> palette.muted.foreground
+                else -> palette.primary.background
+            }
+        val left = options.remainingColor ?: palette.border
+        val phase = animation.phase.value
+        val animated = moving
+        visible = false
+        context
+            .draw { target ->
+                visible = loadingVisible(target.canvas, rect, 1.0)
+                if (visible) {
+                    val total = input.peaks.size
+                    val slots = max(1.0, floor(rect.width / 4.0)).toLong()
+                    val bars = if (total == 0L) slots else if (slots > total) total else slots
+                    val step = rect.width / bars.toDouble()
+                    val width = min(4.0, step * 0.7)
+                    for (index in 0L..<bars) {
+                        val t = (index.toDouble() + 0.5) / bars.toDouble()
+                        var amplitude = 0.0
+                        if (animated)
+                            amplitude = 0.18 +
+                                0.68 *
+                                abs(sin((t * 1.5 - phase) * 6.283185307179586))
+                        else if (input.activity != Some(VoiceActivity.Muted))
+                            for (i in (index * total / bars)..<((index + 1L) * total / bars))
+                                amplitude = max(amplitude, input.peaks[i])
+                        val height = min(rect.height, max(2.0, amplitude * rect.height))
+                        val x = rect.width * (if (rtl) 1.0 - t else t)
+                        target
+                            .canvas
+                            .drawRoundRect(
+                                Rect(
+                                    x - width / 2.0, (rect.height - height) / 2.0,
+                                    width, height
+                                ),
+                                width / 2.0,
+                                width / 2.0,
+                                Paint(if (t <= position) played else left)
+                            )
+                    }
+                }
+            }
+        context.children()
+        loadingParticipation(context, animation.phase, visible && animated)
+    }
+}
+
+private fun waveView(
+    peaks: Array<Double>,
+    options: WaveformBuilder,
+    activity: VoiceActivity?
+): View {
+    for (peak in peaks)
+        requireComponent(peak.isFinite() && peak >= 0.0 && peak <= 1.0, "invalid peak")
+    nonnegative(options.height, "invalid waveform height")
+    nonnegative(options.width, "invalid waveform width")
+    val children = ArrayList<View>()
+    when (options.position) {
+        case Some(val position) -> {
+            val values = binding({ [position.value] }, { updated -> position.value = updated[0L] })
+            children
+                .add(
+                    slider(values, RangeSpec(0.0, 1.0)) {
+                        this.enabled = options.enabled
+                        this.keyboardStep = Some(0.01)
+                        this.semantics = ComponentSemantics(name = Some(options.label))
+                        this.onValueCommit = { _ -> options.onSeek(position.value) }
+                        this.style = sliderStyle {
+                            this.track { this.background(None) }
+                            this.range { this.background(None) }
+                            this.thumbSize = Some(10.0)
+                        }
+                    }
+                )
+        }
+
+        case None -> {}
+    }
+    return element(
+        WaveInput(peaks, options, activity), { props, mount -> WaveInk(props, mount) },
+        children.toArray(), key = options.key
+    )
+}
+
+/** Normalized peak envelopes can be prepared once per recording and reused as playback advances. */
+public fun waveform(peaks: Array<Double>, configure: WaveformBuilder.() -> Unit = {}): View {
+    val options = WaveformBuilder()
+    options.configure()
+    return waveView(peaks, options, None)
+}
+
+/** Uses real levels when supplied and an activity-state animation while processing. */
+public fun voiceVisualizer(
+    activity: VoiceActivity,
+    label: String,
+    peaks: Array<Double> = [],
+    width: Double = 120.0,
+    key: ViewKey = ViewKey.Position
+): View {
+    val options = WaveformBuilder()
+    options.width = width
+    options.height = 28.0
+    return row {
+        this.key = key
+        this.alignment = CrossAlignment.Center
+        this.spacing = 8.0
+        this.add(waveView(peaks, options, Some(activity)))
+        this.label(label)
+    }
+}

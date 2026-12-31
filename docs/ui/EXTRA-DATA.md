@@ -122,4 +122,3 @@ val grid = dataGrid(model) {
 `dataGrid` 继承 `dataTable` 的配置、排序、筛选、选择、调宽和虚拟列表。按当前可见数据列数设置 `frozenStart`、`frozenEnd`。冻结起始列时选择框一起固定。窄屏会依次释放放不下的冻结列。左右布局随界面书写方向镜像。
 
 `reorderRows = true` 打开行拖动和 Alt 加上下键。排序生效时暂停移动。对本地数据，`model.moveRow(source,target,after)` 按稳定键重建本地记录，保留查询和选择。外部分页数据需要传入 `onMove = Some { source,target,after -> ... }` 处理重排并用 `replaceData` 回写。可拖到当前已呈现的目标行，不支持跨页拖动。
-

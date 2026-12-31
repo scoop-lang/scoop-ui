@@ -1,0 +1,240 @@
+package scoop.ui.component
+
+import scoop.text.*
+import scoop.graphics.*
+import scoop.ui.style.*
+import scoop.icons.lucide.plus as attachGlyph
+import scoop.icons.lucide.arrowUp as sendGlyph
+import scoop.ui.*
+import scoop.ui.text.TextEditorState
+import scoop.ui.component.column as composerColumn
+
+/** An immutable request. Attachments and selection are snapshotted at submission time. */
+public class PromptRequest public constructor(
+    public val text: String,
+    public val files: Array<DropFile>,
+    public val model: String?,
+    public val effort: String?
+)
+
+/** The application accepts or rejects each submission and owns its network task. */
+public class PromptInputState public constructor(
+    public val editor: TextEditorState = TextEditorState(),
+    public val attachments: DropZoneState = DropZoneState(),
+    public val maximumQueue: Long = 8L
+) {
+    private val waiting = state<Array<PromptRequest>>([])
+    private var submitting = false
+    public val queued: Array<PromptRequest> get() = waiting.value
+    public val ready: Boolean
+        get() = !editor.isComposing &&
+            (editor.committedText.trim() != "" || attachments.files.size > 0L)
+    init {
+        requireComponent(maximumQueue >= 0L, "invalid prompt queue limit")
+    }
+
+    /** Insert at the selected UTF-8 range, preserving editor undo and any uncommitted IME session. */
+    public fun insertToken(text: String): Boolean = !editor.isComposing &&
+        editor.replace(editor.selection.range, text)
+
+    public fun submit(
+        send: (PromptRequest) -> Boolean !{Throw<Throwable>},
+        busy: Boolean = false,
+        model: String? = None,
+        effort: String? = None
+    ): Boolean {
+        if (!ready || submitting) return false
+        val request = PromptRequest(editor.committedText, attachments.files, model, effort)
+        val revision = editor.revision
+        submitting = true
+        try {
+            if (busy || queued.size != 0L) {
+                if (queued.size >= maximumQueue) return false
+                val previous = queued
+                waiting.value = Array<PromptRequest>(previous.size + 1L) { i ->
+                    if (i == previous.size) request else previous[i]
+                }
+            } else if (!send(request)) return false
+            if (editor.revision == revision) editor.replaceAll("")
+            if (attachments.files === request.files) attachments.clear()
+            return true
+        } finally {
+            submitting = false
+        }
+    }
+
+    /** Call after the current task completes. A rejected send keeps the oldest request in place. */
+    public fun sendNext(send: (PromptRequest) -> Boolean !{Throw<Throwable>}): Boolean {
+        if (submitting || queued.size == 0L) return false
+        val first = queued[0L]
+        submitting = true
+        try {
+            if (!send(first)) return false
+            return removeQueued(first)
+        } finally {
+            submitting = false
+        }
+    }
+
+    public fun cancel(request: PromptRequest): Boolean = !submitting && removeQueued(request)
+    private fun removeQueued(request: PromptRequest): Boolean {
+        val result = ArrayList<PromptRequest>()
+        for (entry in queued)
+            if (entry !== request) result.add(entry)
+        if (result.size == queued.size) return false
+        waiting.value = result.toArray()
+        return true
+    }
+}
+
+public class PromptInputBuilder internal constructor() {
+    public var busy: Boolean = false
+    public var enabled: Boolean = true
+    public var allowDrop: Boolean = true
+    public var model: String? = None
+    public var effort: String? = None
+    public var toolbar: View? = None
+    public var onStop: (() -> Unit !{Throw<Throwable>})? = None
+    public var placeholder: String = "Ask a question"
+    public var sendLabel: String = "Send"
+    public var stopLabel: String = "Stop"
+    public var queueLabel: String = "Queue"
+    public var cancelLabel: String = "Cancel"
+    public var rows: Long = 2L
+    public var key: ViewKey = ViewKey.Position
+    internal val files = DropZoneBuilder()
+    public fun files(configure: DropZoneBuilder.() -> Unit) {
+        files.configure()
+    }
+}
+
+/** Primary+Enter follows the same IME-safe path as the send button. */
+public fun promptInput(
+    model: PromptInputState,
+    send: (PromptRequest) -> Boolean !{Throw<Throwable>},
+    configure: PromptInputBuilder.() -> Unit = {}
+): View {
+    val options = PromptInputBuilder()
+    options.configure()
+    val action = {
+        if (options.enabled) model.submit(send, options.busy, options.model, options.effort)
+        Unit
+    }
+    val enqueue = options.busy || model.queued.size > 0L
+    val files = options.files
+    files.enabled = files.enabled && options.enabled
+    val body = composerColumn {
+        this.spacing = 8.0
+        for (request in model.queued) {
+            this
+                .row {
+                    this.spacing = 6.0
+                    this
+                        .item(
+                            scoop
+                                .ui
+                                .component
+                                .label(
+                                    if (request.text == "") request.files[0L].name else request.text
+                                )
+                        ) {
+                            this.grow = 1.0;
+                            this.shrink = 1.0
+                        }
+                    this
+                        .button(
+                            options.cancelLabel,
+                            {
+                                model.cancel(request);
+                                Unit
+                            }
+                        ) {
+                            this.size = ButtonSize.Sm
+                            this.enabled = options.enabled
+                            this.variant = ButtonVariant.Ghost
+                        }
+                }
+        }
+        if (model.attachments.files.size > 0L || model.attachments.rejected.size > 0L)
+            this.add(fileList(model.attachments, files))
+        this
+            .textarea(model.editor) {
+                this.placeholder = options.placeholder
+                this.enabled = options.enabled
+                this.rows = options.rows
+                this.chrome = TextFieldChrome.Bare
+                this.onSubmit = { _ -> action() }
+            }
+        this
+            .row {
+                this.spacing = 6.0
+                this.alignment = CrossAlignment.Center
+                this.justify = MainAlignment.SpaceBetween
+                when (if (options.allowDrop) model.attachments.chooser(files) else files.onChoose) {
+                    case Some(val pick) ->
+                        this
+                            .button({ appearance -> appearance.icon(attachGlyph) }, pick) {
+                                this.enabled = files.enabled
+                                this.variant = ButtonVariant.Secondary
+                                this.semantics = ComponentSemantics(name = Some(files.choose))
+                                this.size = ButtonSize.IconSm
+                                this
+                                    .style {
+                                        this
+                                            .surface {
+                                                this.style { this.corners(Corners.all(22.0)) }
+                                            }
+                                    }
+                            }
+                    case None -> {}
+                }
+                when (options.toolbar) {
+                    case Some(val view) -> this.item(view) { this.shrink = 1.0 }
+                    case None -> {}
+                }
+                if (options.busy)
+                    when (options.onStop) {
+                        case Some(val stop) ->
+                            this
+                                .button(options.stopLabel, stop) {
+                                    this.variant = ButtonVariant.Destructive
+                                    this.enabled = options.enabled
+                                }
+                        case None -> this.spinner()
+                    }
+                this
+                    .button({ appearance -> appearance.icon(sendGlyph) }, action) {
+                        this.size = ButtonSize.IconSm
+                        this
+                            .style {
+                                this.surface { this.style { this.corners(Corners.all(22.0)) } }
+                            }
+                        this.semantics = ComponentSemantics(
+                            name = Some(if (enqueue) options.queueLabel else options.sendLabel)
+                        )
+                        this.enabled = options.enabled &&
+                            model.ready &&
+                            (!enqueue || model.queued.size < model.maximumQueue)
+                    }
+            }
+    }
+    val panel = card(body) {
+        this.size = CardSize.Sm
+        this.key = options.key
+    }
+    return if (options.allowDrop)
+        fileTarget(model.attachments, files.enabled, panel, options.key, files.mediaType)
+    else
+        panel
+}
+
+/** A starter action can insert a suggestion or submit it directly. */
+public fun promptSuggestion(
+    title: String,
+    prompt: String,
+    onPick: (String) -> Unit !{Throw<Throwable>},
+    configure: ButtonBuilder.() -> Unit = {}
+): View = button(title, { onPick(prompt) }) {
+    this.variant = ButtonVariant.Outline
+    this.configure()
+}
