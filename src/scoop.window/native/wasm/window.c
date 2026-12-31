@@ -16,7 +16,7 @@ EM_JS(int, window_bind, (Dispatch entry, void *context, Retire retire, void *obs
   const listen = (node, name, fn, capture=false) =>
     node.addEventListener(name, fn, {signal: abort.signal, capture});
   w.inside = node => !!node && (node === canvas || node === w.editor ||
-    w.semantics?.contains(node) || w.menu?.contains(node) || w.elements?.owns(node));
+    w.semantics?.contains(node) || w.menu?.contains(node) || !!w.elements?.owns(node));
   const attrs = ["tabindex", "aria-label"].map(k => [k, canvas.getAttribute(k)]);
   const oldTouch = canvas.style.touchAction, oldCursor = canvas.style.cursor;
   let raf, timer, ratio, disposed = false, pending = false;
