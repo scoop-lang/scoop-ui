@@ -1,0 +1,255 @@
+package scoop.examples.gallery.audio
+
+import scoop.audio.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.component.column as voiceColumn
+import scoop.ui.component.frame as voiceFrame
+
+/**
+ * A ten-second in-memory recorder for desktop and web. No device is opened on mount.
+ * Poll non-blocking reads/writes on the window thread and always close on navigation.
+ */
+public class VoicePage public constructor(scope: ComponentScope) : Component(scope) {
+    private val session = SpeechInputState()
+    private val selected = state<String?>(None)
+    private val devices = state<Array<AudioInputDevice>>([])
+    private val muted = state(false)
+    private val peaks = state<Array<Double>>([])
+    private val level = state(0.0)
+    private val position = state(0.0)
+    private val playing = state(false)
+    private val duration = state(0.0)
+    private val warning = state("")
+    private val clock = scope.createDeadline { tick() }
+    private val limit = 480000L
+    private val samples = MutableArray<Float>(limit * 2L) { _ -> 0.0f }
+    private var recorder: AudioInput? = None
+    private var output: AudioOutput? = None
+    private var playback: AudioStream? = None
+    private var frames = 0L
+    private var startFrame = 0L
+    private var queued = 0L
+
+    init {
+        scope
+            .onDispose {
+                try {
+                    closeInput()
+                } finally {
+                    closeOutput()
+                }
+            }
+    }
+
+    private fun schedule() {
+        clock.schedule(MonotonicTimeSource.now() + Duration.milliseconds(40L))
+    }
+    private fun closeInput() {
+        val active = recorder
+        recorder = None
+        active?.close()
+    }
+    private fun closeOutput() {
+        val active = output
+        output = None
+        playback = None
+        active?.close()
+    }
+
+    private fun refreshDevices() {
+        try {
+            devices.value = AudioInput.devices()
+            warning.value = ""
+        } catch (_error: AudioException) {
+            warning.value = "Cannot list microphones. Check audio permissions and try again."
+        }
+    }
+    private fun selectedDevice(): AudioInputDevice? {
+        for (device in devices.value)
+            if (Some(device.id) == selected.value) return Some(device)
+        return None
+    }
+    private fun start(id: Long) {
+        try {
+            setPlaying(false)
+            recorder = Some(AudioInput.open(device = selectedDevice(), channels = 2))
+            warning.value = ""
+            frames = 0L
+            peaks.value = []
+            duration.value = 0.0
+            position.value = 0.0
+            schedule()
+        } catch (_error: AudioException) {
+            failInput(id)
+        }
+    }
+    private fun failInput(id: Long) {
+        closeInput()
+        level.value = 0.0
+        session.fail(id, "Microphone unavailable. Check permissions and the selected device.")
+    }
+    private fun finish(id: Long) {
+        closeInput()
+        level.value = 0.0
+        if (frames == 0L) {
+            session.fail(id, "No input received. Allow microphone access before finishing.")
+            return
+        }
+        duration.value = frames.toDouble() / 48000.0
+        peaks.value = waveformPeaks(samples, 72, 0L, frames * 2L)
+        // This example records only. Applications can submit the same PCM to their own recognizer.
+        session.complete(id, "")
+        refreshDevices()
+    }
+    private fun reset() {
+        closeInput()
+        setPlaying(false)
+        frames = 0L
+        level.value = 0.0
+        position.value = 0.0
+        duration.value = 0.0
+        peaks.value = []
+    }
+    private fun capture(input: AudioInput) {
+        val offset = frames
+        val count = input.tryRead(samples, frames, limit - frames)
+        if (count == 0L) return
+        frames += count
+        val bars = waveformPeaks(samples, 32, offset * 2L, count * 2L)
+        peaks.value = bars
+        var peak = 0.0
+        for (bar in bars)
+            if (bar > peak) peak = bar
+        level.value = peak
+        if (frames == limit && session.finishRecording(session.run)) finish(session.run)
+    }
+    private fun listen(stream: AudioStream) {
+        val consumed = startFrame + stream.consumedFrames
+        if (consumed >= frames) {
+            position.value = duration.value
+            setPlaying(false)
+            return
+        }
+        position.value = consumed.toDouble() / 48000.0
+        if (queued < frames) queued += stream.tryWrite(samples, queued, frames - queued)
+    }
+    private fun failOutput() {
+        closeOutput()
+        playing.value = false
+        warning.value = "Playback failed. Check your audio output."
+    }
+    private fun setPlaying(value: Boolean) {
+        closeOutput()
+        playing.value = false
+        if (!value || frames == 0L || session.phase == SpeechPhase.Recording) return
+        try {
+            val device = AudioOutput.open()
+            output = Some(device)
+            startFrame = (position.value * 48000.0).toLong()
+            if (startFrame >= frames) startFrame = 0L
+            queued = startFrame
+            val stream = device.openStream(12000)
+            playback = Some(stream)
+            playing.value = true
+            warning.value = ""
+            listen(stream)
+            schedule()
+        } catch (_error: AudioException) {
+            failOutput()
+        }
+    }
+    private fun tick() {
+        try {
+            when (recorder) {
+                case Some(val input) -> capture(input)
+                case None ->
+                    when (playback) {
+                        case Some(val stream) -> listen(stream)
+                        case None -> {}
+                    }
+            }
+        } catch (_error: AudioException) {
+            if (session.phase == SpeechPhase.Recording) failInput(session.run) else failOutput()
+        }
+        if (session.phase == SpeechPhase.Recording || playing.value) schedule()
+    }
+    public override fun render(): View {
+        val recording = session.phase == SpeechPhase.Recording
+        val activity = if (recording)
+            VoiceActivity.Listening
+        else if (playing.value)
+            VoiceActivity.Speaking
+        else if (muted.value) VoiceActivity.Muted else VoiceActivity.Idle
+        val status = if (recording) {
+            if (peaks.value.size == 0L) "Waiting for microphone" else "Listening"
+        } else if (playing.value) "Playing" else if (muted.value) "Muted" else "Ready"
+        val names = ArrayList<Choice<String>>()
+        for (device in devices.value)
+            names.add(Choice(ViewKey.Text(device.id), device.id, device.name))
+        val play = binding({ playing.value }, { value -> setPlaying(value) })
+        val host = this
+        val panel = voiceColumn {
+            this.spacing = 16.0
+            this.typography("Voice & audio", TypographyRole.H2)
+            this
+                .typography(
+                    "Record up to 10 seconds. Audio stays on this device and is discarded when you leave.",
+                    TypographyRole.Muted
+                )
+            this.add(voiceVisualizer(activity, status, host.peaks.value))
+            this
+                .add(
+                    micSelector(
+                        names.toArray(),
+                        host.selected.binding(),
+                        host.muted.binding(),
+                        host.level.value
+                    ) { this.enabled = !recording }
+                )
+            this
+                .button("Refresh microphones", { host.refreshDevices() }) {
+                    this.variant = ButtonVariant.Outline
+                    this.size = ButtonSize.Sm
+                    this.enabled = !recording
+                }
+            this
+                .add(
+                    speechInput(
+                        host.session,
+                        { token -> host.start(token) },
+                        { token -> host.finish(token) },
+                        { _ -> host.reset() }
+                    ) {
+                        this.enabled = !host.muted.value
+                        this.peaks = host.peaks.value
+                    }
+                )
+            this.separator()
+            this
+                .add(
+                    audioPlayer(
+                        host.peaks.value,
+                        host.duration.value,
+                        host.position.binding(),
+                        play
+                    ) {
+                        this.title = "Local recording"
+                        this.onSeek = { _ ->
+                            if (host.playing.value) host.setPlaying(true);
+                            Unit
+                        }
+                    }
+                )
+            if (host.duration.value > 0.0)
+                this
+                    .button("Discard recording", { host.reset() }) {
+                        this.variant = ButtonVariant.Ghost
+                    }
+            if (host.warning.value != "") this.fieldError(host.warning.value)
+        }
+        return voiceFrame(panel) { this.maxWidth = Some(420.0) }
+    }
+}

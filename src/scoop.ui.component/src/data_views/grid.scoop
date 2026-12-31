@@ -1,0 +1,232 @@
+package scoop.ui.component
+
+import scoop.graphics.*
+import scoop.ui.*
+
+/** Frozen counts refer to visible data columns. A leading selector follows the first pinned column. */
+public class DataGridOptions public constructor(
+    public val frozenStart: Long = 0L,
+    public val frozenEnd: Long = 0L,
+    public val reorderRows: Boolean = false,
+    public val onMove: ((ViewKey, ViewKey, Boolean) -> Unit !{Throw<Throwable>})? = None
+) {
+    init {
+        requireComponent(frozenStart >= 0L && frozenEnd >= 0L, "negative frozen column count")
+    }
+}
+
+/** All dataTable options also apply to a dataGrid. */
+public class DataGridBuilder internal constructor() : DataTableBuilder() {
+    public var frozenStart: Long = 0L
+    public var frozenEnd: Long = 0L
+    public var reorderRows: Boolean = false
+    /** Overrides local row movement for application-owned datasets. True inserts after the anchor. */
+    public var onMove: ((ViewKey, ViewKey, Boolean) -> Unit !{Throw<Throwable>})? = None
+}
+
+/** Data table with column pinning and optional unsorted row movement. */
+public fun <Row> dataGrid(
+    state: DataTableState<Row>,
+    configure: DataGridBuilder.() -> Unit = {}
+): View {
+    val builder = DataGridBuilder()
+    builder.configure()
+    val options = DataGridOptions(
+        builder.frozenStart,
+        builder.frozenEnd,
+        builder.reorderRows,
+        builder.onMove
+    )
+    return component(
+        builder.snapshot(state, Some(options)),
+        { props, scope -> DataTable(props, scope) },
+        builder.key
+    )
+}
+
+/** Physical clipping and positioning, shared by all mounted rows for this frame. */
+internal fun frozenGeometry(
+    widths: TableWidths,
+    start: Long,
+    end: Long,
+    rtl: Boolean,
+    offset: Double,
+    viewport: Double
+): FrozenGeometry {
+    val values = widths.values
+    val positions = ArrayList<Double>()
+    var sum = 0.0
+    for (width in values) {
+        positions.add(if (rtl) widths.total - sum - width else sum)
+        sum += width
+    }
+    val origins = positions.toArray()
+    // A narrow window unpins the innermost columns instead of making them unreachable.
+    val limit = lowerBound(viewport - 40.0, 0.0)
+    var leading = 0.0
+    var trailing = 0.0
+    var i = 0L
+    var j = values.size
+    while (i < start && i < j && leading + values[i] <= limit) {
+        leading += values[i]
+        i += 1L
+    }
+    while (values.size - j < end && j > i && leading + trailing + values[j - 1L] <= limit) {
+        j -= 1L
+        trailing += values[j]
+    }
+    val left = if (rtl) trailing else leading
+    val right = viewport - (if (rtl) leading else trailing)
+    return FrozenGeometry(
+        offset,
+        viewport,
+        origins,
+        i,
+        j,
+        left,
+        right,
+        lowerBound(widths.total - viewport, 0.0)
+    )
+}
+
+internal class FrozenGeometry(
+    val offset: Double,
+    val viewport: Double,
+    val origins: Array<Double>,
+    val first: Long,
+    val last: Long,
+    val left: Double,
+    val right: Double,
+    val remaining: Double
+) {
+    fun translation(index: Long, rtl: Boolean): Double {
+        if (index >= first && index < last) return 0.0
+        return if ((index < first) != rtl) offset else offset - remaining
+    }
+}
+
+internal class GridPins(private val options: DataGridOptions, private val selector: Boolean) {
+    var view: ScrollViewport? = None
+    var frame: FrozenGeometry? = None
+    var height = 0.0
+    fun present(
+        viewport: ScrollViewport,
+        widths: TableWidths,
+        layout: ScrollLayout,
+        direction: LayoutDirection
+    ) {
+        val count = if (options.frozenStart > widths.values.size)
+            widths.values.size
+        else
+            options.frozenStart
+        val start = if (selector && count > 0L) count + 1L else count
+        view = Some(viewport)
+        height = layout.snapshot.viewport.height
+        frame = Some(
+            frozenGeometry(
+                widths,
+                start,
+                options.frozenEnd,
+                direction == LayoutDirection.Rtl,
+                layout.presentationOffset.x,
+                layout.snapshot.viewport.width
+            )
+        )
+    }
+}
+
+private class FrozenInput(val pins: GridPins, val index: Long)
+
+private class FrozenCell(private val props: Props<FrozenInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun update(): UiInvalidation = UiInvalidation.Layout
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        val input = props.value
+        val geometry = input.pins.frame!!
+        val index = input.index
+        val fixed = index < geometry.first || index >= geometry.last
+        val x = geometry.translation(index, context.layoutDirection == LayoutDirection.Rtl)
+        val left = if (fixed) 0.0 else geometry.left
+        val width = if (fixed)
+            geometry.viewport
+        else
+            lowerBound(geometry.right - geometry.left, 0.0)
+        // Clip hit testing, semantics, and paint together. Reveal the middle pane on focus only.
+        context
+            .withScrollReveal(
+                input.pins.view!!, Rect(left, 0.0, width, input.pins.height),
+                if (fixed) ScrollAxes.Vertical else ScrollAxes.Horizontal
+            ) { local ->
+                local
+                    .clipRect(
+                        Rect(
+                            geometry.offset + left - geometry.origins[index],
+                            0.0,
+                            width,
+                            local.size.height
+                        )
+                    )
+                local.translate(x, 0.0)
+                local.children()
+            }
+    }
+}
+
+internal fun frozenCells(pins: GridPins?, row: TableRowProps, children: Array<View>): Array<View> {
+    val viewport = pins ?: return children
+    return Array<View>(children.size) { index ->
+        element(
+            FrozenInput(viewport, index),
+            { props, scope -> FrozenCell(props, scope) },
+            [children[index]],
+            row.cells[index].key
+        )
+    }
+}
+
+internal class GridMoves<Row>(
+    private val state: DataTableState<Row>,
+    private val options: DataGridOptions
+) {
+    private val group = MoveGroup<ViewKey>()
+    private fun move(source: ViewKey, target: ViewKey, after: Boolean) {
+        val rows = state.result.rows
+        if (source ==
+            target ||
+            state.query.sorting.size >
+            0L ||
+            rows.indexOfKey(source) ==
+            None ||
+            rows.indexOfKey(target) ==
+            None
+        )
+            return
+        when (options.onMove) {
+            case Some(val action) -> action(source, target, after)
+
+            case None -> {
+                state.moveRow(source, target, after);
+                Unit
+            }
+        }
+    }
+    private fun step(source: ViewKey, y: Int) {
+        val rows = state.result.rows
+        val index = rows.indexOfKey(source) ?: return
+        val destination = index + y.toLong()
+        if (destination >= 0L && destination < rows.count)
+            move(source, rows.keyAt(destination), y > 0)
+    }
+    fun wrap(key: ViewKey, content: View): View = moveRegion(
+        group, key, key, content, source = true, verticalOnly = true,
+        drop = { source, target, after -> move(source, target, after) },
+        step = { source, _, y -> step(source, y) }
+    )
+}

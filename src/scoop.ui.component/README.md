@@ -4,6 +4,10 @@
 
 本页介绍组件的选择与组合，并展示真实 Gallery 外观。完整参数、类型和重载由生成的 package 与声明页提供。
 
+## 0.2.2 新增组件
+
+在 [UI Gallery](https://registry.scoop-lang.org/artifacts/ui-gallery/index.html) 中可以按组件名搜索。新增 21 个示例页面，覆盖[表单、颜色和设置行](../../docs/ui/EXTRA-FIELDS.md)、[数据、导航与交互](../../docs/ui/EXTRA-DATA.md)以及[文件、会话和语音](../../docs/ui/EXTRA-CONVERSATION.md)。[HeroUI 对照表](../../docs/ui/HEROUI-COMPONENTS.md)列出对应入口和分工。
+
 ## 依赖与入门
 
 以下示例创建一个原生窗口，向同一个 UI 根提供主题与字体，并用 State 驱动按钮计数。将以下配置写入 `Cone.toml`。
@@ -23,7 +27,7 @@ kind = "executable"
 "scoop:scoop.ui" = "0.2.0"
 "scoop:scoop.ui.style" = "0.2.0"
 "scoop:scoop.ui.style.shadcn" = "0.2.0"
-"scoop:scoop.ui.component" = "0.2.1"
+"scoop:scoop.ui.component" = "0.2.2"
 ```
 
 在 `src/main.scoop` 中创建计数器组件。

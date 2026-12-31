@@ -1,0 +1,245 @@
+package scoop.ui.component
+
+import scoop.datetime.LocalDate
+import scoop.graphics.*
+import scoop.math.abs
+import scoop.platform.time.MonotonicInstant
+import scoop.test.*
+import scoop.time.*
+import scoop.ui.*
+
+@Test
+private class DataViewTest {
+    @Test
+    fun `numbers round before compact promotion and group by locale`() {
+        assertEquals("-12,345.63", NumberFormat().format(-12345.625))
+        assertEquals("1.0M", NumberFormat(digits = 1L, compact = true).format(999999.0))
+        assertEquals(
+            "1.25亿",
+            NumberFormat(NumberLocale.Chinese, compact = true).format(125000000.0)
+        )
+        assertEquals(
+            "1.500,00 €",
+            NumberFormat(NumberLocale.German, NumberStyle.Currency("€")).format(1500.0)
+        )
+        assertEquals(
+            "12,5 %",
+            NumberFormat(NumberLocale.French, NumberStyle.Percent, 1L).format(0.125)
+        )
+        assertEquals("0", NumberFormat(digits = 0L).format(-0.125))
+        assertFailsWith<IllegalArgumentException> { NumberFormat(digits = 21L) }
+    }
+
+    @Test
+    fun `emoji filtering respects tone sequences categories and bounded recency`() {
+        val model = EmojiPickerState(recentLimit = 2L)
+        model.tone.value = EmojiTone.Medium
+        model.query.replaceAll("  赞 ")
+        assertEquals(1L, model.results().size)
+        assertEquals("👍🏽", model.pick(model.results()[0L].glyph))
+        assertEquals(
+            "👩🏽‍💻",
+            EmojiEntry("👩‍💻", "Engineer", "People", toneOffset = Some(1L)).display(EmojiTone.Medium)
+        )
+        model.query.replaceAll("WAVE")
+        assertEquals("👋", model.results()[0L].glyph)
+        model.category.value = Some("Food")
+        assertEquals(0L, model.results().size)
+        model.query.replaceAll("")
+        model.pick("☕")
+        model.pick("👍")
+        model.pick("👋")
+        model.recentOnly.value = true
+        assertEquals(2L, model.results().size)
+        assertEquals("👋", model.recent[0L])
+        assertEquals("👍", model.recent[1L])
+        model.clearRecent()
+        assertEquals(0L, model.results().size)
+        assertFailsWith<IllegalArgumentException> { model.pick("?") }
+    }
+
+    @Test
+    fun `kanban moves are atomic across columns and reject stale anchors`() {
+        val first = KanbanCard("a", "A")
+        val model = KanbanState(
+            [
+                KanbanColumn("todo", "Todo", [first, KanbanCard("b", "B")]),
+                KanbanColumn("done", "Done", color = Some(Color.Black))
+            ]
+        )
+        assertTrue(model.step("a", 0, 1))
+        assertEquals("b", model.columns[0L].cards[0L].id)
+        assertTrue(model.move("a", "done"))
+        assertTrue(model.columns[1L].cards[0L] === first)
+        val before = model.columns
+        assertFalse(model.move("b", "todo", Some("a")))
+        assertFalse(model.move("b", "missing"))
+        assertFalse(model.step("b", -1, 0))
+        assertTrue(model.columns === before)
+        assertTrue(model.step("b", 1, 0))
+        assertTrue(model.move("b", "done", Some("a")))
+        assertEquals("b", model.columns[1L].cards[0L].id)
+        assertEquals(0L, model.columns[0L].cards.size)
+        assertTrue(model.columns[1L].color == Some(Color.Black))
+        assertFailsWith<IllegalArgumentException> {
+            model.replace([KanbanColumn("bad", "Bad", [first, first])])
+        }
+        assertEquals(2L, model.columns.size)
+    }
+
+    @Test
+    fun `agenda leap year paging and moves retain duration and reject invalid slots`() {
+        val anchor = LocalDate(2024, 2, 29)
+        val model = AgendaState(anchor, [AgendaEvent("sync", "Sync", anchor, 615, 30)])
+        assertEquals(7L, model.visibleDates().size)
+        assertEquals(Some(LocalDate(2024, 2, 26)), model.visibleDates()[0L])
+        assertTrue(model.step("sync", 1, 1))
+        assertEquals(LocalDate(2024, 3, 1), model.events[0L].date)
+        assertEquals(675, model.events[0L].minute)
+        assertFalse(model.move("sync", anchor, 1411))
+        assertTrue(model.move("sync", anchor, 1410))
+        model.mode.value = AgendaMode.Month
+        assertEquals(42L, model.visibleDates().size)
+        assertEquals(Some(LocalDate(2024, 1, 29)), model.visibleDates()[0L])
+        assertTrue(model.step("sync", 0, 1))
+        assertEquals(LocalDate(2024, 3, 7), model.events[0L].date)
+        assertEquals(30, model.events[0L].duration)
+        assertTrue(model.advance(1))
+        assertEquals(LocalDate(2024, 3, 29), model.date.value)
+        model.mode.value = AgendaMode.Day
+        assertEquals(1L, model.visibleDates().size)
+        assertFailsWith<IllegalArgumentException> { AgendaEvent("id", "Invalid", anchor, 1440) }
+    }
+
+    @Test
+    fun `mercator projection wraps across the date line and holds the zoom anchor`() {
+        val camera = MapCamera(MapPoint(179.0, 0.0), 3.0)
+        val marker = MapPoint(-179.0, 12.5)
+        val size = Size(512.0, 384.0)
+        val view = MapProjection(camera, size)
+        val p = view.project(marker)
+        assertTrue(p.x > 256.0 && p.x < 270.0)
+        val result = view.unproject(p)
+        assertTrue(abs(result.latitude - marker.latitude) < 0.000001)
+        assertTrue(abs(result.longitude - marker.longitude) < 0.000001)
+        val zoom = MapProjection(camera.scale(2.0, Point(p.x - 256.0, p.y - 192.0)), size)
+        assertTrue(abs(zoom.project(marker).x - p.x) < 0.000001)
+        assertTrue(abs(zoom.project(marker).y - p.y) < 0.000001)
+        assertEquals(22.0, camera.scale(99.0).zoom)
+        assertEquals(0.0, camera.scale(-99.0).zoom)
+        val tiles = view.tiles()
+        assertTrue(tiles.size > 1L)
+        for (tile in tiles) {
+            assertTrue(tile.x >= 0L && tile.x < 8L && tile.y >= 0L && tile.y < 8L)
+            assertEquals(3, tile.z)
+        }
+        val markers = [
+            MapMarker("a", marker, "Point A"),
+            MapMarker("b", MapPoint(-179.01, 12.5), "Point B")
+        ]
+        assertEquals(2L, view.clusters(markers, 24.0, None)[0L].size)
+        assertEquals(2L, view.clusters(markers, 24.0, Some("b")).size)
+        assertEquals(2L, view.clusters(markers, 0.0, None).size)
+    }
+
+    @Test
+    fun `frozen panes mirror align and release space on a narrow viewport`() {
+        val tracks = TableWidths([80.0, 200.0, 120.0], 400.0)
+        val a = frozenGeometry(tracks, 1L, 1L, false, 60.0, 260.0)
+        assertEquals(80.0, a.left)
+        assertEquals(140.0, a.right)
+        assertEquals(60.0, a.translation(0L, false))
+        assertEquals(0.0, a.translation(1L, false))
+        assertEquals(-80.0, a.translation(2L, false))
+        val b = frozenGeometry(tracks, 1L, 1L, true, 60.0, 260.0)
+        assertEquals(120.0, b.left)
+        assertEquals(180.0, b.right)
+        assertEquals(-80.0, b.translation(0L, true))
+        assertEquals(60.0, b.translation(2L, true))
+        assertEquals(320.0, b.origins[0L])
+        val tiny = frozenGeometry(tracks, 1L, 1L, false, 0.0, 96.0)
+        assertEquals(0.0, tiny.left)
+        assertEquals(96.0, tiny.right)
+        assertFailsWith<IllegalArgumentException> { DataGridOptions(frozenEnd = -1L) }
+    }
+
+    @Test
+    fun `grid row moves retain selection and refuse sorted and external data`() {
+        val a = ViewKey.Text("a")
+        val b = ViewKey.Text("b")
+        val c = ViewKey.Text("c")
+        val rows = TableRows([TableRecord(a, 1), TableRecord(b, 2), TableRecord(c, 3)])
+        val columns = [
+            TableColumn<Int>("id", "ID", { _ -> empty() }, compare = Some { l, r -> l - r })
+        ]
+        val model = DataTableState(TableData.Local(rows), columns)
+        model.setSelected(a, true)
+        assertTrue(model.moveRow(a, c, true))
+        assertTrue(model.isSelected(a))
+        assertEquals(a, model.result.rows.keyAt(2L))
+        assertEquals(b, model.result.rows.keyAt(0L))
+        assertFalse(model.moveRow(a, c, true))
+        assertFalse(model.moveRow(a, ViewKey.Text("other")))
+        model.toggleSort("id")
+        assertFalse(model.moveRow(a, c, true))
+        model.replaceData(TableData.Provided(rows, 3L))
+        assertFalse(DataTableState(TableData.Provided(rows, 3L), columns).moveRow(a, b, true))
+    }
+
+    @Test
+    fun `hold confirmations require continuous time and cannot replay`() {
+        val gate = FeedbackHold()
+        val start = MonotonicInstant(0L, 0)
+        val duration = Duration.milliseconds(800L)
+        gate.begin(start, duration)
+        assertFalse(gate.release(start + Duration.milliseconds(799L)))
+        assertFalse(gate.release(start + duration))
+        gate.begin(start, duration)
+        assertTrue(gate.release(start + duration))
+        assertFalse(gate.release(start + duration))
+        gate.begin(start, duration)
+        gate.cancel()
+        assertFalse(gate.release(start + duration))
+        val center = Point(100.0, 50.0)
+        val transform = holoTransform(Size(200.0, 100.0), Point(200.0, 0.0), 0.1)
+        assertEquals(center, transform.map(center))
+        assertTrue(transform.map(Point(0.0, 0.0)) != Point(0.0, 0.0))
+    }
+
+    @Test
+    fun `navigation honors section boundaries and direction hysteresis`() {
+        val sections = [
+            TocSection("a", "First", 0.0),
+            TocSection("b", "Second", 100.0),
+            TocSection("c", "Third", 230.0)
+        ]
+        assertEquals(Some(0L), currentTocSection(sections, 99.0, 200.0))
+        assertEquals(Some(1L), currentTocSection(sections, 100.0, 200.0))
+        assertEquals(Some(2L), currentTocSection(sections, 200.0, 200.0))
+        assertEquals(None, currentTocSection([], 0.0, 1.0))
+        val nav = NavbarVisibility()
+        assertTrue(nav.update(15.0, 32.0))
+        assertFalse(nav.update(32.0, 32.0))
+        assertFalse(nav.update(42.0, 32.0))
+        assertFalse(nav.update(37.0, 32.0))
+        assertTrue(nav.update(10.0, 32.0))
+        assertTrue(nav.update(0.0, 32.0))
+    }
+
+    @Test
+    fun `flow reaction and rating boundaries are enforced before mounting`() {
+        val model = state("first")
+        val step = StepperItem("first", "First")
+        stepper([step], model.binding())
+        assertFailsWith<IllegalArgumentException> { stepper([step, step], model.binding()) }
+        assertFailsWith<IllegalArgumentException> { stepper([step], state("other").binding()) }
+        assertFailsWith<IllegalArgumentException> { rating(state(5.1).binding()) }
+        assertFailsWith<IllegalArgumentException> {
+            emojiReactionButton("👏", -1L, state(false).binding())
+        }
+        rating(state(3.5).binding(), readOnly = true)
+        assertFailsWith<IllegalArgumentException> {
+            pressableFeedback(empty(), {}, hold = Duration.milliseconds(-1L))
+        }
+    }
+}

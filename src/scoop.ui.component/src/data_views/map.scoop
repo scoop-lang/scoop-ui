@@ -1,0 +1,459 @@
+package scoop.ui.component
+
+import scoop.collections.HashSet
+import scoop.graphics.*
+import scoop.math.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.window.*
+import scoop.ui.component.column as mapColumn
+import scoop.ui.component.frame as mapFrame
+import scoop.ui.component.row as mapRow
+
+/** Geographic coordinates in degrees, longitude first. */
+public class MapPoint public constructor(
+    public val longitude: Double,
+    public val latitude: Double
+) {
+    init {
+        requireComponent(
+            longitude >= -180.0 && longitude <= 180.0 && latitude >= -90.0 && latitude <= 90.0,
+            "invalid geographic coordinate"
+        )
+    }
+}
+
+private fun unitWrap(x: Double): Double = x - floor(x)
+
+private fun mapUnit(point: MapPoint): Point {
+    val angle = upperBound(lowerBound(point.latitude, -85.0511287798066), 85.0511287798066) *
+        PI /
+        180.0
+    val s = sin(angle)
+    return Point(
+        (point.longitude + 180.0) / 360.0,
+        0.5 - log10((1.0 + s) / (1.0 - s)) * 2.302585092994046 / (4.0 * PI)
+    )
+}
+
+private fun mapDegrees(x: Double, y: Double): MapPoint {
+    val clipped = upperBound(lowerBound(y, 0.0), 1.0)
+    val latitude = atan2(exp(PI * (1.0 - 2.0 * clipped)), 1.0) * 360.0 / PI - 90.0
+    return MapPoint(unitWrap(x) * 360.0 - 180.0, latitude)
+}
+
+/** A north-up Web Mercator camera. A zoom of zero shows a 256-unit world. */
+public class MapCamera public constructor(
+    public val center: MapPoint,
+    public val zoom: Double = 2.0
+) {
+    init {
+        requireComponent(zoom >= 0.0 && zoom <= 22.0, "map zoom outside 0..22")
+    }
+    internal val world = 256.0 * pow(2.0, zoom)
+    internal val origin = mapUnit(center)
+    /** Pan by the logical pixel movement of a dragged point on the map. */
+    public fun pan(x: Double, y: Double): MapCamera = MapCamera(
+        mapDegrees(origin.x - x / world, origin.y - y / world),
+        zoom
+    )
+    /** Keep the point under the supplied offset from the viewport center stationary. */
+    public fun scale(delta: Double, anchor: Point = Point(0.0, 0.0)): MapCamera {
+        val next = MapCamera(center, upperBound(lowerBound(zoom + delta, 0.0), 22.0))
+        val ratio = 1.0 - next.world / world
+        return next.pan(anchor.x * ratio, anchor.y * ratio)
+    }
+}
+
+public class MapState public constructor(initial: MapCamera) {
+    public val camera: State<MapCamera> = state(initial)
+    public val selected: State<String?> = state<String?>(None)
+    public fun zoom(delta: Double) {
+        camera.value = camera.value.scale(delta)
+    }
+    public fun pan(x: Double, y: Double) {
+        camera.value = camera.value.pan(x, y)
+    }
+}
+
+/** An XYZ tile address and its destination in the current logical viewport. */
+public class MapTile internal constructor(
+    public val z: Int,
+    public val x: Long,
+    public val y: Long,
+    public val bounds: Rect
+)
+
+public class MapMarker public constructor(
+    public val id: String,
+    public val point: MapPoint,
+    public val title: String,
+    public val details: View? = None,
+    public val color: Color? = None
+)
+
+public class MapRoute public constructor(
+    public val points: Array<MapPoint>,
+    public val color: Color? = None,
+    public val width: Double = 3.0
+) {
+    init {
+        requireComponent(width > 0.0 && width.isFinite(), "invalid map route width")
+    }
+}
+
+internal class MarkerCluster(val center: Point, val marker: MapMarker) {
+    var size = 1L
+    fun covers(location: Point, radius: Double): Boolean {
+        val x = center.x - location.x
+        val y = center.y - location.y
+        return x * x + y * y <= radius * radius
+    }
+}
+
+/** Projection passed to a map layer. External tile loading and caching remain with the application. */
+public class MapProjection public constructor(public val camera: MapCamera, public val size: Size) {
+    private val origin = camera.origin
+    private val world = camera.world
+    public fun project(point: MapPoint): Point {
+        val unit = mapUnit(point)
+        return Point(
+            size.width / 2.0 + (unitWrap(unit.x - origin.x + 0.5) - 0.5) * world,
+            size.height / 2.0 + (unit.y - origin.y) * world
+        )
+    }
+    public fun unproject(point: Point): MapPoint = mapDegrees(
+        origin.x + (point.x - size.width / 2.0) / world,
+        origin.y + (point.y - size.height / 2.0) / world
+    )
+
+    /** Tile x wraps at the antimeridian. Tile y never wraps. */
+    public fun tiles(): Array<MapTile> {
+        val level = floor(camera.zoom)
+        val count = pow(2.0, level).toLong()
+        val scale = world / count.toDouble()
+        val left = origin.x * world - size.width / 2.0
+        val top = origin.y * world - size.height / 2.0
+        val result = ArrayList<MapTile>()
+        for (y in floor(top / scale).toLong()..<ceil((top + size.height) / scale).toLong()) {
+            if (y < 0L || y >= count) continue
+            for (x in floor(left / scale).toLong()..<ceil((left + size.width) / scale).toLong()) {
+                val rect = Rect(
+                    x.toDouble() * scale - left,
+                    y.toDouble() * scale - top,
+                    scale,
+                    scale
+                )
+                result.add(MapTile(level.toInt(), ((x % count) + count) % count, y, rect))
+            }
+        }
+        return result.toArray()
+    }
+    internal fun clusters(markers: Array<MapMarker>, radius: Double, selected: String?): Array<
+        MarkerCluster
+    > {
+        val result = ArrayList<MarkerCluster>()
+        for (marker in markers) {
+            val center = project(marker.point)
+            if (center.x <
+                -12.0 ||
+                center.x >
+                size.width +
+                12.0 ||
+                center.y <
+                -12.0 ||
+                center.y >
+                size.height +
+                12.0
+            )
+                continue
+            var grouped = false
+            if (radius > 0.0 && camera.zoom < 22.0 && selected != Some(marker.id)) {
+                for (cluster in result)
+                    if (selected != Some(cluster.marker.id) && cluster.covers(center, radius)) {
+                        cluster.size += 1L
+                        grouped = true
+                        break
+                    }
+            }
+            if (!grouped) result.add(MarkerCluster(center, marker))
+        }
+        return result.toArray()
+    }
+}
+
+private class MapInput(
+    val state: MapState,
+    val markers: Array<MapMarker>,
+    val routes: Array<MapRoute>,
+    val layer: ((PaintContext, MapProjection) -> Unit !{Throw<Throwable>})?,
+    val height: Double,
+    val radius: Double
+)
+
+private class VisibleMap(val input: MapInput, val markers: Array<MarkerCluster>)
+
+private class MapCanvas(private val props: Props<MapInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val themes = ThemeAccess(scope)
+    private var visible: VisibleMap? = None
+    private var last = Point(0.0, 0.0)
+    private var moved = false
+    private val area = scope
+        .createArea(focusable = true) { context, _ ->
+            if (context.phase == RoutedPhase.Notification && scope.isMounted) scope.requestFrame()
+        }
+    private val focus = scope.focusTarget(area, FocusOptions())
+    private val drag = scope
+        .drag(area, DragOptions(DragAxis.Horizontal, threshold = 0.0)) { event -> handle(event) }
+    init {
+        area.scope.defaultAction = { context, event ->
+            when (event) {
+                case Keyboard(val key) -> keyboard(context, key)
+                else -> {}
+            }
+        }
+    }
+    public override fun onMount() {
+        themes.mount(None)
+    }
+    public override fun update(): UiInvalidation = UiInvalidation.Layout
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > = LayoutResult(
+        LayoutMetrics(
+            constraints.constrain(Size(constraints.maxWidth ?: 480.0, props.value.height))
+        ),
+        Unit
+    )
+    private fun keyboard(context: RoutedEventContext, key: KeyEvent) {
+        if (key.synthetic || key.state != ElementState.Pressed || context.defaultPrevented) return
+        val state = props.value.state
+        when (key.logicalKey) {
+            case Named(NamedKey.ArrowLeft) -> state.pan(64.0, 0.0)
+            case Named(NamedKey.ArrowRight) -> state.pan(-64.0, 0.0)
+            case Named(NamedKey.ArrowDown) -> state.pan(0.0, -64.0)
+            case Named(NamedKey.ArrowUp) -> state.pan(0.0, 64.0)
+
+            case Named(NamedKey.Escape) -> {
+                drag.cancel();
+                state.selected.value = None
+            }
+
+            case Named(NamedKey.PageUp) -> state.zoom(1.0)
+            case Named(NamedKey.PageDown) -> state.zoom(-1.0)
+            else -> return
+        }
+        context.consume()
+    }
+    private fun handle(event: DragEvent) {
+        if (!scope.isMounted) return
+        when (event) {
+            case Started(val sample) -> {
+                focus.handle.requestFocus(FocusOrigin.Pointer)
+                last = sample.start
+                moved = false
+            }
+
+            case Moved(val sample) -> pan(sample.position)
+
+            case Ended(val sample) -> {
+                pan(sample.position)
+                if (!moved) activate(sample.position)
+            }
+
+            case Cancelled(_, _) -> {}
+        }
+    }
+    private fun pan(point: Point) {
+        val x = point.x - last.x
+        val y = point.y - last.y
+        if (!moved && x * x + y * y < 16.0) return
+        moved = true
+        last = point
+        if (x != 0.0 || y != 0.0) props.value.state.pan(x, y)
+    }
+    private fun activate(point: Point) {
+        val accepted = visible ?: return
+        if (accepted.input !== props.value) return
+        val state = accepted.input.state
+        for (i in accepted.markers.size - 1L downTo 0L) {
+            val cluster = accepted.markers[i]
+            if (cluster.covers(point, 16.0)) {
+                if (cluster.size > 1L) {
+                    state.selected.value = None
+                    state.camera.value = MapCamera(cluster.marker.point, state.camera.value.zoom)
+                        .scale(1.0)
+                } else
+                    state.selected.value = Some(cluster.marker.id)
+                return
+            }
+        }
+        state.selected.value = None
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        val input = props.value
+        val frame = MapProjection(input.state.camera.value, context.size)
+        val selected = input.state.selected.value
+        val clusters = frame.clusters(input.markers, input.radius, selected)
+        val bounds = Rect(0.0, 0.0, context.size.width, context.size.height)
+        val theme = themes.read(None)
+        val palette = theme.tokens.palette
+        val appearance = ChartAppearance(theme, scope.defaultFonts, context.layoutDirection)
+        context.clipRect(bounds)
+        context.place(area, bounds)
+        context
+            .onFrameComplete { completion ->
+                if (completion.submission == FrameSubmission.Accepted && scope.isMounted)
+                    visible = Some(VisibleMap(input, clusters))
+            }
+        context
+            .draw { paint ->
+                val canvas = paint.canvas
+                canvas.drawRect(bounds, Paint(palette.muted.background))
+                when (input.layer) {
+                    case Some(val draw) -> draw(paint, frame)
+                    case None ->
+                        for (tile in frame.tiles())
+                            canvas
+                                .drawRect(
+                                    tile.bounds,
+                                    Paint(palette.border, PaintingStyle.Stroke, 1.0)
+                                )
+                }
+                for (route in input.routes) {
+                    val line = Paint(
+                        route.color ?: palette.primary.background,
+                        strokeWidth = route.width
+                    )
+                    for (i in 1L..<route.points.size) {
+                        val a = frame.project(route.points[i - 1L])
+                        val b = frame.project(route.points[i])
+                        val world = frame.camera.world
+                        if (abs(a.x - b.x) <= world / 2.0)
+                            canvas.drawLine(a, b, line)
+                        else {
+                            val shift = if (a.x < b.x) world else -world
+                            canvas.drawLine(a, Point(b.x - shift, b.y), line)
+                            canvas.drawLine(Point(a.x + shift, a.y), b, line)
+                        }
+                    }
+                }
+                for (cluster in clusters) {
+                    val color = cluster.marker.color ?: palette.primary.background
+                    val center = cluster.center
+                    if (cluster.size == 1L) {
+                        if (selected == Some(cluster.marker.id))
+                            canvas.drawCircle(center, 17.0, Paint(color.withAlpha(0.24)))
+                        canvas.drawCircle(center, 9.0, Paint(palette.background.background))
+                        canvas.drawCircle(center, 7.0, Paint(color))
+                    } else {
+                        val number = cluster.size.toString()
+                        val size = appearance.measure(number)
+                        val radius = lowerBound(14.0, size.width / 2.0 + 4.0)
+                        canvas.drawCircle(center, radius + 2.0, Paint(color))
+                        canvas.drawCircle(center, radius, Paint(palette.background.background))
+                        appearance
+                            .draw(
+                                canvas,
+                                number,
+                                Point(center.x - size.width / 2.0, center.y - size.height / 2.0),
+                                true
+                            )
+                    }
+                }
+                if (area.isFocusVisible)
+                    canvas
+                        .drawRect(
+                            bounds,
+                            Paint(palette.primary.background, PaintingStyle.Stroke, 3.0)
+                        )
+            }
+    }
+}
+
+/** Interactive map. Select a marker for its popup or a cluster to zoom in. */
+public fun geoMap(
+    state: MapState,
+    markers: Array<MapMarker> = [],
+    routes: Array<MapRoute> = [],
+    height: Double = 288.0,
+    clusterRadius: Double = 32.0,
+    layer: ((PaintContext, MapProjection) -> Unit !{Throw<Throwable>})? = None,
+    key: ViewKey = ViewKey.Position
+): View {
+    val ids = HashSet<String>()
+    for (marker in markers)
+        requireComponent(ids.add(marker.id), "duplicate map marker")
+    nonnegative(height, "invalid map height")
+    nonnegative(clusterRadius, "invalid map cluster radius")
+    val input = MapInput(state, markers, routes, layer, height, clusterRadius)
+    val canvas = element(input, { props, scope -> MapCanvas(props, scope) }, [])
+    return stack {
+        this.key = key
+        this.alignment = Alignment(AxisAlignment.Start, AxisAlignment.End)
+        this.add(canvas)
+        this
+            .add(
+                mapColumn {
+                    this.spacing = 6.0
+                    for (marker in markers)
+                        if (state.selected.value == Some(marker.id)) {
+                            this
+                                .add(
+                                    mapFrame(
+                                        mapColumn {
+                                            this.label(marker.title)
+                                            when (marker.details) {
+                                                case Some(val details) -> this.add(details)
+                                                case None -> {}
+                                            }
+                                            this
+                                                .button("Close", { state.selected.value = None }) {
+                                                    this.size = ButtonSize.Sm
+                                                }
+                                        }
+                                    ) {
+                                        this.padding = Some(Insets.all(10.0))
+                                        this.surface = Some(SurfaceKind.Elevated)
+                                    }
+                                )
+                        }
+                    this
+                        .add(
+                            mapRow {
+                                this.spacing = 4.0
+                                this
+                                    .button("−", { state.zoom(-1.0) }) {
+                                        this.enabled = state.camera.value.zoom > 0.0
+                                        this.semantics = ComponentSemantics(name = Some("Zoom out"))
+                                    }
+                                this
+                                    .button("+", { state.zoom(1.0) }) {
+                                        this.enabled = state.camera.value.zoom < 22.0
+                                        this.semantics = ComponentSemantics(name = Some("Zoom in"))
+                                    }
+                                if (markers.size > 0L)
+                                    this
+                                        .button(
+                                            "Next marker",
+                                            {
+                                                var next = 0L
+                                                for (i in 0L..<markers.size)
+                                                    if (state.selected.value == Some(markers[i].id))
+                                                        next = (i + 1L) % markers.size
+                                                val target = markers[next]
+                                                state.camera.value = MapCamera(
+                                                    target.point,
+                                                    state.camera.value.zoom
+                                                )
+                                                state.selected.value = Some(target.id)
+                                            }
+                                        ) { this.variant = ButtonVariant.Secondary }
+                            }
+                        )
+                }
+            )
+    }
+}
