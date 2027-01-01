@@ -13,6 +13,10 @@ try {
   page.on("console", event => {
     if (event.type() === "error") errors.push(event.text());
   });
+  // Capture the exact text passed to the browser without touching the system clipboard.
+  await page.addInitScript(() => {
+    navigator.clipboard.writeText = async text => { window.copiedCode = text; };
+  });
   const font = page.waitForResponse(response =>
     new URL(response.url()).pathname.endsWith("/Gallery-DejaVuSansMono.ttf"), { timeout: 90000 });
   await page.goto(url, { timeout: 90000 });
@@ -30,7 +34,12 @@ try {
   await press("Conversation app");
   await has("review.scoop");
   await has("editor.readOnly = true");
-  await control("Copy").waitFor();
+  const copy = await control("Copy").boundingBox();
+  assert(copy);
+  await page.mouse.click(copy.x + copy.width / 2, copy.y + copy.height / 2);
+  await page.waitForFunction(() => typeof window.copiedCode === "string");
+  assert.equal(await page.evaluate(() => window.copiedCode),
+    "val editor = CodeEditorState(document)\neditor.readOnly = true");
   await has("Read project.scoop");
   await press("Reviewed 2 files");
   await page.locator('[aria-label="Read project.scoop"]').waitFor({ state: "hidden" });
