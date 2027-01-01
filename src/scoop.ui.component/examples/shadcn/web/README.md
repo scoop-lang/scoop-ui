@@ -29,6 +29,14 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory "$out"
 
 用支持 Wasm GC 和标准异常处理的浏览器打开 [本地页面](http://127.0.0.1:8000/)。发布时原样复制输出目录，确认服务器按 JavaScript 模块和 WebAssembly 的 MIME 类型返回 `.mjs` 与 `.wasm`。支持部署在子路径。正式站点用 HTTPS，以便使用浏览器剪贴板。不要直接双击 HTML。
 
+## 设置行回归测试
+
+启动本地 Gallery 后，在本目录运行以下命令。需要 Node.js、`playwright-core` 和 Chrome。脚本点击设置行和行内选择器，检查选项同步、弹层关闭和无障碍描述。也可将本地 URL 换成已部署的 Gallery 地址。
+
+```sh
+node settings.test.mjs http://127.0.0.1:8000/
+```
+
 ## 使用和排障
 
 - 页面显式选择 `auto`。底栏显示实际后端。画布尚未绑定 GL 且设备不可用时使用 `raster`。GL 丢失期间等待恢复，成功后保留原来的示例、输入和主题。
