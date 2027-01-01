@@ -4,6 +4,8 @@
 
 本页介绍组件的选择与组合，并展示真实 Gallery 外观。完整参数、类型和重载由生成的 package 与声明页提供。
 
+0.2.4 修复了在 `cellSelect` 中切换选项时窗口可能停止响应的问题。更新字段的无障碍标签和说明时，按钮不会再引用已关闭的弹层。
+
 0.2.3 在发布清单中显式声明 WebAssembly GC 目标。浏览器项目请从此版本开始使用新增的网页文件和选择器接口。
 
 ## 0.2.2 新增组件
@@ -29,7 +31,7 @@ kind = "executable"
 "scoop:scoop.ui" = "0.2.0"
 "scoop:scoop.ui.style" = "0.2.0"
 "scoop:scoop.ui.style.shadcn" = "0.2.0"
-"scoop:scoop.ui.component" = "0.2.3"
+"scoop:scoop.ui.component" = "0.2.4"
 ```
 
 在 `src/main.scoop` 中创建计数器组件。
