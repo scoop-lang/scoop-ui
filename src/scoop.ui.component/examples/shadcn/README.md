@@ -25,7 +25,9 @@ DocumentTabs 的标签栏与实体页体使用不同底色，选中标题与正�
 - **Data app**：本地样例付款的筛选、排序、分页、选择和行内备注；行菜单的删除确认同时更新表格与图表，通知中的 Undo 恢复原记录及备注。
 - **Conversation app**：消息、附件、可编辑的嵌套 Trace、异步回复与图片，以及带条件分支的问卷；支持插入历史、保存／恢复阅读位置和答案、错误回跳与重复提交防护，切页取消任务。
 
-Bubble、Message、Marker、Attachment、Trace 页面提供窄宽、逻辑对齐、独立动作和真实异步更新。Bubble 展示全部变体及上下反应区；Message 可增删头像／页脚并保留草稿。Attachment 包含五种状态、三种尺寸、横纵媒体及可滚动图片组。Trace 支持嵌套编辑、受控／拒绝展开、链接动作及 Dialog／Sheet；页面和 Sheet 分别持有编辑器状态。切页取消任务，明暗、Style、RTL 与减少动态沿顶部设置。
+打开 [Conversation app](src/app_conversation.scoop) 可查看一轮带文件的代码审阅。共享示例使用 `scoop.markdown` 解析段落、粗体、行内代码和围栏代码块。桌面宿主通过 `codeBlock.renderCode` 注入 [只读编辑器](platform/desktop/conversation_code.scoop)。浏览器和移动端使用组件内置的可选择代码正文。点击 **Answer questions** 可以跳转到问卷。
+
+Bubble、Message、Marker、Attachment、Trace 页面提供窄宽、独立动作和真实异步更新。Bubble 展示全部变体及上下反应区；Message 可增删头像／页脚并保留草稿。Attachment 包含五种状态、三种尺寸、横纵媒体及可滚动图片组。Trace 支持嵌套编辑、受控／拒绝展开、链接动作及 Dialog／Sheet；页面和 Sheet 分别持有编辑器状态。切页取消任务，明暗、Style、RTL 与减少动态沿顶部设置。
 
 Message Scroller 页面使用稳定消息 key，提供新回合、真实异步流式回复、历史插入、延迟图片、保存／恢复阅读位置和清空恢复。Auto follow 显式启用末端跟随；拖选正文、输入备注或向上滚动后保持阅读位置。顶部主题／RTL 与 Narrow 可组合检查；切页取消示例任务并释放图片。
 

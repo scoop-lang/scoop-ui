@@ -45,9 +45,52 @@ val composer = promptInput(draft, { request ->
 | 分步进度、问卷审批 | `agentProgress`、`approvalCard` |
 | 工具参数、结果和错误 | `chatTool` |
 | 过程说明与动态文字 | `reasoning`、`textShimmer` |
-| 可选择、复制的代码 | `codeBlock`。内置轻量词法着色，可用 `highlight` 接入语言解析器 |
+| 可选择、复制的代码 | `codeBlock`。内置轻量词法着色，可以用 `highlight` 提供着色结果，或用 `renderCode` 替换正文 |
 
 审批的 `Denied` 回调不会提交问卷。工具调用、打开引用、执行操作和重试都由应用处理。任务或推理过程默认运行时展开、结束时折叠，用户手动切换后尊重其选择。
+
+## 组合一轮对话
+
+从 0.2.5 开始，`messageGroup` 默认在消息之间留 12 个逻辑单位，`traceGroup` 内的步骤共用紧凑的行距。两者都可以用 `spacing` 调整。静态行和可点击行预留相同的焦点框空间。消息的标题与页脚默认和正文表面齐边，设置 `captionInset` 可增加缩进。
+
+```scoop
+val prompt = message({ align ->
+    bubble("如何让预览只读？") {
+        this.align = align
+        this.variant = BubbleVariant.Muted
+    }
+}) { this.align = MessageAlignment.End }
+val answer = bubble("将编辑器状态设为只读。") { this.variant = BubbleVariant.Ghost }
+val code = codeBlock("editor.readOnly = true", "Scoop")
+val file = attachment("review.scoop")
+val turn = messageGroup {
+    this.marker("今天") { this.variant = MarkerVariant.Separator }
+    this.add(prompt)
+    this.traceGroup {
+        this.traceLine("已查看两个文件")
+        this.traceLine("已核对编辑器配置")
+    }
+    this.message(answer)
+    this.add(code)
+    this.item(file) { this.align = Some(CrossAlignment.Start) }
+}
+```
+
+`attachmentGroup` 负责多文件横向滚动。问卷可作为独立的 `TranscriptItem` 放在消息之后，使用稳定的键让 `scrollToMessage` 直接定位。标题、选项和操作区已包含内边距。完整示例见 [Conversation app](../../src/scoop.ui.component/examples/shadcn/src/app_conversation.scoop)。
+
+### 自定义代码正文
+
+`CodeBlockBuilder.renderCode` 接收原始字符串、语言和当前 `Theme`，返回一个 `View`。例如，桌面 Gallery 将正文交给应用提供的 `reviewCode` 函数。
+
+```scoop
+val preview = codeBlock("editor.readOnly = true", "Scoop") {
+    this.renderCode = Some { source, _, theme -> reviewCode(source, theme) }
+}
+```
+
+设置 `renderCode` 后，正文的选择、滚动、尺寸和资源释放由返回的视图负责，组件保留语言栏、复制按钮和背景。复制始终使用传给 `codeBlock` 的原文，包括空格和换行符。省略 `renderCode` 时，内置的可选中文本使用 `highlight` 或默认着色。两者同时提供时只调用 `renderCode`。
+
+[桌面适配器](../../src/scoop.ui.component/examples/shadcn/platform/desktop/conversation_code.scoop) 使用 `scoop.ui.editor` 的只读编辑器。[回复示例](../../src/scoop.ui.component/examples/shadcn/src/conversation_answer.scoop) 在应用层解析 Markdown 段落和围栏代码块。组件库本身不依赖编辑器或 Markdown 解析器。
 
 ## 语音与播放
 
