@@ -4,6 +4,12 @@
 
 [UI 文档索引](docs/README.md)汇总框架、控件、图形、窗口和桌面规范，以及各平台的实现与性能验证记录。
 
+## 在 React 中使用 Scoop UI
+
+[在线体验 Orbit Press](https://scoop-lang.github.io/scoop-ui/) 的海报编辑器。用右侧的 React 面板调整图形、配色和标题，再拖动 Scoop UI 画布中的圆点，观察面板上的坐标同步变化。完成后可导出 PNG。
+
+在[组件实验室](https://scoop-lang.github.io/scoop-ui/#lab)里，点击任意一行的星星，即可对照 React、Vue、Svelte 和原生 DOM 如何使用同一个 Scoop UI 评分组件。参阅 [JavaScript 绑定与本地运行说明](js-binding/README.md)。
+
 ## 开发
 
 从仓库根运行以下命令。选择与源码配套的已准备 Scoop sysroot，内含系统库、公共 C 头及本目标的原生开发输入。

@@ -1,0 +1,141 @@
+package scoop.ui.wasm.bridge
+
+import scoop.js.runtime.*
+import scoop.json.*
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.ui.style.material.materialTheme
+
+/** Implemented once for each generated view factory. */
+public interface Widget {
+    public fun render(data: JsonValue): View !{Throw<Throwable>}
+}
+
+private class Draft(val field: String, val id: Long, val value: JsonValue)
+
+/** Shared model semantics for all frameworks. One instance per mounted root. */
+public class WidgetState internal constructor(initial: JsonValue) {
+    private val confirmed = state(initial["inputs"]!!)
+    private val drafts = ArrayList<Draft>()
+    private var revision = initial["revision"]!!.asLong()
+    private var epoch = initial["epoch"]!!.asLong()
+    private var through = 0L
+    private var serial = 0L
+    internal val inputs: JsonValue get() = confirmed.value
+
+    private fun read(field: String): JsonValue {
+        val data = inputs
+        for (draft in drafts)
+            if (draft.field == field) return draft.value
+        return data[field]!!
+    }
+
+    private fun edit(field: String, value: JsonValue) {
+        confirmed.checkMutation()
+        serial += 1L
+        for (i in 0L..<drafts.size) {
+            if (drafts[i].field == field) {
+                drafts.removeAt(i)
+                break
+            }
+        }
+        drafts.add(Draft(field, serial, value))
+        // A Slider reads back its expected drag position before any JS can run.
+        confirmed.value = inputs
+        notify(
+            "ui.edit",
+            jsonObject {
+                add("field", JsonValue.fromString(field))
+                add("value", value)
+                add("id", JsonValue.fromLong(this @WidgetState.serial))
+                add("epoch", JsonValue.fromLong(this @WidgetState.epoch))
+            }
+        )
+    }
+
+    public fun <T> model(
+        field: String,
+        decode: (JsonValue) -> T !{Throw<Throwable>},
+        encode: (T) -> JsonValue !{Throw<Throwable>}
+    ): Binding<T> = binding({ decode(read(field)) }, { next -> edit(field, encode(next)) })
+
+    public fun event(name: String, arguments: JsonValue) {
+        notify(
+            "ui.event",
+            jsonObject {
+                add("name", JsonValue.fromString(name))
+                add("args", arguments)
+                add("epoch", JsonValue.fromLong(this @WidgetState.epoch))
+            }
+        )
+    }
+
+    internal fun apply(data: JsonValue) {
+        val next = data["revision"]!!.asLong()
+        val acknowledged = data["through"]!!.asLong()
+        val generation = data["epoch"]!!.asLong()
+        val snapshot = data["inputs"]!!
+        if (next <= revision || generation < epoch) return
+        if (generation > epoch) {
+            drafts.clear()
+            epoch = generation
+            through = 0L
+        }
+        if (acknowledged < through || acknowledged > serial) return
+        through = acknowledged
+        revision = next
+        var i = drafts.size
+        while (i > 0L) {
+            i -= 1L
+            if (drafts[i].id <= through) drafts.removeAt(i)
+        }
+        confirmed.value = snapshot
+    }
+}
+
+private class WidgetRoot(
+    scope: ComponentScope,
+    private val current: WidgetState,
+    private val widget: Widget
+) : Component(scope) {
+    private val channel = Channel { request ->
+        val accepted = scope
+            .application
+            .proxy()
+            .post { _ ->
+                scope
+                    .dispatch {
+                        reply(request) {
+                            if (request["op"]!!.asString() != "ui.commit")
+                                throw IllegalArgumentException()
+                            current.apply(request["args"]!!)
+                            JsonValue.nullValue()
+                        }
+                    }
+            }
+        if (!accepted) reply(request) { throw IllegalStateException(Some("window closing")) }
+    }
+
+    public override fun onMount() {
+        channel.open()
+    }
+    public override fun onUnmount() {
+        channel.close()
+    }
+    public override fun render(): View = widget.render(current.inputs)
+}
+
+/** Runs an ordinary UI application with the selected generated component as its stable root. */
+public fun mountWidget(
+    token: String,
+    contract: String,
+    create: (String, WidgetState) -> Widget !{Throw<Throwable>}
+) {
+    val init = connect(token, contract)
+    val current = WidgetState(init)
+    val name = init["name"]!!.asString()
+    val widget = create(name, current)
+    handle(Context(ThemeSource(materialTheme()))) {
+        runUiApplication(name, { scope -> WidgetRoot(scope, current, widget) })
+    }
+}

@@ -1,0 +1,151 @@
+package scoop.js.runtime
+
+import scoop.json.*
+
+@Extern(name = "scoop_js_claim")
+private fun claim(key: Ptr<UInt8>, length: Int): Int !{}
+
+@Extern(name = "scoop_js_listen")
+private fun listen(f: FunPtr<(Ptr<Unit>) -> Int !{}>, ctx: Ptr<Unit>) !{}
+
+@Extern(name = "scoop_js_keep")
+private fun keep(f: FunPtr<(Ptr<Unit>) -> Int !{}>, ctx: Ptr<Unit>) !{}
+
+@Extern(name = "scoop_js_read")
+private fun readBytes(bytes: Ptr<UInt8>?): Int !{}
+
+@Extern(name = "scoop_js_write")
+private fun writeBytes(bytes: Ptr<UInt8>, length: Int) !{}
+
+@Extern(name = "scoop_js_disconnect")
+private fun disconnect() !{}
+
+private fun receive(): JsonValue {
+    @Unsafe {
+        val data = MutableArray<UInt8>(readBytes(None).toLong()) { _ -> 0u }
+        val text = data
+            .withDataPointer { ptr, length ->
+                @Unsafe {
+                    readBytes(Some(ptr))
+                    return@withDataPointer String.fromUtf8(ptr, length)
+                }
+            }
+        return Json.parse(text)
+    }
+}
+
+private fun send(value: JsonValue) {
+    @Unsafe {
+        Json
+            .stringify(value)
+            .withUtf8Bytes { ptr, length ->
+                @Unsafe {
+                    writeBytes(ptr, length.toInt())
+                }
+            }
+    }
+}
+
+/** Claims the one-use endpoint before creating resources for an asynchronous mount. */
+public fun connect(token: String, contract: String): JsonValue {
+    @Unsafe {
+        val ok = token
+            .withUtf8Bytes { p, length ->
+                @Unsafe {
+                    return@withUtf8Bytes claim(p, length.toInt())
+                }
+            }
+        if (ok != 1) throw IllegalStateException(Some("bridge startup cancelled"))
+    }
+    val data = receive()
+    if (data["contract"]!!.asString() != contract || data["protocol"]!!.asLong() != 1L)
+        throw IllegalArgumentException(Some("bridge version mismatch"))
+    return data["initial"]!!
+}
+
+public fun notify(name: String, data: JsonValue) {
+    send(
+        jsonObject {
+            add("event", JsonValue.fromString(name))
+            add("data", data)
+        }
+    )
+}
+
+public fun reply(request: JsonValue, call: () -> JsonValue !{Throw<Throwable>}) {
+    val id = request["id"]!!
+    val response = try {
+        val result = call()
+        jsonObject {
+            add("id", id);
+            add("result", result)
+        }
+    } catch (error: Throwable) {
+        val message = if (error is Exception) error.message ?: "Scoop exception" else "Scoop error"
+        jsonObject {
+            add("id", id);
+            add("error", JsonValue.fromString(message))
+        }
+    }
+    send(response)
+}
+
+/** Window owners retain this registration until their component leaves the tree. */
+public class Channel public constructor(
+    private val deliver: (JsonValue) -> Unit !{Throw<Throwable>}
+) {
+    private var current: ForeignCallback<(Ptr<Unit>) -> Int>? = None
+
+    public fun open() {
+        when (current) {
+            case None -> Unit;
+            case Some(_) -> throw IllegalStateException()
+        }
+        @Unsafe {
+            val events = foreignCallback<(Ptr<Unit>) -> Int>(
+                {
+                    deliver(receive());
+                    1
+                }, 0, ForeignCallbackMode.Reusable
+            )
+            current = Some(events)
+            listen(events.function, events.context)
+        }
+    }
+
+    public fun close() {
+        val active = current ?: return
+        current = None
+        @Unsafe {
+            disconnect()
+            releaseForeignCallback(active)
+        }
+    }
+}
+
+/** Keep an ordinary library alive through the Wasm loader's mounted application contract. */
+public fun serve(
+    token: String,
+    contract: String,
+    dispatch: (String, JsonValue) -> JsonValue !{Throw<Throwable>}
+) {
+    val _ = connect(token, contract)
+    val channel = Channel { request ->
+        reply(request) { dispatch(request["op"]!!.asString(), request["args"]!!) }
+    }
+    channel.open()
+    try {
+        @Unsafe {
+            val retire = foreignCallback<(Ptr<Unit>) -> Int>(
+                {
+                    channel.close();
+                    1
+                }, 0, ForeignCallbackMode.OneShot
+            )
+            keep(retire.function, retire.context)
+        }
+    } catch (error: Throwable) {
+        channel.close()
+        throw error
+    }
+}
