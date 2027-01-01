@@ -18,6 +18,7 @@
 out="$(mktemp -d)"
 scoop build . --target wasm32-unknown-wasmgc --release \
   --web-resource fonts/Gallery-DejaVuSans.ttf \
+  --web-resource fonts/Gallery-DejaVuSansMono.ttf \
   --web-resource fonts/Gallery-NotoSansCJKsc-Regular.otf \
   --web-resource fonts/Gallery-Noto-COLRv1.ttf \
   -o "$out/gallery.web"
@@ -29,12 +30,13 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory "$out"
 
 用支持 Wasm GC 和标准异常处理的浏览器打开 [本地页面](http://127.0.0.1:8000/)。发布时原样复制输出目录，确认服务器按 JavaScript 模块和 WebAssembly 的 MIME 类型返回 `.mjs` 与 `.wasm`。支持部署在子路径。正式站点用 HTTPS，以便使用浏览器剪贴板。不要直接双击 HTML。
 
-## 设置行回归测试
+## 浏览器回归测试
 
-启动本地 Gallery 后，在本目录运行以下命令。需要 Node.js、`playwright-core` 和 Chrome。脚本点击设置行和行内选择器，检查选项同步、弹层关闭和无障碍描述。也可将本地 URL 换成已部署的 Gallery 地址。
+启动本地 Gallery 后，在本目录运行以下命令。需要 Node.js、`playwright-core` 和 Chrome。第一个脚本检查设置行和行内选择器。第二个脚本验证等宽字体加载、展开工具步骤、提交问卷、中文输入和流式回复。也可将本地 URL 换成已部署的 Gallery 地址。
 
 ```sh
 node settings.test.mjs http://127.0.0.1:8000/
+node conversation.test.mjs http://127.0.0.1:8000/
 ```
 
 ## 使用和排障
@@ -47,9 +49,9 @@ node settings.test.mjs http://127.0.0.1:8000/
 
 ## 字体
 
-浏览器启动时加载三份未经裁剪的上游字体，未压缩合计约 22.2 MB。DejaVu Sans 负责西文等字符，Noto Sans CJK SC 使用简体中文默认字形，保留完整的中日韩字符覆盖。更新 Noto 时选用上游 [Language-specific OTFs](https://github.com/notofonts/noto-cjk/blob/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/README.md#language-specific-otfs)，以便输入“𠮷”等扩展汉字和韩文。`scoop.graphics.text` 0.1.6 起支持同一 `sans-serif` 别名下的字形回退。表情选择器和回应按钮优先使用 `emoji` 字体族，避免表情字体改变正文空格和数字的宽度。
+浏览器启动时加载四份未经裁剪的上游字体，未压缩合计约 22.5 MB。DejaVu Sans 用于西文正文。DejaVu Sans Mono 注册为 `monospace`，用于行内代码和代码块。Noto Sans CJK SC 使用简体中文默认字形，保留完整的中日韩字符覆盖。更新 Noto 时选用上游 [Language-specific OTFs](https://github.com/notofonts/noto-cjk/blob/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/README.md#language-specific-otfs)，以便输入“𠮷”等扩展汉字和韩文。`scoop.graphics.text` 0.1.6 起支持同一 `sans-serif` 别名下的字形回退。表情选择器和回应按钮优先使用 `emoji` 字体族，避免表情字体改变正文空格和数字的宽度。
 
-- [DejaVu Sans](https://raw.githubusercontent.com/matplotlib/matplotlib/3455bfaeaf50e26c1dc6a1fa2c62017352f222a5/lib/matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf) 由 Bitstream、Tavmjong Bah 和 DejaVu 贡献者提供。见 [许可及版权声明](fonts/DejaVu-LICENSE.txt)。
+- [DejaVu Sans](https://raw.githubusercontent.com/matplotlib/matplotlib/3455bfaeaf50e26c1dc6a1fa2c62017352f222a5/lib/matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf) 和 [DejaVu Sans Mono](https://raw.githubusercontent.com/matplotlib/matplotlib/3455bfaeaf50e26c1dc6a1fa2c62017352f222a5/lib/matplotlib/mpl-data/fonts/ttf/DejaVuSansMono.ttf) 由 Bitstream、Tavmjong Bah 和 DejaVu 贡献者提供。见 [许可及版权声明](fonts/DejaVu-LICENSE.txt)。
 - [Noto Sans CJK SC Regular](https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf) © 2014–2021 Adobe，使用 [SIL OFL 1.1](fonts/Noto-LICENSE.txt)。
 - [Noto COLRv1](https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.051/fonts/Noto-COLRv1.ttf) 来自 [Noto Emoji v2.051](https://github.com/googlefonts/noto-emoji/tree/v2.051/fonts)，使用 [SIL OFL 1.1](fonts/Emoji-LICENSE.txt)。
 
