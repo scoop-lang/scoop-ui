@@ -2,11 +2,15 @@
 
 Liquid Glass 风格的完整自绘主题，提供按用途配置的模糊、折射、染色与边缘高光。操作、导航与浮动层采用玻璃，正文和输入保留稳定底色。
 
+0.2.1 将默认和小号 Switch 的滑块改为直径 20 和 16 的圆形。轨道尺寸保持不变，滑块到轨道边缘的间距均为 2 个逻辑单位。
+
 ## 外观
 
 ![当前主题的按钮与状态示例](docs/images/theme-liquid-glass.png)
 
-截图来自组件 Gallery；风格通过同一个 ThemeSource 切换。
+![浅色和深色主题下默认、小号、校验失败及禁用的 Switch](docs/images/switch-liquid-glass.png)
+
+截图来自组件 Gallery，使用同一个 `ThemeSource` 切换外观。
 
 ## 主要 API
 
@@ -24,7 +28,7 @@ Liquid Glass 风格的完整自绘主题，提供按用途配置的模糊、折�
 ```toml
 [dependencies]
 "scoop:scoop.ui.style" = "0.2.0"
-"scoop:scoop.ui.style.liquidglass" = "0.2.0"
+"scoop:scoop.ui.style.liquidglass" = "0.2.1"
 ```
 
 以下片段使用公开 API：
