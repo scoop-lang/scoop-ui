@@ -46,6 +46,42 @@ try {
   await press("Reviewed 2 files");
   await has("Read review.md");
   await press("Answer questions");
+  await press("Development", "radio");
+  await press("Save answers");
+  await press("Restore answers");
+  await has("Draft restored as the reset baseline");
+  const geometry = new Set();
+  for (const style of ["Fluent", "macOS", "Material", "Liquid Glass", "shadcn"]) {
+    await press("Style");
+    await press(style, "menuitem");
+    await control(style, "menuitem").waitFor({ state: "hidden" });
+    await press("Answer questions");
+    const choice = control("Development", "radio");
+    assert.equal(await choice.getAttribute("aria-checked"), "true", style);
+    assert.equal(await control("Research (coming soon)", "radio").getAttribute("aria-disabled"), "true", style);
+    const [first, second, next, toolbar, save, composer, send] = await Promise.all([
+      choice, control("Design", "radio"), control("Next"), control("Older messages"),
+      control("Save answers"), control("Write a message", "textbox"), control("Send")
+    ].map(item => item.boundingBox()));
+    const near = (a, b, tolerance = 0.5) =>
+      assert(Math.abs(a - b) <= tolerance, style + " expected " + a + " to align with " + b);
+    near(first.x, second.x);
+    near(first.height, second.height);
+    near(first.x + first.width, next.x + next.width);
+    near(toolbar.x, save.x);
+    // The textbox occupies the space inside the composer's themed border.
+    near(toolbar.x, composer.x, 1.5);
+    near(send.width, send.height);
+    // At the standard demo width the restored draft status should fit inside the scroller.
+    await page.waitForFunction(() => {
+      const status = [...document.querySelectorAll('[role="paragraph"]')]
+        .find(p => p.innerText.startsWith("Draft restored"));
+      const viewport = status?.closest('[role="list"]')?.getBoundingClientRect();
+      return viewport && status.getBoundingClientRect().bottom <= viewport.bottom + 0.5;
+    }, undefined, { timeout: 5000 });
+    geometry.add([first.x - save.x, first.height, next.height].join("/"));
+  }
+  assert(geometry.size > 1, "Switching themes should change the measured layout");
   await press("Design", "radio");
   await press("Next");
   await press("Search documents", "checkbox");
@@ -62,7 +98,7 @@ try {
   await has("你好 Scoop");
   await has("Reply complete");
   assert.deepEqual(errors, []);
-  console.log("PASS Conversation font, Markdown, trace, questionnaire and streaming reply");
+  console.log("PASS Conversation font, Markdown, trace, five themes, questionnaire and streaming reply");
 } finally {
   await browser.close();
 }

@@ -51,7 +51,11 @@ val composer = promptInput(draft, { request ->
 
 ## 组合一轮对话
 
-从 0.2.5 开始，`messageGroup` 默认在消息之间留 12 个逻辑单位，`traceGroup` 内的步骤共用紧凑的行距。两者都可以用 `spacing` 调整。静态行和可点击行预留相同的焦点框空间。消息的标题与页脚默认和正文表面齐边，设置 `captionInset` 可增加缩进。
+从 0.2.6 开始，消息组 `messageGroup` 的默认间距取主题的 `spacing.medium + spacing.small`，气泡组 `bubbleGroup` 取 `spacing.medium`。步骤组 `traceGroup` 的行首图标和竖线共用一列，行间默认不留空隙。显式设置的 `spacing` 在切换主题时保持不变。
+
+消息标题和页脚默认与正文表面齐边，设置 `captionInset` 可增加缩进。静态内容和可点击内容为焦点框预留相同的空间。将自己的工具栏与会话内容并排对齐时，可用 `theme.surfaceMetrics(direction = scope.layoutDirection).focusOutset` 计算可见边缘。若列表使用覆盖式滚动条，还要给滚动条留出 `theme.scrollbarMetrics().thickness` 的空间。
+
+问卷和代码块使用主题的 `SurfaceKind.Elevated` 卡片几何。问卷用普通表面、按钮和输入框三者中最大的焦点外扩量，保证题干、选项、输入框和操作区对齐。单选与复选标记分别使用 `radioMetrics()` 和 `checkboxMetrics()` 的建议尺寸。应用可以在 Gallery 的 **Conversation app** 中切换主题检查效果。
 
 ```scoop
 val prompt = message({ align ->

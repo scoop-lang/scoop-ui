@@ -4,6 +4,8 @@
 
 本页介绍组件的选择与组合，并展示真实 Gallery 外观。完整参数、类型和重载由生成的 package 与声明页提供。
 
+0.2.6 让消息、标记、附件、执行步骤、代码块和问卷跟随当前主题的圆角、边框、排版与间距。问卷按主题的单选和复选标记尺寸绘制，选项与操作按钮共用对齐边缘。
+
 0.2.5 统一了消息、标记、附件、执行步骤和问卷的间距与对齐。应用可通过 `codeBlock` 的 `renderCode` 接入自己的只读编辑器。[查看组合示例](#会话内容)。
 
 0.2.4 修复了在 `cellSelect` 中切换选项时窗口可能停止响应的问题。更新字段的无障碍标签和说明时，按钮不会再引用已关闭的弹层。
@@ -33,7 +35,7 @@ kind = "executable"
 "scoop:scoop.ui" = "0.2.0"
 "scoop:scoop.ui.style" = "0.2.0"
 "scoop:scoop.ui.style.shadcn" = "0.2.0"
-"scoop:scoop.ui.component" = "0.2.5"
+"scoop:scoop.ui.component" = "0.2.6"
 ```
 
 在 `src/main.scoop` 中创建计数器组件。
@@ -579,6 +581,10 @@ reversed 改变数值增大的方向，多个 thumb 与范围规则保持一致�
 打开 [UI Gallery](https://registry.scoop-lang.org/artifacts/ui-gallery/index.html) 的 **Conversation app**，可以展开文件读取记录、复制示例代码、回答问卷和发送消息。组件组合与代码渲染接口见[会话指南](../../docs/ui/EXTRA-CONVERSATION.md#组合一轮对话)。
 
 ![同一轮对话中的消息、执行步骤、Markdown 回复、代码和附件](docs/images/conversation.png)
+
+选择 **Fluent**，再点 **Answer questions**，即可比较问卷卡片、选项、按钮和输入框的外观。切换主题会保留已选答案。
+
+![Fluent 主题下的问卷和输入框](docs/images/conversation-fluent.png)
 
 #### Message Scroller
 
